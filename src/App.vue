@@ -1,0 +1,399 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { decodeTemplates, recognize, recognizeUnlock, mergeScan } from './capture'
+import { createAutoUnlock } from './autoUnlock'
+import { decodeCooking } from './proficiency'
+import cookingUrl from './proficiency.bin?url'
+import templateUrl from './capture-templates.bin?url'
+import { items, scopes, type Item, type Scope } from './model'
+import { useBrowse, pages as tabs, channels, books, filters, labelOf } from './components/useBrowse'
+import Tools from './components/Tools.vue'
+import Islands from './Islands.vue'
+import Daily from './components/Daily.vue'
+import Achievement from './components/Achievement.vue'
+import FriendInfo from './components/FriendInfo.vue'
+import StartupNotice from './components/StartupNotice.vue'
+import Settings from './components/Settings.vue'
+import { available, update, useUpdates } from './updates'
+import { parsePreferences, preferencesKey } from './preferences'
+import Offers from './components/Offers.vue'
+import PinButton from './components/PinButton.vue'
+import RecipeSlots from './components/RecipeSlots.vue'
+import ItemIcon from './components/ItemIcon.vue'
+import MarkButtons from './components/MarkButtons.vue'
+import { useJournal } from './components/useJournal'
+import { createNotice } from './notice'
+
+const themeKey = 'xingjian.toolbox.theme'
+const night = ref(false)
+try { night.value = localStorage.getItem(themeKey) === 'night' } catch { /* 默认使用网站日间主题 */ }
+watch(night, enabled => {
+  document.documentElement.dataset.theme = enabled ? 'night' : 'day'
+}, { immediate: true })
+function switchTheme() {
+  night.value = !night.value
+  try { localStorage.setItem(themeKey, night.value ? 'night' : 'day') }
+  catch { notify('本次主题仅在当前窗口生效') }
+}
+const opacityKey = 'xingjian.toolbox.opacity'
+const opacity = ref(78)
+try {
+  const saved = Number(localStorage.getItem(opacityKey))
+  if (saved >= 30 && saved <= 100) opacity.value = saved
+} catch { /* 使用默认不透明度 */ }
+function saveOpacity() {
+  try { localStorage.setItem(opacityKey, String(opacity.value)) }
+  catch { notify('本次背景调整仅在当前窗口生效') }
+}
+const input = ref<HTMLInputElement>()
+const results = ref<HTMLElement>()
+const daily = ref<InstanceType<typeof Daily>>()
+const native = isTauri()
+const message = ref('')
+let timer: number
+const notify = createNotice(native ? invoke : undefined, text => {
+  message.value = text
+  clearTimeout(timer)
+  if (text) timer = window.setTimeout(() => { message.value = '' }, 2400)
+})
+const prefs = ref(parsePreferences(null))
+try { prefs.value = parsePreferences(localStorage.getItem(preferencesKey)) } catch { notify('无法读取偏好，已使用默认设置') }
+watch(prefs, value => {
+  try { localStorage.setItem(preferencesKey, JSON.stringify(value)) }
+  catch { notify('偏好仅在本次运行生效') }
+}, { deep: true })
+const { marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
+const valueOf = (item: Item) => marks.value[item.key] ?? 0
+const { navigate, islandView, query, scope, tab, book, channel, filter, rows, shortcuts, quick, changeScope, cycle,
+  canFilter, refreshing, marketVisible, status, refresh } = useBrowse({ fixed, recent }, valueOf, prefs.value)
+watch(tab, (next, previous) => {
+  if (previous === 'settings' && next !== previous) document.querySelector<HTMLDialogElement>('.backup-panel dialog[open]')?.close()
+})
+const scopeHint = computed(() => ({ all: '名称、拼音、材料、玩家号…', market: '商品、作物或玩家号…', life: '动植物、天气、栖息地…', cooking: '菜名、食材或厨具…', furniture: '家具名、套装或材料…' })[scope.value])
+function selectScope(event: Event) {
+  changeScope((event.target as HTMLSelectElement).value as Scope)
+  focusSearch()
+}
+async function copyContact(item: Item, { label, value }: { label: string; value: string }) {
+  try {
+    await navigator.clipboard.writeText(value)
+    remember(item)
+    notify(`已复制${label}`)
+  } catch { notify(`复制失败，${label} ${value}`) }
+}
+const pageSize = 30
+const index = ref(0)
+const selected = computed(() => rows.value[index.value])
+const page = computed(() => Math.floor(index.value / pageSize))
+const pages = computed(() => Math.ceil(rows.value.length / pageSize))
+const visible = computed(() => rows.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
+
+function focusSearch(select = false) {
+  input.value?.focus()
+  if (select) input.value?.select()
+}
+function move(to: number) {
+  index.value = Math.max(0, Math.min(to, rows.value.length - 1))
+  nextTick(() => results.value?.querySelector('.selected')?.scrollIntoView({ block: 'nearest' }))
+}
+watch([rows, query, tab, scope, book, channel, filter], ([next, ...params], [before, ...old]) => {
+  if (params.some((value, i) => value !== old[i])) {
+    move(0)
+    results.value?.scrollTo(0, 0)
+    if (!composing.value) focusSearch()
+    return
+  }
+  // 置顶、换食材及市场更新后，选择继续跟随原条目。
+  const position = next.findIndex(item => item.key === before[index.value]?.key)
+  if (position >= 0 && position !== index.value) move(position)
+  else if (index.value >= next.length) move(next.length - 1)
+})
+function reset() {
+  query.value = ''
+  changeScope('all')
+  focusSearch()
+}
+// 只记录停留过的精确搜索，卡片本身不响应点击。
+let recentTimer: number
+watch([query, tab, scope], () => {
+  clearTimeout(recentTimer)
+  const term = query.value.trim()
+  if (!term || tab.value !== 'quick') return
+  recentTimer = window.setTimeout(() => {
+    const hit = rows.value.find(item => item.name === term)
+    if (hit && recent.value[0] !== hit.key) remember(hit)
+  }, 650)
+})
+function mark(item: Item, value: number) {
+  if (!item.max || value > item.max || value === valueOf(item)) return
+  record(item, value)
+  focusSearch()
+}
+
+async function openWebsite() {
+  if (!native) return window.open('https://xbgd.pid.im', '_blank', 'noopener,noreferrer')
+  try { await invoke('open_website') }
+  catch { notify('无法打开浏览器，请访问 https://xbgd.pid.im') }
+}
+useUpdates(native)
+const pinned = ref(false)
+const hotkey = ref(false)
+const busy = ref(native)
+async function pin() {
+  busy.value = true
+  try {
+    await invoke('set_pinned', { pinned: !pinned.value })
+    pinned.value = !pinned.value
+    try { localStorage.setItem('xingjian.toolbox.pinned', String(pinned.value)) }
+    catch { notify('置顶偏好只在本次运行生效') }
+  } catch { notify('切换置顶失败，请重试') }
+  finally { busy.value = false }
+}
+async function hide() {
+  if (!native) return
+  try { await invoke('hide_window') }
+  catch { notify('收起失败，请重试') }
+}
+function reveal() {
+  nextTick(() => focusSearch(true))
+}
+const composing = ref(false)
+function keys(event: KeyboardEvent) {
+  if (document.querySelector('dialog[open]') || composing.value || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return
+  const key = event.key.toLowerCase()
+  if (key === 'escape' && !event.altKey && !event.ctrlKey) {
+    event.preventDefault()
+    if (!event.repeat) {
+      if (daily.value?.dismiss()) return
+      if (query.value) { query.value = ''; focusSearch() }
+      else hide()
+    }
+    return
+  }
+  if (key === 'tab' && !event.ctrlKey && !event.altKey && (event.target === input.value || event.target === document.body)) {
+    event.preventDefault()
+    cycle(event.shiftKey ? -1 : 1)
+    focusSearch()
+    return
+  }
+  if (event.target instanceof HTMLSelectElement && !(event.ctrlKey && key === 'k')) return
+  const editing = event.target instanceof HTMLTextAreaElement || (event.target instanceof HTMLInputElement && event.target !== input.value)
+  if (event.ctrlKey && key === 'k') {
+    event.preventDefault()
+    reveal()
+  } else if (editing || islandView.value || tab.value === 'settings' || tab.value === 'daily' || tab.value === 'tools') return
+  else if (!event.ctrlKey && !event.altKey) {
+    if (key === 'arrowdown' || key === 'arrowup') {
+      event.preventDefault()
+      focusSearch()
+      move(index.value + (key === 'arrowdown' ? 1 : -1))
+    }
+  }
+}
+const cookingReady = ref(true)
+const captureReady = ref(true)
+const screenshotReady = ref(true)
+const lastCapture = ref('')
+let templates: ReturnType<typeof decodeTemplates> | undefined
+let recipes: ReturnType<typeof decodeCooking> | undefined
+let importing = false
+async function loadTemplates() {
+  if (!templates) {
+    const response = await fetch(templateUrl)
+    if (!response.ok) throw Error('无法读取本地图鉴模板')
+    templates = decodeTemplates(await response.arrayBuffer())
+  }
+  return templates
+}
+const autoUnlock = createAutoUnlock({
+  available: () => !disposed && !importing && !update.installing,
+  take: token => invoke<ArrayBuffer>('auto_unlock_take', { token }),
+  scan: async (frame, current) => {
+    const atlas = await loadTemplates()
+    if (current()) return recognizeUnlock(frame, atlas, items)
+  },
+  valid: token => invoke<boolean>('auto_unlock_valid', { token }),
+  finish: (token, message) => invoke<boolean>('auto_unlock_finish', { token, message }),
+  marks: () => marks.value,
+  save: (next, message) => {
+    if (!restore(next, true)) return false
+    lastCapture.value = message
+    return true
+  },
+})
+watch(() => update.installing, installing => { if (installing) autoUnlock.cancel() }, { flush: 'sync' })
+async function importScreen() {
+  if (importing || update.installing) return
+  importing = true
+  try {
+    autoUnlock.cancel()
+    const frame = await invoke<ArrayBuffer>('capture_codex')
+    const atlas = await loadTemplates()
+    if (!recipes) {
+      const response = await fetch(cookingUrl)
+      if (!response.ok) throw Error('无法读取本地熟练度模板')
+      recipes = decodeCooking(await response.arrayBuffer())
+    }
+    const result = mergeScan(recognize(frame, atlas, items, recipes), marks.value)
+    if (result.changed && !restore(result.marks, true)) throw Error(warning.value || '手账保存失败')
+    lastCapture.value = result.message
+  } catch (error) {
+    const reason = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+    lastCapture.value = '图鉴未导入\n' + (reason.replace(/\s+/g, ' ').trim() || '请重试')
+  } finally {
+    importing = false
+    if (!disposed && !update.installing) await notify(lastCapture.value, 'codex_notice')
+  }
+}
+const unlisten: (() => void)[] = []
+let disposed = false
+onMounted(() => {
+  focusSearch()
+  window.addEventListener('keydown', keys)
+  if (!native) return
+  invoke<boolean>('is_pinned').then(async value => {
+    pinned.value = value
+    const saved = localStorage.getItem('xingjian.toolbox.pinned')
+    if ((saved === 'true' || saved === 'false') && value !== (saved === 'true')) await pin()
+  })
+    .catch(() => notify('无法读取置顶状态'))
+    .finally(() => { busy.value = false })
+  invoke<boolean>('hotkey_ready').then(ready => { hotkey.value = ready }).catch(() => { hotkey.value = false })
+  invoke<{ ready: boolean }>('cooking_status').then(state => { cookingReady.value = state.ready })
+    .catch(() => { cookingReady.value = false })
+  function subscribe<T = void>(event: string, action: (payload: T) => void) {
+    listen<T>(event, ({ payload }) => action(payload)).then(stop => {
+      if (disposed) stop()
+      else unlisten.push(stop)
+    }).catch(() => notify('无法接收工具箱事件，请重启工具箱'))
+  }
+  subscribe('toolbox-focus', reveal)
+  subscribe('codex-capture', importScreen)
+  subscribe<number>('auto-unlock', autoUnlock.receive)
+  invoke<boolean>('codex_hotkey_ready').then(ready => {
+    captureReady.value = ready
+    if (!ready) notify('Alt+W 不可用，请检查其他应用的快捷键占用后重启工具箱')
+  }).catch(() => { captureReady.value = false })
+  invoke<boolean>('screenshot_hotkey_ready').then(ready => { screenshotReady.value = ready })
+    .catch(() => { screenshotReady.value = false })
+})
+onUnmounted(() => {
+  disposed = true
+  autoUnlock.cancel()
+  unlisten.forEach(stop => stop())
+  window.removeEventListener('keydown', keys)
+  void notify('')
+  clearTimeout(recentTimer)
+})
+</script>
+
+<template>
+  <main :style="{ '--opacity': opacity + '%' }" @compositionstart="composing = true" @compositionend="composing = false">
+    <header data-tauri-drag-region>
+      <h1 data-tauri-drag-region title="拖动窗口"><img class="brand" src="/brand/brand-wordmark-v3-280.webp" alt="星布谷星笺" /><span>工具箱</span></h1>
+      <button class="soft website" title="在浏览器中打开星笺官网" @click="openWebsite">官网
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2h5v5M14 2 7 9M6 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3" /></svg>
+      </button>
+      <button v-if="native" class="soft hide" title="收起到托盘 · Esc" aria-label="收起" @click="hide">−</button>
+    </header>
+    <StartupNotice :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" />
+    <div class="browse">
+      <div class="search">
+        <select class="scope" aria-label="搜索范围" :value="islandView ? 'islands' : scope" title="Tab 切换搜索范围，Shift+Tab 反向切换" @change="selectScope">
+          <option v-if="islandView" value="islands" disabled>星屿</option>
+          <option v-for="(label, id) in scopes" :key="id" :value="id">{{ label }}</option>
+        </select>
+        <input ref="input" v-model="query" autocomplete="off" spellcheck="false" aria-label="搜索" :placeholder="islandView ? '搜索星屿…' : scopeHint" @click="!islandView && tab !== 'quick' && changeScope(scope)" />
+        <button v-if="query" aria-label="清空搜索" @click="query = ''; focusSearch()">×</button>
+        <kbd v-else title="切换搜索范围">Tab</kbd>
+      </div>
+      <nav aria-label="主菜单">
+        <button v-for="(label, id) in tabs" :key="id" :aria-pressed="tab === id" @click="navigate(id); focusSearch()">{{ label }}<span v-if="id === 'settings' && available" aria-label="有新版本" style="color:var(--blue-ink)"> •</span></button>
+      </nav>
+      <Tools v-show="tab === 'tools'" :visible="tab === 'tools'" @notify="notify" />
+      <Daily v-if="tab === 'daily'" ref="daily" />
+      <Settings :visible="tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
+        :native="native" :pinned="pinned" :busy="busy" @pin="pin" :status="status" :refreshing="refreshing" @theme="switchTheme" @save-opacity="saveOpacity" @refresh="refresh" />
+      <template v-if="tab !== 'settings' && tab !== 'daily' && tab !== 'tools'">
+        <div v-if="tab === 'atlas'" class="subnav atlas" role="group" aria-label="图鉴分类">
+          <button v-for="(label, id) in books" :key="id" :aria-pressed="book === id" @click="navigate('atlas', id); focusSearch()">{{ label }}</button>
+        </div>
+        <Islands v-if="islandView" :explore="tab === 'explore'" :query="query" />
+        <template v-else>
+        <div v-if="tab === 'market'" class="subnav" role="group" aria-label="市场分类">
+          <button v-for="(label, id) in channels" :key="id" :aria-pressed="channel === id" @click="channel = id; focusSearch()">{{ label }}</button>
+        </div>
+        <div class="tools">
+          <span v-if="quick">{{ prefs.showRecent ? '固定优先 · 最近查看' : '仅显示固定' }}</span>
+          <span v-else-if="tab === 'market' && channel === 'consignments'">{{ rows.length }} 种 · 最近 200 条寄售</span>
+          <span v-else>{{ rows.length }} {{ tab === 'market' ? '种商品' : '项' }}<template v-if="tab === 'quick' && query.trim()"> · {{ scopes[scope] }}</template></span>
+          <div v-if="marketVisible" class="market-status" role="status" :title="status">{{ status }}</div>
+          <select v-if="canFilter" v-model="filter" aria-label="标记进度" :class="{ active: filter !== 'all' }">
+            <option v-for="(label, id) in filters" :key="id" :value="id">{{ tab === 'atlas' && book === 'achievements' && id === 'partial' ? '未完成' : label }}</option>
+          </select>
+          <button v-if="tab === 'market'" class="refresh" :disabled="refreshing" @click="refresh()">{{ refreshing ? '刷新中…' : '↻ 刷新' }}</button>
+          <div v-if="pages > 1" class="pager">
+            <button aria-label="上一页" :disabled="!page" @click="move((page - 1) * pageSize); focusSearch()">‹</button>
+            {{ page + 1 }}/{{ pages }}
+            <button aria-label="下一页" :disabled="page + 1 >= pages" @click="move((page + 1) * pageSize); focusSearch()">›</button>
+          </div>
+        </div>
+        <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
+        <section class="results" ref="results" aria-label="搜索结果">
+          <article v-for="(card, i) in visible" :key="card.key" :class="{ selected: selected?.key === card.key }">
+            <template v-for="(item, part) in card.parts ?? [card]" :key="item.key">
+              <div v-if="item.offers" class="market-line">
+                <ItemIcon v-if="!part" :item="item" />
+                <Offers :item="item" :label="tab === 'quick' ? labelOf(item) : undefined" @copy="copyContact(item, $event)" />
+                <PinButton v-if="!part" :active="(card.parts ?? [card]).some(x => fixed.includes(x.key))" :name="card.name" @click="index = page * pageSize + i; toggleFixed(card)" />
+              </div>
+              <div v-else class="row-head" :class="{ secondary: part }">
+                <div class="entry">
+                  <ItemIcon v-if="!part" :item="item" />
+                  <span class="copy" :class="{ creature: item.kind === 'creatures' }">
+                    <strong><em v-if="tab === 'quick'">{{ labelOf(item) }}</em>{{ part ? '' : item.name }}<span v-if="item.friend?.birthday" class="birthday">生日 {{ item.friend.birthday }}</span></strong>
+                    <small v-if="!item.friend">{{ item.kind === 'cooking' ? item.info[0].split(' · ')[0] : item.info[0] }}</small>
+                    <small v-if="item.extra && !item.friend && !item.targets && !item.slots?.length" class="extra">{{ item.extra }}</small>
+                  </span>
+                </div>
+                <MarkButtons v-if="item.max && !item.targets" :item="item" :value="valueOf(item)" @mark="index = page * pageSize + i; mark(item, $event)" />
+                <PinButton v-if="!part" :active="(card.parts ?? [card]).some(x => fixed.includes(x.key))" :name="card.name" @click="index = page * pageSize + i; toggleFixed(card)" />
+              </div>
+              <FriendInfo v-if="item.friend" :friend="item.friend" :marks="marks" />
+              <Achievement v-if="item.targets" :name="item.name" :targets="item.targets" :value="valueOf(item)" @mark="record(item, $event)" />
+              <RecipeSlots v-if="item.kind === 'cooking'" :item="item" :star="valueOf(item)" @change="remember(item)" />
+            </template>
+          </article>
+          <div v-if="!rows.length" class="empty">
+            <template v-if="quick && scope === 'all' && !shortcuts.length && filter === 'all'">
+              <img src="/brand/hyg-favicon-48.webp" width="48" height="48" alt="" />
+              <strong>把常查的图鉴放在这里</strong>
+              <p>搜索名称或选择分类，点图钉固定。<br>{{ prefs.showRecent ? '最近查看和标记的条目会排在下方。' : '可在设置中开启最近查看。' }}</p>
+            </template>
+            <template v-else-if="tab === 'market'">
+              <p>{{ refreshing ? '正在获取最新行情…' : '本期暂无可显示的记录。' }}</p>
+            </template>
+            <template v-else>
+              <p>{{ quick && scope !== 'all' ? `暂无${scopes[scope]}记录，输入关键词开始搜索。` : query.trim() ? '没找到匹配项，试试名称或拼音。' : '当前筛选下没有条目。' }}</p>
+              <button class="soft" @click="reset">清空搜索和筛选</button>
+            </template>
+          </div>
+        </section>
+        </template>
+      </template>
+    </div>
+    <div v-if="message" role="status" class="toast">
+      <template v-if="message === lastCapture">
+        <span v-for="(line, index) in message.split('\n')" :key="index" class="capture-line">{{ line }}</span>
+      </template>
+      <template v-else>{{ message }}</template>
+    </div>
+  </main>
+</template>
+
+<style scoped>
+.capture-line { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+.capture-line:first-child { font-weight: 700; margin-bottom: 3px; }
+</style>

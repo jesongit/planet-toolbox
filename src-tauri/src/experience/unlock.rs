@@ -1,0 +1,876 @@
+//! Read-only automatic codex import. Nothing here can arm Alt+W or send input.
+use super::{win, Control, ACTIONS, BLOCKED, BUSY, CLOSED, COOKING, MAX_AGE, UNLOCK, WAIT};
+use crate::diagnostics::{self as diag, Feature, Reason};
+use std::{
+    sync::{atomic::Ordering::SeqCst, Arc, Mutex, OnceLock},
+    thread::{self, Thread},
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    UI::HiDpi::GetDpiForWindow,
+};
+
+const INTERVAL: Duration = Duration::from_millis(200);
+const TTL: Duration = Duration::from_secs(3);
+const STALE: &str = "图鉴解锁画面已失效";
+const SMALL: &str = "请将游戏窗口放大到至少 800×450";
+
+fn active(gate: u64) -> bool {
+    gate & (UNLOCK | COOKING | BUSY | CLOSED) == UNLOCK
+}
+
+// Map pixel edges, not centers. Keep bilinear neighbours even at fractional DPI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Crop {
+    width: u32,
+    height: u32,
+    left: u32,
+    top: u32,
+    w: u32,
+    h: u32,
+}
+impl Crop {
+    fn new(width: u32, height: u32) -> Option<Self> {
+        if width < 800 || height < 450 || u64::from(width) * u64::from(height) > 33_554_432 {
+            return None;
+        }
+        let s = (width as f64 / 2560.).min(height as f64 / 1440.);
+        let axis = |n: u32, a: f64, b: f64| {
+            let lo = (n as f64 / 2. + a * s).floor() as u32;
+            let hi = (n as f64 / 2. + b * s).ceil() as u32;
+            (lo.saturating_sub(2), (hi + 2).min(n))
+        };
+        let (left, right) = axis(width, 1940. - 1280., 2560. - 1280.);
+        let (top, bottom) = axis(height, 110. - 720., 1400. - 720.);
+        Some(Self {
+            width,
+            height,
+            left,
+            top,
+            w: right - left,
+            h: bottom - top,
+        })
+    }
+    fn screen(rect: RECT) -> Option<RECT> {
+        let crop = Self::new(
+            (rect.right - rect.left) as u32,
+            (rect.bottom - rect.top) as u32,
+        )?;
+        let left = rect.left + crop.left as i32;
+        let top = rect.top + crop.top as i32;
+        Some(RECT {
+            left,
+            top,
+            right: left + crop.w as i32,
+            bottom: top + crop.h as i32,
+        })
+    }
+    // Both paths borrow a top-down BGRX DIB. Only a candidate needs owned pixels.
+    fn packet(self, bgrx: &[u8], stride: usize) -> Option<Vec<u8>> {
+        if !self.has_gold(bgrx, stride) {
+            return None;
+        }
+        let row = self.w as usize * 4;
+        let mut out = Vec::with_capacity(24 + row * self.h as usize);
+        for n in [self.width, self.height, self.left, self.top, self.w, self.h] {
+            out.extend_from_slice(&n.to_le_bytes())
+        }
+        for line in bgrx.chunks(stride).take(self.h as usize) {
+            out.extend_from_slice(&line[..row]);
+        }
+        Some(out)
+    }
+    // capture.ts samples every other pixel from an arbitrary heading origin. A
+    // passing 144x37 title must contribute >=130 gold pixels to one parity.
+    // Test all four parities with a looser threshold; exact OCR remains in JS.
+    fn has_gold(self, bgrx: &[u8], stride: usize) -> bool {
+        let s = (self.width as f64 / 2560.).min(self.height as f64 / 1440.);
+        let index = |p: usize, center: f64, n: u32, off: u32| {
+            ((p as f64 + 0.5 - center) * s + n as f64 / 2.).floor() as usize - off as usize
+        };
+        let xs: [usize; 345] =
+            std::array::from_fn(|i| index(i + 1970, 1280., self.width, self.left) * 4);
+        for parity in 0..2 {
+            let mut ring = [[0u16; 2]; 19];
+            let mut sum = [0u16; 2];
+            for (i, y) in (140 + parity..1240).step_by(2).enumerate() {
+                let start = index(y, 720., self.height, self.top) * stride;
+                let mut hits = [0u16; 2];
+                for (x, offset) in xs.iter().enumerate() {
+                    let p = start + offset;
+                    if bgrx[p + 2].min(bgrx[p + 1]).saturating_sub(bgrx[p]) > 60 {
+                        hits[x & 1] += 1
+                    }
+                }
+                for j in 0..2 {
+                    sum[j] = sum[j] - ring[i % 19][j] + hits[j];
+                    if sum[j] >= 110 {
+                        return true;
+                    }
+                }
+                ring[i % 19] = hits;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Target {
+    hwnd: usize,
+    pid: u32,
+    dpi: u32,
+    x: i32,
+    y: i32,
+    crop: Crop,
+}
+impl Target {
+    fn bind() -> Result<Self, &'static str> {
+        let (hwnd, pid) = unsafe { win::foreground_game() }.ok_or(WAIT)?;
+        Self::check(hwnd, pid)
+    }
+    fn check(hwnd: HWND, pid: u32) -> Result<Self, &'static str> {
+        let rect =
+            unsafe { win::visible_unlock_client(hwnd, pid, Crop::screen) }.map_err(|_| BLOCKED)?;
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 {
+            return Err(BLOCKED);
+        }
+        let crop = Crop::new(
+            (rect.right - rect.left) as u32,
+            (rect.bottom - rect.top) as u32,
+        )
+        .ok_or(SMALL)?;
+        Ok(Self {
+            hwnd: hwnd as usize,
+            pid,
+            dpi,
+            x: rect.left,
+            y: rect.top,
+            crop,
+        })
+    }
+    fn valid(self) -> bool {
+        Self::check(self.hwnd as HWND, self.pid) == Ok(self)
+    }
+    fn rect(self) -> RECT {
+        let left = self.x + self.crop.left as i32;
+        let top = self.y + self.crop.top as i32;
+        RECT {
+            left,
+            top,
+            right: left + self.crop.w as i32,
+            bottom: top + self.crop.h as i32,
+        }
+    }
+    fn matches(self, game: &super::Game) -> bool {
+        self.hwnd == game.hwnd as usize
+            && self.pid == game.pid
+            && self.dpi == game.dpi
+            && self.x == game.rect.left
+            && self.y == game.rect.top
+            && self.x + self.crop.width as i32 == game.rect.right
+            && self.y + self.crop.height as i32 == game.rect.bottom
+    }
+    fn sample(self, captured: Instant, rect: RECT, raw: &[u8]) -> Option<Sample> {
+        let area = self.rect();
+        if rect.left > area.left
+            || rect.top > area.top
+            || rect.right < area.right
+            || rect.bottom < area.bottom
+            || rect.left < self.x
+            || rect.top < self.y
+            || rect.right > self.x + self.crop.width as i32
+            || rect.bottom > self.y + self.crop.height as i32
+        {
+            return None;
+        }
+        let stride = (rect.right - rect.left) as usize * 4;
+        if raw.len() != stride * (rect.bottom - rect.top) as usize {
+            return None;
+        }
+        let offset = (area.top - rect.top) as usize * stride + (area.left - rect.left) as usize * 4;
+        let start = diag::is_enabled().then(Instant::now);
+        let bytes = self.crop.packet(&raw[offset..], stride);
+        Some(Sample {
+            captured,
+            bytes,
+            processing: start.map(|t| t.elapsed()).unwrap_or_default(),
+        })
+    }
+}
+
+struct Sample {
+    captured: Instant,
+    bytes: Option<Vec<u8>>,
+    processing: Duration,
+}
+
+impl Sample {
+    // Keep the format conversion and IPC on the scanner, outside the slot lock.
+    fn convert_to_rgba(&mut self) {
+        if let Some(packet) = &mut self.bytes {
+            for p in packet[24..].chunks_exact_mut(4) {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+        }
+    }
+}
+
+// One request per scanner tick. A stalled or unavailable action loop cannot
+// hold up the scanner indefinitely or satisfy a later tick with an old frame.
+const SHARE_WAIT: Duration = Duration::from_millis(150);
+struct Demand {
+    gate: u64,
+    target: Target,
+    started: Instant,
+    claimed: bool,
+    result: Option<Sample>,
+}
+pub(super) struct Request<'a> {
+    scanner: &'a Scanner,
+    serial: u32,
+    started: Instant,
+    target: Target,
+}
+impl Request<'_> {
+    pub(super) fn rect(&self) -> RECT {
+        self.target.rect()
+    }
+    // Run after the current action, before sleeping. Never wait on the scanner,
+    // enumerate windows, emit IPC, or retain the source DIB on this thread.
+    pub(super) fn finish(self, captured: Instant, rect: RECT, raw: &[u8]) {
+        if captured < self.started
+            || captured > Instant::now()
+            || self.started.elapsed() >= SHARE_WAIT
+        {
+            return;
+        }
+        let Some(sample) = self.target.sample(captured, rect, raw) else {
+            return;
+        };
+        let Ok(mut slot) = self.scanner.slot.try_lock() else {
+            return;
+        };
+        if slot.serial != self.serial {
+            return;
+        }
+        if let Some(d) = &mut slot.demand {
+            if d.started == self.started {
+                d.result = Some(sample);
+                if let Some(t) = self.scanner.worker.get() {
+                    t.unpark()
+                }
+            }
+        }
+    }
+}
+
+struct Pending {
+    gate: u64,
+    target: Target,
+    captured: Instant,
+    bytes: Option<Vec<u8>>,
+}
+#[derive(Default)]
+struct Mailbox {
+    serial: u32,
+    pending: Option<Pending>,
+    demand: Option<Demand>,
+}
+impl Mailbox {
+    fn advance(&mut self) {
+        self.serial = self.serial.wrapping_add(1).max(1)
+    }
+    fn discard(&mut self) {
+        self.advance();
+        self.pending = None;
+        self.demand = None;
+    }
+    fn offer(
+        &mut self,
+        gate: u64,
+        target: Target,
+        captured: Instant,
+        bytes: Vec<u8>,
+    ) -> Option<u32> {
+        if let Some(old) = &self.pending {
+            if old.gate == gate
+                && old.target == target
+                && captured.saturating_duration_since(old.captured)
+                    < if old.bytes.is_some() { TTL } else { MAX_AGE }
+            {
+                return None;
+            }
+            self.discard();
+        }
+        self.advance();
+        self.pending = Some(Pending {
+            gate,
+            target,
+            captured,
+            bytes: Some(bytes),
+        });
+        Some(self.serial)
+    }
+    fn current(&mut self, token: u32, gate: u64, now: Instant) -> Option<&mut Pending> {
+        if self.serial != token {
+            return None;
+        }
+        let pending = self.pending.as_ref()?;
+        // TTL bounds an unresponsive listener. A late JS callback may not
+        // commit an old candidate even if the next banner also contains gold.
+        if pending.gate != gate
+            || !active(gate)
+            || now.saturating_duration_since(pending.captured) >= MAX_AGE
+        {
+            self.discard();
+            return None;
+        }
+        self.pending.as_mut()
+    }
+}
+#[derive(Default)]
+pub(super) struct Scanner {
+    slot: Mutex<Mailbox>,
+    worker: OnceLock<Thread>,
+}
+impl Scanner {
+    pub(super) fn request(&self, gate: u64, game: &super::Game) -> Option<Request<'_>> {
+        if gate & UNLOCK == 0 {
+            return None;
+        }
+        let mut slot = self.slot.try_lock().ok()?;
+        let serial = slot.serial;
+        let demand = slot.demand.as_mut()?;
+        if demand.claimed
+            || demand.gate != gate
+            || !demand.target.matches(game)
+            || demand.started.elapsed() >= SHARE_WAIT
+        {
+            return None;
+        }
+        demand.claimed = true;
+        Some(Request {
+            scanner: self,
+            serial,
+            target: demand.target,
+            started: demand.started,
+        })
+    }
+    fn shared(
+        &self,
+        state: &Control,
+        gate: u64,
+        target: Target,
+        serial: u32,
+        started: Instant,
+    ) -> Result<Option<Sample>, &'static str> {
+        {
+            let mut slot = self.slot.lock().unwrap();
+            if slot.serial != serial || state.gate.load(SeqCst) != gate {
+                return Ok(None);
+            }
+            slot.demand = Some(Demand {
+                gate,
+                target,
+                started,
+                claimed: false,
+                result: None,
+            });
+        }
+        loop {
+            thread::park_timeout(
+                SHARE_WAIT
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_millis(50)),
+            );
+            if state.gate.load(SeqCst) != gate {
+                return Ok(None);
+            }
+            {
+                let mut slot = self.slot.lock().unwrap();
+                if started.elapsed() >= SHARE_WAIT
+                    || slot.demand.as_ref().is_none_or(|d| d.result.is_some())
+                {
+                    return Ok(slot.demand.take().and_then(|d| d.result));
+                }
+            }
+            if !target.valid() {
+                return Err(BLOCKED);
+            }
+        }
+    }
+    pub(super) fn available(&self) -> bool {
+        self.worker.get().is_some()
+    }
+    pub(super) fn interrupt(&self) {
+        self.slot.lock().unwrap().discard()
+    }
+    pub(super) fn reset(&self) {
+        self.interrupt();
+        if let Some(t) = self.worker.get() {
+            t.unpark()
+        }
+    }
+    fn access<T>(
+        &self,
+        state: &Control,
+        token: u32,
+        f: impl FnOnce(&mut Mailbox) -> Option<T>,
+    ) -> Option<T> {
+        // Window enumeration can send messages. Never hold the slot lock across it.
+        let target = self
+            .slot
+            .lock()
+            .unwrap()
+            .current(token, state.gate.load(SeqCst), Instant::now())?
+            .target;
+        let valid = target.valid();
+        let mut slot = self.slot.lock().unwrap();
+        slot.current(token, state.gate.load(SeqCst), Instant::now())?;
+        if !valid {
+            slot.discard();
+            return None;
+        }
+        f(&mut slot)
+    }
+}
+
+#[tauri::command]
+pub fn auto_unlock_take(
+    window: WebviewWindow,
+    state: State<'_, Arc<Control>>,
+    token: u32,
+) -> Result<tauri::ipc::Response, &'static str> {
+    if window.label() != "main" {
+        return Err(STALE);
+    }
+    state
+        .scanner
+        .access(&state, token, |q| q.pending.as_mut()?.bytes.take())
+        .map(tauri::ipc::Response::new)
+        .ok_or(STALE)
+}
+#[tauri::command]
+pub fn auto_unlock_valid(
+    window: WebviewWindow,
+    state: State<'_, Arc<Control>>,
+    token: u32,
+) -> bool {
+    window.label() == "main"
+        && state
+            .scanner
+            .access(&state, token, |q| Some(q.pending.as_ref()?.bytes.is_none()))
+            .unwrap_or(false)
+}
+#[tauri::command]
+pub fn auto_unlock_finish(
+    window: WebviewWindow,
+    state: State<'_, Arc<Control>>,
+    token: u32,
+    message: String,
+) -> bool {
+    if window.label() != "main" {
+        return false;
+    }
+    let taken = state
+        .scanner
+        .access(&state, token, |q| Some(q.pending.take()?.bytes.is_none()));
+    if taken == Some(true) && !message.trim().is_empty() {
+        // The frontend supplies a nonempty notice only after a successful save.
+        diag::sent(Feature::Unlock);
+        win::unlock_notice(&message)
+    }
+    taken.is_some()
+}
+
+pub(crate) fn manual_request(app: &AppHandle) {
+    if let Some(state) = app.try_state::<Arc<Control>>() {
+        state.scanner.interrupt()
+    }
+}
+
+pub(super) fn register(app: &AppHandle, state: &Arc<Control>) {
+    let app = app.clone();
+    let worker = state.clone();
+    if let Ok(handle) = thread::Builder::new()
+        .name("auto-unlock".into())
+        .spawn(move || run(&app, &worker))
+    {
+        let _ = state.scanner.worker.set(handle.thread().clone());
+    }
+}
+fn run(app: &AppHandle, state: &Control) {
+    let scanner = &state.scanner;
+    loop {
+        let gate = state.gate.load(SeqCst);
+        if gate & CLOSED != 0 {
+            return;
+        }
+        if !active(gate) {
+            if gate & BUSY != 0 {
+                thread::park_timeout(INTERVAL);
+            } else {
+                thread::park()
+            }
+            continue;
+        }
+        let result = monitor(app, state, gate);
+        scanner.interrupt();
+        if state.gate.load(SeqCst) == gate {
+            if gate & ACTIONS == 0 {
+                state.report(gate, result.err().unwrap_or(""))
+            }
+            thread::park_timeout(INTERVAL);
+        }
+    }
+}
+fn monitor(app: &AppHandle, state: &Control, gate: u64) -> Result<(), &'static str> {
+    let game = Target::bind()?;
+    let scanner = &state.scanner;
+    if gate & ACTIONS == 0 {
+        state.report(gate, "")
+    }
+    let mut dib = win::ScreenDib::default();
+    while state.gate.load(SeqCst) == gate {
+        let serial = scanner.slot.lock().unwrap().serial;
+        if !game.valid() {
+            return Err(BLOCKED);
+        }
+        if state.gate.load(SeqCst) != gate {
+            return Ok(());
+        }
+        let tick = Instant::now();
+        let shared = if gate & ACTIONS != 0 {
+            scanner.shared(state, gate, game, serial, tick)?
+        } else {
+            None
+        };
+        let feature = if shared.is_some() {
+            Feature::UnlockShared
+        } else if gate & ACTIONS != 0 {
+            Feature::UnlockFallback
+        } else {
+            Feature::Unlock
+        };
+        let mut sample = if let Some(sample) = shared {
+            // Don't keep an independent fallback bitmap while borrowing frames.
+            dib = win::ScreenDib::default();
+            sample
+        } else {
+            // A timed-out request has been retired before starting another read.
+            if gate & ACTIONS != 0 && !game.valid() {
+                return Err(BLOCKED);
+            }
+            if state.gate.load(SeqCst) != gate || scanner.slot.lock().unwrap().serial != serial {
+                return Ok(());
+            }
+            let now = Instant::now();
+            let rect = game.rect();
+            let raw = unsafe { dib.capture(rect) }
+                .inspect_err(|_| diag::blocked(Feature::Unlock, Reason::Failed))?;
+            game.sample(now, rect, raw).ok_or(BLOCKED)?
+        };
+        let validation = diag::is_enabled().then(Instant::now);
+        if !game.valid() {
+            return Err(BLOCKED);
+        }
+        sample.convert_to_rgba();
+        if let Some(start) = validation {
+            let cost = if feature == Feature::UnlockShared {
+                sample.processing + start.elapsed()
+            } else {
+                sample.captured.elapsed()
+            };
+            diag::timing(feature, cost);
+            diag::resolution(game.crop.width, game.crop.height);
+        }
+        let token = {
+            let mut slot = scanner.slot.lock().unwrap();
+            if state.gate.load(SeqCst) != gate {
+                return Ok(());
+            }
+            if let Some(bytes) = sample
+                .bytes
+                .filter(|_| serial == slot.serial && sample.captured.elapsed() < MAX_AGE)
+            {
+                slot.offer(gate, game, sample.captured, bytes)
+            } else {
+                slot.discard();
+                None
+            }
+        };
+        if let Some(id) = token {
+            diag::hit(Feature::Unlock);
+            if app.emit_to("main", "auto-unlock", id).is_err() {
+                diag::blocked(Feature::Unlock, Reason::Failed);
+                scanner.interrupt()
+            }
+        }
+        while state.gate.load(SeqCst) == gate && tick.elapsed() < INTERVAL {
+            thread::park_timeout(
+                INTERVAL
+                    .saturating_sub(tick.elapsed())
+                    .min(Duration::from_millis(50)),
+            );
+            if tick.elapsed() < INTERVAL && !game.valid() {
+                return Err(BLOCKED);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn target() -> Target {
+        Target {
+            hwnd: 1,
+            pid: 42,
+            dpi: 96,
+            x: -2560,
+            y: 0,
+            crop: Crop::new(2560, 1440).unwrap(),
+        }
+    }
+
+    #[test]
+    fn unlock_only_never_requests_full_frame_or_input() {
+        let s = Control::default();
+        assert!(!s.status().unlock);
+        s.update(|_| UNLOCK);
+        let gate = s.gate.load(SeqCst);
+        assert!(s.status().unlock && active(gate));
+        assert_eq!(gate & ACTIONS, 0);
+        assert!(s.reserve(gate).is_none());
+        assert!(s.pause());
+        assert!(!active(s.gate.load(SeqCst)));
+        assert!(!active(gate | BUSY));
+        assert!(!active(gate | CLOSED));
+    }
+    #[test]
+    fn crop_includes_interpolation_edges_and_only_right_strip() {
+        for (w, h) in [
+            (800, 450),
+            (1280, 720),
+            (2554, 1486),
+            (2560, 1440),
+            (3440, 1440),
+            (3840, 2160),
+        ] {
+            let c = Crop::new(w, h).unwrap();
+            assert!(c.w < w / 3 && c.left > w / 2 && c.w + c.left <= w && c.top + c.h <= h);
+            let scale = (w as f64 / 2560.).min(h as f64 / 1440.);
+            for (x, y) in [(1940., 110.), (2559., 1399.)] {
+                let sx = ((x + 0.5 - 1280.) * scale + w as f64 / 2. - 0.5).floor() as u32;
+                let sy = ((y + 0.5 - 720.) * scale + h as f64 / 2. - 0.5).floor() as u32;
+                assert!(sx >= c.left && (sx + 1).min(w - 1) < c.left + c.w);
+                assert!(sy >= c.top && sy + 1 < c.top + c.h);
+            }
+            let rect = Crop::screen(RECT {
+                left: -(w as i32),
+                right: 0,
+                top: -50,
+                bottom: h as i32 - 50,
+            })
+            .unwrap();
+            assert_eq!(rect.left, c.left as i32 - w as i32);
+            assert_eq!(rect.top, c.top as i32 - 50);
+        }
+        assert!(Crop::new(799, 450).is_none());
+    }
+    #[test]
+    fn packet_keeps_original_rgba_without_second_header() {
+        let t = target();
+        let now = Instant::now();
+        let c = t.crop;
+        let mut raw = vec![0; (c.w * c.h * 4) as usize];
+        assert!(t.sample(now, t.rect(), &raw).unwrap().bytes.is_none());
+        // A minimum-count heading at the bottom, with odd x and y parity.
+        for i in 0..130 {
+            let x = 2171 + 2 * (i % 65);
+            let y = 1237 + 2 * (i / 65);
+            let k = (4 * ((y - c.top) * c.w + x - c.left)) as usize;
+            raw[k..k + 4].copy_from_slice(&[134, 200, 220, 0]);
+        }
+        let mut sample = t.sample(now, t.rect(), &raw).unwrap();
+        sample.convert_to_rgba();
+        let packet = sample.bytes.unwrap();
+        let fields: Vec<_> = packet[..24]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(fields, [2560, 1440, 1938, 108, 622, 1294]);
+        assert!(t.sample(now, t.rect(), &raw[1..]).is_none());
+        for p in raw.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        assert_eq!(&packet[24..], &raw);
+    }
+    #[test]
+    fn strided_shared_packet_matches_legacy_rgba_at_every_pixel() {
+        for (w, h) in [
+            (800, 450),
+            (1280, 720),
+            (2554, 1486),
+            (3440, 1440),
+            (3840, 2160),
+        ] {
+            let c = Crop::new(w, h).unwrap();
+            let t = Target {
+                crop: c,
+                x: -(w as i32),
+                y: -51,
+                ..target()
+            };
+            let mut rect = t.rect();
+            rect.left -= 41;
+            rect.top -= 9;
+            rect.right = t.x + w as i32;
+            let stride = (rect.right - rect.left) as usize * 4;
+            let mut raw = vec![0; stride * (rect.bottom - rect.top) as usize];
+            for (i, p) in raw.chunks_exact_mut(4).enumerate() {
+                p.copy_from_slice(&[
+                    (i % 61) as u8,
+                    (130 + i % 100) as u8,
+                    (165 + i % 90) as u8,
+                    i as u8,
+                ]);
+            }
+            let now = Instant::now();
+            let mut sample = t.sample(now, rect, &raw).unwrap();
+            sample.convert_to_rgba();
+            let packet = sample.bytes.unwrap();
+            let mut legacy = Vec::new();
+            for n in [w, h, c.left, c.top, c.w, c.h] {
+                legacy.extend_from_slice(&n.to_le_bytes())
+            }
+            for line in raw.chunks_exact(stride).skip(9) {
+                legacy.extend_from_slice(&line[41 * 4..(41 + c.w as usize) * 4]);
+            }
+            for p in legacy[24..].chunks_exact_mut(4) {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+            assert!(packet == legacy);
+            rect.left = t.rect().left + 1;
+            assert!(t.sample(now, rect, &raw).is_none());
+        }
+    }
+    #[test]
+    fn one_request_per_tick_rejects_mismatch_timeout_and_manual_interruption() {
+        let s = Scanner::default();
+        let gate = UNLOCK | super::super::FEEDING;
+        let t = Target {
+            crop: Crop::new(800, 450).unwrap(),
+            ..target()
+        };
+        let mut game = super::super::Game {
+            hwnd: t.hwnd as HWND,
+            pid: t.pid,
+            dpi: t.dpi,
+            rect: RECT {
+                left: t.x,
+                top: t.y,
+                right: t.x + 800,
+                bottom: t.y + 450,
+            },
+            protected: None,
+        };
+        let raw = vec![0; (t.crop.w * t.crop.h * 4) as usize];
+        let post = |started| {
+            s.slot.lock().unwrap().demand = Some(Demand {
+                gate,
+                target: t,
+                started,
+                claimed: false,
+                result: None,
+            })
+        };
+        assert!(s.request(gate, &game).is_none());
+        post(Instant::now() - SHARE_WAIT);
+        assert!(s.request(gate, &game).is_none());
+        post(Instant::now());
+        game.dpi += 1;
+        assert!(s.request(gate, &game).is_none());
+        game.dpi -= 1;
+        assert!(s.request(gate + super::super::EPOCH, &game).is_none());
+        assert!(s.request(gate | super::super::SHELL, &game).is_none());
+        let req = s.request(gate, &game).unwrap();
+        assert!(s.request(gate, &game).is_none());
+        s.interrupt();
+        post(Instant::now());
+        req.finish(Instant::now(), t.rect(), &raw);
+        assert!(s
+            .slot
+            .lock()
+            .unwrap()
+            .demand
+            .as_ref()
+            .unwrap()
+            .result
+            .is_none());
+        let req = s.request(gate, &game).unwrap();
+        req.finish(Instant::now(), t.rect(), &raw);
+        let result = s
+            .slot
+            .lock()
+            .unwrap()
+            .demand
+            .take()
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(result.bytes.is_none());
+    }
+    #[test]
+    fn one_slot_take_once_and_expiration_skip_stale_sequence() {
+        let t = target();
+        let now = Instant::now();
+        let mut q = Mailbox::default();
+        let first = q.offer(UNLOCK, t, now, vec![5]).unwrap();
+        assert!(q.offer(UNLOCK, t, now + INTERVAL, vec![6]).is_none());
+        assert_eq!(
+            q.current(first, UNLOCK, now).unwrap().bytes.take(),
+            Some(vec![5])
+        );
+        assert_eq!(q.current(first, UNLOCK, now).unwrap().bytes.take(), None);
+        assert!(q.current(first, UNLOCK, now + MAX_AGE).is_none());
+        let next = q.offer(UNLOCK, t, now + MAX_AGE, vec![7]).unwrap();
+        assert!(next > first + 1);
+        assert!(q.current(first, UNLOCK, now + MAX_AGE).is_none());
+        assert!(q.current(next, UNLOCK, now + MAX_AGE).is_some());
+        let after = q.offer(UNLOCK, t, now + MAX_AGE + TTL, vec![8]).unwrap();
+        assert!(after > next + 1);
+        q.pending.take();
+        assert_eq!(
+            q.offer(UNLOCK, t, now + MAX_AGE + TTL + INTERVAL, vec![9]),
+            Some(after + 1)
+        );
+    }
+    #[test]
+    fn pause_and_resume_cannot_revive_a_queued_crop() {
+        let s = Control::default();
+        s.update(|_| UNLOCK);
+        let now = Instant::now();
+        let gate = s.gate.load(SeqCst);
+        let id = s
+            .scanner
+            .slot
+            .lock()
+            .unwrap()
+            .offer(gate, target(), now, vec![1])
+            .unwrap();
+        assert!(s.pause());
+        s.update(|v| v & !COOKING);
+        let mut slot = s.scanner.slot.lock().unwrap();
+        assert!(slot.pending.is_none());
+        assert!(slot.current(id, s.gate.load(SeqCst), now).is_none());
+    }
+}

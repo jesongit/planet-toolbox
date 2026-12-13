@@ -1,0 +1,342 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod codex;
+mod cooking;
+mod diagnostics;
+mod experience;
+mod market;
+mod realtime;
+mod repeat;
+mod screenshot;
+mod share;
+mod update;
+
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::{NewWindowResponse, PageLoadEvent},
+    AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShortcutAction {
+    Ignore,
+    Cook(usize, u32),
+    Capture,
+}
+
+fn route_shortcut(
+    key: Code,
+    foreground: usize,
+    toolbox: usize,
+    game: Option<(usize, u32)>,
+) -> ShortcutAction {
+    if foreground == 0 || foreground == toolbox {
+        return ShortcutAction::Ignore;
+    }
+    match (key, game) {
+        (Code::KeyE, Some((id, pid))) if id == foreground => ShortcutAction::Cook(id, pid),
+        (Code::KeyW, Some((id, _))) if id == foreground => ShortcutAction::Capture,
+        _ => ShortcutAction::Ignore,
+    }
+}
+
+fn foreground_action(window: &WebviewWindow, key: Code) -> ShortcutAction {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let Ok(main) = window.hwnd() else {
+        return ShortcutAction::Ignore;
+    };
+    // WebView2 may focus a child HWND. Only route a stable top-level foreground window.
+    let foreground = unsafe { GetForegroundWindow() };
+    let game = unsafe { codex::win::foreground_game() }.map(|(hwnd, pid)| (hwnd as usize, pid));
+    if unsafe { GetForegroundWindow() } != foreground {
+        return ShortcutAction::Ignore;
+    }
+    route_shortcut(key, foreground as usize, main.0 as usize, game)
+}
+
+#[tauri::command]
+fn open_website() -> Result<(), &'static str> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::core::w;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    // 固定 HTTPS 地址，由系统默认浏览器打开，不接收前端传入的路径或参数。
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            w!("https://xbgd.pid.im"),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err("无法打开默认浏览器")
+    }
+}
+
+struct HotkeyReady(bool);
+
+#[tauri::command]
+fn hotkey_ready(state: tauri::State<'_, HotkeyReady>) -> bool {
+    state.0
+}
+
+#[tauri::command]
+fn hide_window(window: WebviewWindow) -> tauri::Result<()> {
+    window.hide()
+}
+
+#[tauri::command]
+fn set_pinned(window: WebviewWindow, pinned: bool) -> tauri::Result<()> {
+    window.set_always_on_top(pinned)
+}
+
+#[tauri::command]
+fn is_pinned(window: WebviewWindow) -> tauri::Result<bool> {
+    window.is_always_on_top()
+}
+
+fn show_main(window: &WebviewWindow) -> tauri::Result<()> {
+    if window.is_minimized()? {
+        window.unminimize()?;
+    }
+    window.show()?;
+    window.set_focus()
+}
+
+fn activate(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let result = show_main(&window).and_then(|_| window.emit("toolbox-focus", ()));
+    if let Err(error) = result {
+        eprintln!("无法切换工具箱窗口: {error}");
+    }
+}
+
+fn should_hide_panel(visible: bool, minimized: bool, foreground: bool) -> bool {
+    visible && !minimized && foreground
+}
+
+fn toggle_panel(app: &AppHandle) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsIconic, IsWindowVisible,
+    };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    // WebView2 may focus a child HWND. Compare the top-level foreground window.
+    let hide = window.hwnd().is_ok_and(|hwnd| unsafe {
+        should_hide_panel(
+            IsWindowVisible(hwnd.0) != 0,
+            IsIconic(hwnd.0) != 0,
+            GetForegroundWindow() == hwnd.0,
+        )
+    });
+    if hide {
+        if let Err(error) = window.hide() {
+            eprintln!("无法隐藏工具箱: {error}");
+        }
+    } else {
+        activate(app);
+    }
+}
+
+fn main() {
+    // The temporary worker must run before the single-instance plugin or any WebView.
+    let context = tauri::generate_context!();
+    let hidden = update::startup(
+        &context.config().identifier,
+        &context.package_info().version.to_string(),
+    );
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            activate(app)
+        }))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            update::check_update,
+            update::install_update,
+            update::update_ready,
+            open_website,
+            hide_window,
+            set_pinned,
+            is_pinned,
+            hotkey_ready,
+            codex::codex_hotkey_ready,
+            screenshot::screenshot_hotkey_ready,
+            codex::capture_codex,
+            codex::codex_notice,
+            codex::win::toolbox_notice,
+            codex::fertilizer_set,
+            cooking::cooking_configure,
+            cooking::cooking_status,
+            diagnostics::diagnostics_status,
+            diagnostics::diagnostics_set,
+            diagnostics::diagnostics_open,
+            experience::experience_status,
+            experience::experience_configure,
+            experience::unlock::auto_unlock_take,
+            experience::unlock::auto_unlock_valid,
+            experience::unlock::auto_unlock_finish,
+            market::read_market,
+            share::create_share_code,
+            share::read_share_code
+        ])
+        .setup(move |app| {
+            diagnostics::init(app.handle());
+            let shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyQ);
+            let registration = app
+                .global_shortcut()
+                .on_shortcut(shortcut, |app, _, event| {
+                    // MOD_NOREPEAT suppresses held keys. Ignore asynchronous releases.
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_panel(app);
+                    }
+                });
+            if let Err(error) = &registration {
+                eprintln!("无法注册 Alt+Q: {error}");
+            }
+            app.manage(HotkeyReady(registration.is_ok()));
+            let cook = Shortcut::new(Some(Modifiers::ALT), Code::KeyE);
+            let registered = app.global_shortcut().on_shortcut(cook, |app, _, event| {
+                // Windows global-hotkey registers MOD_NOREPEAT. Its asynchronous
+                // release poll can arrive after a second, intentional keystroke.
+                if event.state() != ShortcutState::Pressed || cooking::stop_running(app) {
+                    return;
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    if let ShortcutAction::Cook(id, pid) = foreground_action(&window, Code::KeyE) {
+                        cooking::request_start(app, id, pid);
+                    }
+                }
+            });
+            if let Err(error) = &registered {
+                eprintln!("无法注册 Alt+E: {error}");
+            }
+            app.manage(cooking::Control::new(registered.is_ok()));
+            codex::register(app.handle());
+            screenshot::register(app.handle());
+            experience::register(app.handle());
+
+            let show = MenuItem::with_id(app, "show", "显示工具箱", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            TrayIconBuilder::new()
+                .icon(app.default_window_icon().expect("缺少工具箱图标").clone())
+                .tooltip("星笺工具箱")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => activate(app),
+                    "quit" if !update::busy() => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        activate(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            // CSP governs resource loads. Also restrict top-level navigation and popups.
+            for config in &app.config().app.windows {
+                WebviewWindowBuilder::from_config(app, config)?
+                    .visible(!hidden)
+                    .focused(!hidden)
+                    .on_navigation(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.host_str() == Some("tauri.localhost")
+                            && url.port().is_none()
+                            || url.scheme() == "tauri" && url.host_str() == Some("localhost")
+                            || cfg!(dev)
+                                && url.origin().ascii_serialization() == "http://localhost:5186"
+                    })
+                    .on_new_window(|_, _| NewWindowResponse::Deny)
+                    .on_page_load(move |window, payload| {
+                        if !hidden
+                            && window.label() == "main"
+                            && payload.event() == PageLoadEvent::Finished
+                        {
+                            let _ = window.emit("toolbox-focus", ());
+                        }
+                    })
+                    .build()?;
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                if let Err(error) = window.hide() {
+                    eprintln!("无法隐藏工具箱: {error}");
+                }
+            }
+        })
+        .build(context)
+        .expect("星笺工具箱启动失败")
+        .run(|app, event| {
+            // Tray quit, update handoff and the event-loop exit fallback share one teardown.
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                shutdown(app);
+            }
+        });
+}
+
+fn shutdown(app: &AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static EXITING: AtomicBool = AtomicBool::new(false);
+    if EXITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    cooking::interrupt();
+    experience::shutdown(app);
+    cooking::join();
+    diagnostics::shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ShortcutAction::*;
+
+    #[test]
+    fn alt_q_only_hides_a_visible_foreground_panel() {
+        assert!(should_hide_panel(true, false, true));
+        assert!(!should_hide_panel(true, false, false)); // Visible in the background
+        assert!(!should_hide_panel(false, false, false)); // In the tray
+        assert!(!should_hide_panel(false, false, true)); // Losing foreground while hiding
+        assert!(!should_hide_panel(true, true, true)); // Minimizing
+        assert!(!should_hide_panel(true, true, false));
+    }
+
+    #[test]
+    fn only_e_can_start_cooking_and_w_remains_capture() {
+        let game = Some((10, 42));
+        assert_eq!(route_shortcut(Code::KeyE, 10, 20, game), Cook(10, 42));
+        assert_eq!(route_shortcut(Code::KeyW, 10, 20, game), Capture);
+        assert_eq!(route_shortcut(Code::KeyQ, 10, 20, game), Ignore);
+        for key in [Code::KeyE, Code::KeyW] {
+            assert_eq!(route_shortcut(key, 30, 20, None), Ignore);
+            assert_eq!(route_shortcut(key, 20, 20, None), Ignore);
+            assert_eq!(route_shortcut(key, 0, 20, None), Ignore);
+            assert_eq!(route_shortcut(key, 30, 20, game), Ignore);
+        }
+    }
+}

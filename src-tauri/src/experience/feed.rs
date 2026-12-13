@@ -1,0 +1,180 @@
+//! Independent HUD checks for stamina zero and an empty food slot, both anchored to Z.
+const CUTLERY: &[u8; 31 * 31] = include_bytes!("cutlery.bin");
+const GLYPHS: &[u8; 582] = include_bytes!("feed.bin");
+const STRIDE: usize = 1280 * 4;
+
+fn orange(frame: &[u8], x: usize, y: usize) -> bool {
+    let pixel = &frame[y * STRIDE + 4 * x..];
+    let (b, g, r) = (pixel[0] as i32, pixel[1] as i32, pixel[2] as i32);
+    r >= 125 && r - g >= 40 && g - b >= 17
+}
+
+fn isolated(frame: &[u8], x: usize, y: usize) -> bool {
+    // An adjacent digit disqualifies the zero, even when the last digit is right-aligned.
+    for side in [x - 23, x + 8] {
+        let mut ink = 0;
+        for row in y - 8..=y + 8 {
+            for col in side..side + 16 {
+                ink += orange(frame, col, row) as usize;
+                if ink >= 8 {
+                    return false;
+                }
+            }
+        }
+    }
+    let mut center = 0;
+    for row in y - 2..=y + 2 {
+        for col in x - 2..=x + 2 {
+            center += orange(frame, col, row) as usize;
+        }
+    }
+    center <= 3
+}
+
+fn matches(
+    frame: &[u8],
+    x: usize,
+    y: usize,
+    glyph: &[u8],
+    w: usize,
+    is_zero: bool,
+    threshold: f64,
+) -> bool {
+    let h = glyph.len() / w;
+    let (mut sx, mut sy, mut xx, mut yy, mut xy) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    for (j, row) in glyph.chunks_exact(w).enumerate() {
+        let offset = (y + j - h / 2) * STRIDE + (x - w / 2) * 4;
+        for (i, &v) in row.iter().enumerate() {
+            let p = &frame[offset + i * 4..];
+            // Red minus blue isolates orange ink even against a light scene.
+            let a = if is_zero {
+                p[2] as i64 - p[0] as i64
+            } else {
+                p[1] as i64
+            };
+            let b = v as i64;
+            sx += a;
+            sy += b;
+            xx += a * a;
+            yy += b * b;
+            xy += a * b;
+        }
+    }
+    let n = glyph.len() as i64;
+    let variance = n * xx - sx * sx;
+    variance > n * n * 18 * 18
+        && (n * xy - sx * sy) as f64
+            >= threshold * ((variance as f64) * ((n * yy - sy * sy) as f64)).sqrt()
+}
+
+pub(super) fn detect(frame: &[u8]) -> bool {
+    if frame.len() != 720 * STRIDE {
+        return false;
+    }
+    let (zero, z) = GLYPHS.split_at(17 * 21);
+    for y in 570..=574 {
+        for x in 1027..=1031 {
+            if !orange(frame, x - 5, y)
+                || !orange(frame, x + 5, y)
+                || !orange(frame, x, y - 7)
+                || !orange(frame, x, y + 7)
+            {
+                continue;
+            }
+            if !matches(frame, x, y, zero, 17, true, 0.88) || !isolated(frame, x, y) {
+                continue;
+            }
+            for zy in y + 30..=y + 32 {
+                for zx in x + 61..=x + 63 {
+                    if matches(frame, zx, zy, z, 15, false, 0.87) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Match the cream spoon bowl, fork and both handles against their darker gaps.
+// The source patch excludes inventory, stamina arc, digits and keycap.
+fn cutlery(frame: &[u8], x: usize, y: usize) -> bool {
+    for (dx, dy) in [(8, 8), (18, 11), (8, 23), (22, 23)] {
+        let i = (y + dy - 15) * STRIDE + (x + dx - 15) * 4;
+        let [b, g, r] = [frame[i], frame[i + 1], frame[i + 2]];
+        if g < 160 || r < 160 || b < 125 || r.abs_diff(g) > 45 || g.abs_diff(b) > 65 {
+            return false;
+        }
+    }
+    matches(frame, x, y, CUTLERY, 31, false, 0.85)
+}
+
+pub(super) fn no_food(frame: &[u8]) -> bool {
+    if frame.len() != 720 * STRIDE {
+        return false;
+    }
+    let z = &GLYPHS[17 * 21..];
+    for y in 570..=574 {
+        for x in 1089..=1093 {
+            if !cutlery(frame, x, y) {
+                continue;
+            }
+            for zy in y + 29..=y + 32 {
+                for zx in x - 1..=x + 1 {
+                    if matches(frame, zx, zy, z, 15, false, 0.87) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutlery_needs_z_but_not_zero() {
+        let mut frame = vec![0; 720 * STRIDE];
+        assert!(!no_food(&frame[..100]));
+        for (i, &v) in CUTLERY.iter().enumerate() {
+            let offset = (557 + i / 31) * STRIDE + (1076 + i % 31) * 4;
+            frame[offset..offset + 3].fill(v);
+        }
+        assert!(!no_food(&frame));
+        for (i, &v) in GLYPHS[17 * 21..].iter().enumerate() {
+            let offset = (595 + i / 15) * STRIDE + (1084 + i % 15) * 4;
+            frame[offset..offset + 3].fill(v);
+        }
+        assert!(no_food(&frame));
+        assert!(!detect(&frame));
+        frame[557 * STRIDE..588 * STRIDE].fill(220);
+        assert!(!no_food(&frame));
+    }
+
+    #[test]
+    fn requires_both_glyphs_and_no_adjacent_digit() {
+        let mut frame = vec![0; 720 * STRIDE];
+        assert!(!detect(&frame[..100]));
+        let (zero, z) = GLYPHS.split_at(17 * 21);
+        for (i, &v) in zero.iter().enumerate() {
+            let offset = (562 + i / 17) * STRIDE + (1021 + i % 17) * 4;
+            frame[offset..offset + 3].copy_from_slice(&[42, 98, v]);
+        }
+        assert!(!detect(&frame));
+        for (i, &v) in z.iter().enumerate() {
+            let offset = (595 + i / 15) * STRIDE + (1084 + i % 15) * 4;
+            frame[offset..offset + 3].fill(v);
+        }
+        assert!(detect(&frame));
+        for y in 564..=580 {
+            let offset = y * STRIDE + 1016 * 4;
+            frame[offset..offset + 3].copy_from_slice(&[42, 98, 191]);
+        }
+        assert!(!detect(&frame));
+        frame[562 * STRIDE..583 * STRIDE].fill(0);
+        assert!(!detect(&frame));
+    }
+}

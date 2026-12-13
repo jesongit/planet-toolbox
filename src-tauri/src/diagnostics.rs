@@ -1,0 +1,413 @@
+//! Local diagnostics. Producers publish only typed counters, never strings or frames.
+mod storage;
+#[cfg(test)]
+mod tests;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+        mpsc::{self, RecvTimeoutError},
+        Arc, Mutex, OnceLock,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tauri::{AppHandle, Manager};
+use windows_sys::Win32::{
+    Foundation::FILETIME,
+    System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::{
+            GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes, ALL_PROCESSOR_GROUPS,
+        },
+    },
+};
+
+const INTERVAL: Duration = Duration::from_secs(5);
+const DISK: &str = "诊断日志写入失败，请检查磁盘空间、日志目录及文件权限";
+const PREF: &str = "无法访问调试开关，请检查本地数据目录及权限";
+const START: &str = "无法启动诊断线程";
+const MISSING: &str = "诊断服务不可用";
+
+macro_rules! labels {
+    ($name:ident, $($key:ident => $label:literal),+ $(,)?) => {
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+        pub(crate) enum $name { $($key),+ }
+        impl $name { const LABELS:&'static [&'static str]=&[$($label),+]; }
+    }
+}
+labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback");
+const _: () = assert!(Feature::LABELS.len() <= u64::BITS as usize);
+labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed");
+
+#[derive(Default)]
+struct Counts {
+    hit: AtomicU64,
+    sent: AtomicU64,
+    blocked: [AtomicU64; Reason::LABELS.len()],
+    // Pack count and sum together so a sample cannot straddle two windows.
+    elapsed: AtomicU64,
+}
+const ONE: u64 = 1 << 40;
+#[derive(Default)]
+struct Metrics {
+    active: AtomicBool,
+    switches: AtomicU64,
+    size: AtomicU64,
+    counts: [Counts; Feature::LABELS.len()],
+}
+static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
+fn metrics() -> &'static Arc<Metrics> {
+    METRICS.get_or_init(Default::default)
+}
+pub(crate) fn is_enabled() -> bool {
+    metrics().active.load(Acquire)
+}
+fn count(f: Feature, add: impl FnOnce(&Counts)) {
+    let m = metrics();
+    if m.active.load(Acquire) {
+        add(&m.counts[f as usize]);
+    }
+}
+pub(crate) fn hit(f: Feature) {
+    count(f, |c| {
+        c.hit.fetch_add(1, Relaxed);
+    });
+}
+pub(crate) fn sent(f: Feature) {
+    count(f, |c| {
+        c.sent.fetch_add(1, Relaxed);
+    });
+}
+pub(crate) fn blocked(f: Feature, r: Reason) {
+    count(f, |c| {
+        c.blocked[r as usize].fetch_add(1, Relaxed);
+    });
+}
+pub(crate) fn timing(f: Feature, d: Duration) {
+    count(f, |c| {
+        c.elapsed
+            .fetch_add(ONE + d.as_micros().min(60_000_000) as u64, Relaxed);
+    });
+}
+pub(crate) fn resolution(w: u32, h: u32) {
+    if is_enabled() {
+        metrics().size.store((w as u64) << 32 | h as u64, Relaxed);
+    }
+}
+// Keep current switches, including changes made before diagnostics was enabled.
+pub(crate) fn enabled(f: Feature, on: bool) {
+    let bit = 1u64 << (f as usize);
+    if on {
+        metrics().switches.fetch_or(bit, Relaxed);
+    } else {
+        metrics().switches.fetch_and(!bit, Relaxed);
+    }
+}
+impl Metrics {
+    fn drain(&self) -> Value {
+        let mut out = json!({});
+        for (&name, c) in Feature::LABELS.iter().zip(&self.counts) {
+            let hit = c.hit.swap(0, Relaxed);
+            let sent = c.sent.swap(0, Relaxed);
+            let t = c.elapsed.swap(0, Relaxed);
+            let mut reasons = json!({});
+            for (&kind, v) in Reason::LABELS.iter().zip(&c.blocked) {
+                let n = v.swap(0, Relaxed);
+                if n > 0 {
+                    reasons[kind] = json!(n);
+                }
+            }
+            if hit > 0
+                || sent > 0
+                || t > 0
+                || reasons.as_object().is_some_and(|map| !map.is_empty())
+            {
+                let n = t / ONE;
+                out[name] = json!({"hit":hit,"sent":sent,"blocked":reasons,"samples":n,"mean_us":(t%ONE).checked_div(n)});
+            }
+        }
+        out
+    }
+}
+
+#[derive(Serialize, Default, Clone, Copy)]
+pub(crate) struct Status {
+    enabled: bool,
+    error: &'static str,
+    cpu: Option<f64>,
+    memory: Option<f64>,
+}
+#[derive(Default)]
+struct Sampler {
+    previous: Option<(Instant, u64)>,
+}
+fn round(x: f64) -> f64 {
+    (x * 100.).round() / 100.
+}
+impl Sampler {
+    fn sample(&mut self) -> (Option<f64>, Option<f64>) {
+        unsafe {
+            let proc = GetCurrentProcess();
+            let mut usage = PROCESS_MEMORY_COUNTERS::default();
+            let memory = (K32GetProcessMemoryInfo(
+                proc,
+                &mut usage,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ) != 0)
+                .then(|| round(usage.WorkingSetSize as f64 / 1048576.));
+            let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+            let cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+            if cores == 0
+                || GetProcessTimes(proc, &mut start, &mut end, &mut kernel, &mut user) == 0
+            {
+                self.previous = None;
+                return (None, memory);
+            }
+            let ticks = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+            let total = ticks(kernel) + ticks(user);
+            let now = Instant::now();
+            let cpu = self
+                .previous
+                .replace((now, total))
+                .and_then(|(then, last)| {
+                    let seconds = now.duration_since(then).as_secs_f64();
+                    let delta = total.checked_sub(last)?;
+                    (seconds > 0.).then(|| {
+                        round((delta as f64 / (100_000. * seconds * cores as f64)).min(100.))
+                    })
+                });
+            (cpu, memory)
+        }
+    }
+}
+struct Writer {
+    sampler: Sampler,
+    storage: storage::Logs,
+    previous: Instant,
+}
+impl Writer {
+    fn record(
+        &mut self,
+        kind: &'static str,
+        metrics: &Metrics,
+        status: &Mutex<Status>,
+    ) -> std::io::Result<()> {
+        let (cpu, memory) = self.sampler.sample();
+        let dimensions = metrics.size.load(Relaxed);
+        let mask = metrics.switches.load(Relaxed);
+        let enabled: Vec<_> = Feature::LABELS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &name)| (mask & (1 << i) != 0).then_some(name))
+            .collect();
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.previous).as_millis();
+        self.previous = now;
+        let mut line = serde_json::to_vec(
+            &json!({"event":kind,"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),"version":env!("CARGO_PKG_VERSION"),"elapsed_ms":elapsed,"cpu_percent":cpu,"working_set_mib":memory,"resolution":(dimensions!=0).then_some([dimensions>>32,dimensions&0xffff_ffff]),"enabled":enabled,"actions":metrics.drain()}),
+        )?;
+        line.push(b'\n');
+        self.storage.write(&line, kind == "stop")?;
+        let mut s = status.lock().unwrap();
+        s.cpu = cpu;
+        s.memory = memory;
+        Ok(())
+    }
+}
+// The switch represents the persisted choice. If that choice cannot be cleared,
+// leave the switch on so the user can retry disabling it, but stop sampling.
+fn failed_write(root: &std::path::Path, status: &Mutex<Status>) {
+    let retained = storage::mark(root, false).is_err();
+    let mut s = status.lock().unwrap();
+    s.enabled = retained;
+    s.cpu = None;
+    s.memory = None;
+    s.error = if retained {
+        "写入失败，采样已停止。无法清除开关，重启后可能再次启用，请重试关闭"
+    } else {
+        DISK
+    };
+}
+struct Worker {
+    stop: mpsc::SyncSender<()>,
+    join: thread::JoinHandle<()>,
+}
+struct Service {
+    root: Option<PathBuf>,
+    status: Arc<Mutex<Status>>,
+    metrics: Arc<Metrics>,
+    worker: Option<Worker>,
+    closed: bool,
+}
+impl Service {
+    fn new(root: Option<PathBuf>, metrics: Arc<Metrics>) -> Self {
+        let mut this = Self {
+            root,
+            status: Default::default(),
+            metrics,
+            worker: None,
+            closed: false,
+        };
+        match this.root.as_ref().and_then(|p| storage::marked(p).ok()) {
+            Some(true) => {
+                this.start();
+                if !this.status().enabled {
+                    if let Some(path) = &this.root {
+                        failed_write(path, &this.status);
+                    }
+                }
+            }
+            Some(false) => (),
+            None => this.status.lock().unwrap().error = PREF,
+        }
+        this
+    }
+    fn status(&self) -> Status {
+        *self.status.lock().unwrap()
+    }
+    fn start(&mut self) {
+        let Some(root) = &self.root else { return };
+        let Ok(storage) = storage::Logs::new(root) else {
+            self.status.lock().unwrap().error = DISK;
+            return;
+        };
+        let mut writer = Writer {
+            storage,
+            sampler: Sampler::default(),
+            previous: Instant::now(),
+        };
+        self.metrics.size.store(0, Relaxed);
+        self.metrics.drain();
+        if writer.record("start", &self.metrics, &self.status).is_err() {
+            self.status.lock().unwrap().error = DISK;
+            return;
+        }
+        let root = root.clone();
+        let (tx, rx) = mpsc::sync_channel(0);
+        let metrics = self.metrics.clone();
+        let status = self.status.clone();
+        self.status.lock().unwrap().enabled = true;
+        self.metrics.active.store(true, Release);
+        let join = thread::Builder::new()
+            .name("diagnostics".into())
+            .spawn(move || loop {
+                let stopping = !matches!(rx.recv_timeout(INTERVAL), Err(RecvTimeoutError::Timeout));
+                if writer
+                    .record(if stopping { "stop" } else { "sample" }, &metrics, &status)
+                    .is_err()
+                {
+                    metrics.active.store(false, Release);
+                    failed_write(&root, &status);
+                    break;
+                }
+                if stopping {
+                    break;
+                }
+            });
+        match join {
+            Ok(join) => self.worker = Some(Worker { stop: tx, join }),
+            Err(_) => {
+                self.metrics.active.store(false, Release);
+                *self.status.lock().unwrap() = Status {
+                    error: START,
+                    ..Default::default()
+                };
+            }
+        }
+    }
+    fn stop(&mut self) {
+        self.metrics.active.store(false, Release);
+        if let Some(worker) = self.worker.take() {
+            drop(worker.stop);
+            if worker.join.join().is_err() {
+                self.status.lock().unwrap().error = DISK;
+            }
+        }
+        let mut s = self.status.lock().unwrap();
+        s.enabled = false;
+        s.cpu = None;
+        s.memory = None;
+    }
+    fn set(&mut self, on: bool) -> Status {
+        if self.closed {
+            return self.status();
+        }
+        let Some(path) = self.root.clone() else {
+            return self.status();
+        };
+        if self.status().enabled == on && self.status().error.is_empty() {
+            return self.status();
+        }
+        self.status.lock().unwrap().error = "";
+        self.stop();
+        if !on {
+            if storage::mark(&path, false).is_err() {
+                failed_write(&path, &self.status);
+            }
+        } else if storage::mark(&path, true).is_err() {
+            self.status.lock().unwrap().error = PREF;
+        } else {
+            self.start();
+            if !self.status().enabled {
+                failed_write(&path, &self.status);
+            }
+        }
+        self.status()
+    }
+}
+static SERVICE: OnceLock<Mutex<Service>> = OnceLock::new();
+pub(crate) fn init(app: &AppHandle) {
+    let id = &app.config().identifier;
+    let valid = if cfg!(feature = "update-test") {
+        id.starts_with("im.pid.xbgd.toolbox.test.")
+    } else {
+        id == "im.pid.xbgd.toolbox"
+    };
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .filter(|p| valid && p.file_name() == Some(id.as_ref()));
+    SERVICE.get_or_init(|| Mutex::new(Service::new(root, metrics().clone())));
+}
+pub(crate) fn shutdown() {
+    if let Some(service) = SERVICE.get() {
+        let mut s = service.lock().unwrap();
+        s.closed = true;
+        s.stop();
+    }
+}
+#[tauri::command]
+pub(crate) fn diagnostics_status() -> Status {
+    SERVICE
+        .get()
+        .map(|s| s.lock().unwrap().status())
+        .unwrap_or(Status {
+            error: MISSING,
+            ..Default::default()
+        })
+}
+#[tauri::command]
+pub(crate) fn diagnostics_set(enabled: bool) -> Status {
+    SERVICE
+        .get()
+        .map(|s| s.lock().unwrap().set(enabled))
+        .unwrap_or(Status {
+            error: MISSING,
+            ..Default::default()
+        })
+}
+#[tauri::command]
+pub(crate) fn diagnostics_open() -> Result<(), &'static str> {
+    let root = SERVICE
+        .get()
+        .and_then(|s| s.lock().unwrap().root.clone())
+        .ok_or(MISSING)?;
+    storage::open(&root).map_err(|_| "无法打开本地日志目录")
+}

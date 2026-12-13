@@ -1,0 +1,38 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { backgroundKeys, foregroundKeys, startupNotice } from '../src/startup.ts'
+
+test('Alt+S 仅保存前台游戏原图，独立于 Alt+W 录入和工具箱前台快捷键', () => {
+  const shots = backgroundKeys.filter(([key]) => key === 'Alt + S')
+  assert.equal(shots.length, 1)
+  assert.match(shots[0][1], /前台游戏.*原尺寸 PNG/)
+  assert.match(shots[0][2], /图片\/星笺工具箱.*不录入图鉴/)
+  assert.ok(backgroundKeys.some(([key, text]) => key === 'Alt + W' && text.includes('导入图鉴')))
+  assert.ok(foregroundKeys.every(([key]) => key !== 'Alt + S'))
+})
+
+test('Alt+E 再按停止烹饪，Alt+Q 独立呼出搜索', () => {
+  const bindings = new Map(backgroundKeys.map(([key, ...text]) => [key, text.join(' ')]))
+  assert.equal(bindings.size, backgroundKeys.length)
+  assert.match(bindings.get('Alt + Q'), /呼出工具箱.*选中搜索词/)
+  assert.doesNotMatch(bindings.get('Alt + Q'), /烹饪/)
+  assert.match(bindings.get('Alt + E'), /游戏.*开始自动烹饪.*再按停止/)
+  assert.doesNotMatch(bindings.get('Alt + E'), /任意键|点击鼠标|鼠标点击/)
+  assert.ok(!bindings.has('Alt + 1'))
+})
+
+test('工具箱前台 Alt+Q 收起到托盘，只有 Tab 双向切换搜索范围，保留聚焦与上下选择', () => {
+  assert.deepEqual(foregroundKeys.filter(([key]) => key.includes('Alt')), [['Alt + Q', '收起工具箱到托盘']])
+  assert.deepEqual(foregroundKeys.filter(([, text]) => text.includes('范围')).map(([key]) => key), ['Tab / Shift + Tab'])
+  assert.ok(foregroundKeys.some(([key]) => key === 'Ctrl + K'))
+  assert.ok(foregroundKeys.some(([key]) => key === '↑ / ↓'))
+})
+
+test('首次打开显示快捷键，同版和回退不弹窗，升级按数字比较版本', () => {
+  assert.equal(startupNotice(null, '0.2.0'), 'welcome')
+  assert.equal(startupNotice('0.2.0', '0.2.0'), null)
+  assert.equal(startupNotice('0.10.0', '0.9.9'), null)
+  for (const next of ['0.9.10', '0.10.0', '1.0.0']) {
+    assert.equal(startupNotice('0.9.9', next), 'updated')
+  }
+})

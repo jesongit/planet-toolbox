@@ -1,0 +1,401 @@
+import { cookingScan, type decodeCooking } from './proficiency.ts'
+import { recordTitle, starTitle } from './starTitle.ts'
+// All geometry is in 2560 × 1440 game client pixels, excluding window chrome.
+export const categories = { creatures: '生物', cooking: '菜肴', furniture: '家具', appearance: '服饰', other: '杂物' }
+type Kind = keyof typeof categories
+type Entry = { name: string; key: string; max: number; kind: string }
+type Hit = { name: string; key: string; value: number }
+export type Scan = { kind: Kind; proficiency?: boolean; record?: true; hits: Hit[] }
+type Pattern = { name: string; pixels: Float32Array }
+type Box = { x: number; y: number; w: number; h: number }
+const W = 2560, H = 1440
+
+function normalize(a: Float32Array) {
+  let sum = 0, square = 0
+  for (const v of a) { sum += v; square += v * v }
+  const mean = sum / a.length, scale = 1 / Math.sqrt(Math.max(1, square - sum * mean))
+  for (let i = 0; i < a.length; i++) a[i] = (a[i] - mean) * scale
+  return a
+}
+function dot(a: Float32Array, b: Float32Array) {
+  let s = 0
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i]
+  return s
+}
+type Glyph = { advance: number; x: number; y: number; w: number; h: number; pixels: Uint8Array }
+
+// Compose on the original baseline before cropping. A separate tight crop per character
+// would stretch short glyphs and erase the original spacing between adjacent letters.
+function compose(chars: string[], glyphs: Map<string, Glyph>) {
+  const stride = (chars.length + 2) * 31, image = new Uint8Array(stride * 62)
+  let cursor = 0, left = stride, right = -1, top = 62, bottom = -1
+  for (const char of chars) {
+    const glyph = glyphs.get(char + (cursor % 4))
+    if (!glyph) throw Error(`图鉴模板缺少字符 ${char}`)
+    const { x, y, w, h, pixels, advance } = glyph
+    const start = Math.floor(cursor / 4) + x
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const v = pixels[j*w+i], p = (j+y)*stride + start+i
+      if (v > image[p]) image[p] = v
+      if (v <= 100) continue
+      left = Math.min(left, start+i); right = Math.max(right, start+i)
+      top = Math.min(top, j+y); bottom = Math.max(bottom, j+y)
+    }
+    cursor += advance
+  }
+  if (right < left) throw Error('图鉴模板为空')
+  // Same half-pixel bilinear sampling as the original offline whole-name resize.
+  const width = chars.length * 24, out = new Float32Array(width * 24)
+  for (let j = 0; j < 24; j++) {
+    const y = Math.max(top, Math.min(bottom, top + (j+.5)*(bottom-top+1)/24 - .5))
+    const dy = y - Math.floor(y)
+    for (let i = 0; i < width; i++) {
+      const x = Math.max(left, Math.min(right, left + (i+.5)*(right-left+1)/width - .5))
+      const dx = x - Math.floor(x), p = Math.floor(y)*stride + Math.floor(x)
+      const a = image[p]*(1-dx) + image[p+1]*dx
+      const b = image[p+stride]*(1-dx) + image[p+stride+1]*dx
+      out[j*width+i] = Math.round(a*(1-dy) + b*dy)
+    }
+  }
+  return normalize(out)
+}
+
+export function decodeTemplates(data: ArrayBuffer) {
+  const end = 4 + new DataView(data).getUint32(0, true)
+  const [names, metrics]: [string[], [string, number[]][]] = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, end - 4)))
+  const glyphs = new Map<string, Glyph>()
+  let offset = end
+  for (const [key, [advance, x, y, w, h]] of metrics) {
+    glyphs.set(key, { advance, x, y, w, h, pixels: new Uint8Array(data, offset, w*h) })
+    offset += w*h
+  }
+  if (offset + 33 * 51 + 96 * 24 + 24 * 24 !== data.byteLength) throw Error('图鉴模板不完整')
+  const words = new Map<number, Pattern[]>()
+  for (const name of names) {
+    const chars = Array.from(name), n = chars.length
+    if (n > 10) continue
+    if (!words.has(n)) words.set(n, [])
+    words.get(n)!.push({ name, pixels: compose(chars, glyphs) })
+  }
+  function readMask(size: number) {
+    const values = new Uint8Array(data, offset, size)
+    offset += size
+    return normalize(Float32Array.from(values))
+  }
+  return { words, question: readMask(33*51), unlockTitle: readMask(96*24), unlockStar: readMask(24*24) }
+}
+type Templates = ReturnType<typeof decodeTemplates>
+
+function frame(buffer: ArrayBuffer) {
+  const header = new DataView(buffer), width = header.getUint32(0, true), height = header.getUint32(4, true)
+  if (width < 800 || height < 450 || buffer.byteLength !== 8 + width * height * 4) throw Error('请放大游戏窗口后重试')
+  const rgba = new Uint8Array(buffer, 8), gray = new Uint8Array(W * H), gold = new Int16Array(W * H)
+  // Preserve aspect ratio. Extra margins are excluded on wider/taller windows.
+  const scale = Math.min(width / W, height / H)
+  const source = new Uint8Array(width * height)
+  const color = new Int16Array(width * height)
+  for (let i = 0; i < source.length; i++) {
+    const r = rgba[4*i], g = rgba[4*i+1], b = rgba[4*i+2]
+    source[i] = (77 * r + 150 * g + 29 * b) >> 8
+    color[i] = Math.min(r, g) - b
+  }
+  if (width === W && height === H) return { gray: source, gold: color }
+  for (let y = 0, i = 0; y < H; y++) {
+    const sy = Math.max(0, Math.min(height - 1.001, (y + .5 - H / 2) * scale + height / 2 - .5))
+    const v = sy % 1, row = Math.floor(sy) * width
+    for (let x = 0; x < W; x++, i++) {
+      const sx = Math.max(0, Math.min(width - 1.001, (x + .5 - W / 2) * scale + width / 2 - .5))
+      const u = sx % 1, k = row + Math.floor(sx)
+      gray[i] = (source[k] * (1-u) + source[k+1] * u) * (1-v) + (source[k+width] * (1-u) + source[k+width+1] * u) * v
+      gold[i] = color[k + (u >= .5 ? 1 : 0) + (v >= .5 ? width : 0)]
+    }
+  }
+  return { gray, gold }
+}
+
+// Merge horizontal ink runs separated by small character gaps, then adjacent rows.
+function boxes(gray: Uint8Array, area: Box, light = false, threshold = 150, gap = 12, stride = W, offset = 0) {
+  type Run = { left: number; right: number; box: Box }
+  const active: Run[][] = [], regions = new Set<Box>()
+  for (let y = area.y; y < area.y + area.h; y++) {
+    const row: Run[] = []
+    let left = -1, right = -1
+    for (let x = area.x; x <= area.x + area.w; x++) {
+      const v = gray[y * stride + x - offset]
+      if (x < area.x + area.w && (light ? v > threshold : v < threshold)) {
+        if (left < 0) left = x
+        right = x
+      } else if (left >= 0 && (x - right > gap || x === area.x + area.w)) {
+        const box = { x: left, y, w: right - left + 1, h: 1 }
+        const connected = new Set<Box>()
+        for (const runs of active) for (const run of runs) {
+          if (run.right + gap + 1 >= left && run.left <= right + gap + 1) connected.add(run.box)
+        }
+        let end = right
+        for (const a of connected) {
+          box.x = Math.min(box.x, a.x); end = Math.max(end, a.x + a.w - 1)
+          box.y = Math.min(box.y, a.y); regions.delete(a)
+        }
+        box.w = end - box.x + 1; box.h = y - box.y + 1
+        for (const runs of [...active, row]) for (const run of runs) if (connected.has(run.box)) run.box = box
+        regions.add(box); row.push({ left, right, box }); left = -1
+      }
+    }
+    active.push(row)
+    if (active.length > 5) active.shift()
+  }
+  return [...regions]
+}
+function sample(gray: Uint8Array, box: Box, n: number, light = false, stride = W, offset = 0) {
+  const width = 24 * n, pixels = new Float32Array(width * 24)
+  for (let j = 0; j < 24; j++) for (let i = 0; i < width; i++) {
+    const x = box.x + (i + .5) * box.w / width - .5, y = box.y + (j + .5) * box.h / 24 - .5
+    const k = Math.floor(y) * stride + Math.floor(x) - offset, u = x % 1, v = y % 1
+    const value = (gray[k] * (1-u) + gray[k+1] * u) * (1-v) + (gray[k+stride] * (1-u) + gray[k+stride+1] * u) * v
+    pixels[j * width + i] = light ? value : -value
+  }
+  return normalize(pixels)
+}
+function page(gray: Uint8Array, templates: Templates) {
+  for (const winter of [false, true]) {
+    const heads = boxes(gray, { x: 155, y: 22, w: 202, h: 80 }, winter, winter ? 220 : 136)
+    for (const box of heads) {
+      if (box.h < 26 || box.h > 46 || box.w < 58 || box.w > 180) continue
+      const n = winter ? 5 : 2, pixels = sample(gray, box, n, winter)
+      for (const kind of Object.keys(categories) as Kind[]) {
+        if (winter && kind !== 'creatures') continue
+        const pattern = templates.words.get(n)?.find(t => t.name === (winter ? '沐雪季万象' : categories[kind]))
+        if (pattern && dot(pixels, pattern.pixels) > .62) return { kind, winter }
+      }
+    }
+  }
+  throw Error('请打开图鉴或烹饪列表，或在「图鉴解锁」「破纪录！星级提升」提示出现时按 Alt+W')
+}
+
+function unlocked(gray: Uint8Array, x: number, y: number, question: Float32Array) {
+  // Includes the extra caption above recipe names. Missing or occluded regions are unsafe.
+  if (x + 150 >= W || y < 280) return false
+  for (let top = y - 148; top <= y - 78; top += 2) for (let left = x + 86; left <= x + 116; left += 2) {
+    let sum = 0, square = 0, cross = 0, k = 0
+    for (let j = 0; j < 51; j++) {
+      const start = (top + j) * W + left
+      for (let i = start; i < start + 33; i++) {
+        const v = gray[i] - 240
+        sum += v; square += v * v; cross += v * question[k++]
+      }
+    }
+    if (cross > .60 * Math.sqrt(Math.max(1, square - sum * sum / k))) return false
+  }
+  return true
+}
+
+// Test the three possible symmetric star arrangements. White outlines separate stars on gold badges.
+function stars(gold: Int16Array, x: number, y: number, winter: boolean) {
+  const pitch = winter ? 26.5 : 32.5
+  const at = (dx: number, dy: number) => gold[(y - 49 + dy) * W + x + Math.round(dx)]
+  const badge = winter && at(-48, 0) > 55 && at(48, 0) > 55
+  const present = (dx: number) => {
+    let center = 0, left = 0, right = 0
+    for (let j = -5; j <= 5; j++) for (let i = -4; i <= 4; i++) center += at(dx+i, j)
+    for (let i = -4; i <= 4; i++) {
+      right += Math.min(...[9,10,11,12,13,14,15].map(r => at(dx+r,i)))
+      left += Math.min(...[9,10,11,12,13,14,15].map(r => at(dx-r,i)))
+    }
+    return center / 99 > 75 && (!badge || center / 99 - Math.max(left, right) / 9 > 43)
+  }
+  const mid = present(0), l = present(-pitch), r = present(pitch)
+  if (mid) return l === r ? (l ? 3 : 1) : 0
+  return present(-pitch/2) && present(pitch/2) ? 2 : 0
+}
+
+const recordMask = normalize(recordTitle.slice()), promotionMask = normalize(starTitle.slice())
+
+// The exclamation mark leaves a gap before 星级提升. Verify both gold text runs independently.
+function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, items: Entry[], stride = W, offset = 0): Scan | undefined {
+  const strip = { x: 1970, y: 140, w: 480, h: 1100 }
+  const headings = boxes(gray, strip, false, 194, 12, stride, offset).filter(b => b.w >= 109 && b.w <= 144 && b.h >= 28 && b.h <= 37)
+  function matchesTitle(box: Box, mask: Float32Array) {
+    let yellow = 0
+    for (let y = box.y; y < box.y+box.h; y += 2) for (let x = box.x; x < box.x+box.w; x += 2) {
+      if (gold[y*stride+x-offset] > 65) yellow++
+    }
+    return yellow >= 130 && dot(sample(gray, box, 4, true, stride, offset), mask) >= .72
+  }
+  // A cropped automatic scan must not choose between two overlapping unlock notifications.
+  // The manual full-frame path still returns the first complete match.
+  let result: Scan | undefined
+  let sawTitle = false
+  for (const title of headings) {
+    if (title.x + title.w > 2315) continue
+    const promotion = title.w <= 120
+    if (promotion) {
+      if (!matchesTitle(title, recordMask) || !headings.some(b => b.w >= 127 && Math.abs(b.x-title.x-139) <= 3 &&
+        Math.abs(b.y-title.y) <= 2 && matchesTitle(b, promotionMask))) continue
+    } else if (title.w < 127 || !matchesTitle(title, templates.unlockTitle)) continue
+    if (offset && sawTitle) return
+    sawTitle = true
+    const row = { x: title.x-10, y: title.y+38, w: Math.min(330, W-title.x-12), h: 48 }
+    const runs = boxes(gray, row, false, 150, 12, stride, offset)
+    const labels = runs.filter(b => Math.abs(b.x-title.x) < 9 && b.h >= 26 && b.h <= 39)
+    if (labels.length !== 1) continue
+    const label = labels[0], n = Math.round(label.w/34.7)
+    // Never match a shorter creature name from the visible prefix of a split or cropped label.
+    if (!n || (promotion && (label.x+label.w >= row.x+row.w || runs.some(b => b !== label && b.w > 4 && b.h > 4)))) continue
+    const pixels = sample(gray, label, n, false, stride, offset)
+    let best = 0, second = 0, name = ''
+    for (const word of templates.words.get(n) ?? []) {
+      const score = dot(pixels, word.pixels)
+      if (score > best) { second = best; best = score; name = word.name }
+      else second = Math.max(second, score)
+    }
+    const matches = items.filter(i => i.name === name && i.max && Object.hasOwn(categories, i.kind))
+    if (best < .78 || best-second < .06 || matches.length !== 1) continue
+    const { key, kind } = matches[0]
+    if (promotion && kind !== 'creatures') continue
+    let value = 1
+    if (kind === 'creatures') {
+      // Unlock stars are muted, left aligned and below the name, unlike the codex grid.
+      const region = { x: title.x-3, y: title.y+88, w: promotion ? 158 : 114, h: 40 }
+      const marks = boxes(gray, region, false, 207, 1, stride, offset)
+        .filter(b => promotion ? b.w > 2 || b.h > 2 : b.w > 4 && b.h > 4).sort((a,b) => a.x-b.x)
+      if (!marks.length || marks.length > 3 || marks.some((b,i) =>
+        b.w < 16 || b.w > 26 || b.h < 16 || b.h > 26 || Math.abs(b.y + b.h/2 - title.y - 108) > 6 ||
+        (i ? b.x-marks[i-1].x < 24 || b.x-marks[i-1].x > 40 : Math.abs(b.x-title.x-8) > 7) ||
+        dot(sample(gray, b, 1, true, stride, offset), templates.unlockStar) < .64)) continue
+      if (promotion && marks.length < 2) continue
+      value = marks.length
+    }
+    result = { kind: kind as Kind, hits: [{ key, name, value }] }
+    if (promotion) result.record = true
+    if (!offset) return result
+  }
+  return result
+}
+
+// Keep the full client's pixel centres even though the native buffer contains only the banner.
+// The scan is synchronous and never returns the scratch planes. Reuse them across polling ticks.
+const unlockArea = { x: 1940, y: 110, w: 620, h: 1290 }
+function unlockScratch() {
+  const { w, h } = unlockArea
+  return { gray: new Uint8Array(w*h), gold: new Int16Array(w*h), columns: new Int32Array(w), weights: new Float64Array(w) }
+}
+let scratch: ReturnType<typeof unlockScratch> | undefined
+function luma(p: Uint8Array, k: number) {
+  return (77*p[k] + 150*p[k+1] + 29*p[k+2]) >> 8
+}
+
+export function recognizeUnlock(buffer: ArrayBuffer, templates: Templates, items: Entry[]): Scan | undefined {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 24) return
+  const header = new DataView(buffer)
+  const width = header.getUint32(0, true), height = header.getUint32(4, true)
+  const left = header.getUint32(8, true), top = header.getUint32(12, true)
+  const cw = header.getUint32(16, true), ch = header.getUint32(20, true)
+  if (width < 800 || height < 450 || width*height > 33_554_432 || left+cw > width || top+ch > height ||
+      !cw || !ch || buffer.byteLength !== 24 + cw*ch*4) return
+  const { x, y, w, h } = unlockArea
+  const scale = Math.min(width/W, height/H)
+  const sx = (i: number) => Math.max(0, Math.min(width - 1.001, (i + .5 - W/2) * scale + width/2 - .5))
+  const sy = (i: number) => Math.max(0, Math.min(height - 1.001, (i + .5 - H/2) * scale + height/2 - .5))
+  // Reject missing taps rather than filling gaps with black or data from the previous invocation.
+  const direct = width === W && height === H
+  if (direct) {
+    if (left > x || top > y || left+cw < x+w || top+ch < y+h) return
+  } else if (left > Math.floor(sx(x)) || top > Math.floor(sy(y)) ||
+      left+cw < Math.floor(sx(x+w-1))+2 || top+ch < Math.floor(sy(y+h-1))+2) return
+  const { gray, gold, columns, weights } = scratch ??= unlockScratch()
+  const rgba = new Uint8Array(buffer, 24), pitch = cw*4
+  if (direct) {
+    for (let j = 0, i = 0; j < h; j++) {
+      let k = (y+j-top)*pitch + (x-left)*4
+      for (let a = 0; a < w; a++, i++, k += 4) {
+        gray[i] = luma(rgba, k)
+        gold[i] = Math.min(rgba[k], rgba[k+1]) - rgba[k+2]
+      }
+    }
+  } else {
+    for (let a = 0; a < w; a++) {
+      const pos = sx(x+a)
+      columns[a] = (Math.floor(pos)-left)*4
+      weights[a] = pos % 1
+    }
+    for (let j = 0, i = 0; j < h; j++) {
+      const pos = sy(y+j), v = pos % 1, row = (Math.floor(pos)-top)*pitch
+      for (let a = 0; a < w; a++, i++) {
+        const k = row+columns[a], u = weights[a]
+        gray[i] = (luma(rgba, k)*(1-u) + luma(rgba, k+4)*u)*(1-v) +
+          (luma(rgba, k+pitch)*(1-u) + luma(rgba, k+pitch+4)*u)*v
+        const c = k + (u >= .5 ? 4 : 0) + (v >= .5 ? pitch : 0)
+        gold[i] = Math.min(rgba[c], rgba[c+1]) - rgba[c+2]
+      }
+    }
+  }
+  return unlockScan(gray, gold, templates, items, w, y*w+x)
+}
+
+export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entry[], recipes?: ReturnType<typeof decodeCooking>): Scan {
+  const { gray, gold } = frame(buffer)
+  const unlock = unlockScan(gray, gold, templates, items)
+  if (unlock) return unlock
+  const cooking = recipes && cookingScan(gray, gold, recipes, items)
+  if (cooking) return cooking
+  const { kind, winter } = page(gray, templates)
+  const entries = new Map<string, Entry | null>()
+  for (const item of items) if (item.kind === kind && item.max) entries.set(item.name, entries.has(item.name) ? null : item)
+  const hits = new Map<string, Hit>()
+  for (const box of boxes(gray, { x: 60, y: 156, w: 2360, h: 1270 })) {
+    const { w, h } = box, x = box.x + (w >> 1), y = box.y + (h >> 1)
+    if (h < 26 || h > 39 || w < 25 || w > 347 || y < 265) continue
+    if (!winter) {
+      const first = kind === 'creatures' || kind === 'cooking' ? 334 : 306
+      if (Math.abs(x - first - 368.7 * Math.round((x - first) / 368.7)) > 14) continue
+    }
+    const n = Math.round(w / 34.7), pixels = sample(gray, box, n)
+    let best = 0, runner = 0, name = ''
+    for (const pattern of templates.words.get(n) ?? []) {
+      const score = dot(pixels, pattern.pixels)
+      if (score > best) { runner = best; best = score; name = pattern.name }
+      else runner = Math.max(runner, score)
+    }
+    // At small scales a one-pixel crop offset can dominate the difference between two short names.
+    if (best > .60 && (best < .78 || best - runner < .06)) {
+      const shifts = [-1, 0, 1].flatMap(dx => [-1, 0, 1].map(dy => sample(gray, { ...box, x: box.x + dx, y: box.y + dy }, n)))
+      best = runner = 0
+      for (const pattern of templates.words.get(n) ?? []) {
+        const score = Math.max(...shifts.map(p => dot(p, pattern.pixels)))
+        if (score > best) { runner = best; best = score; name = pattern.name }
+        else runner = Math.max(runner, score)
+      }
+    }
+    const item = entries.get(name)
+    // Animal labels have an independent star check. Keep stricter thresholds for other categories.
+    const minScore = kind === 'creatures' && new DataView(buffer).getUint32(0, true) <= 1440 ? .70 : .76
+    if (!item || best < minScore || best - runner < .045) continue
+    if (!winter && !unlocked(gray, x, y, templates.question)) continue
+    const value = kind === 'creatures' ? stars(gold, x, y, winter) : 1
+    if (value > (hits.get(item.key)?.value ?? 0)) hits.set(item.key, { name, key: item.key, value })
+  }
+  return { kind, hits: [...hits.values()] }
+}
+
+export function mergeScan({ kind, hits, proficiency }: Scan, current: Record<string, number>) {
+  const marks = { ...current }, changes: string[] = [], existing: string[] = []
+  let added = 0, upgraded = 0
+  for (const { name, key, value } of hits) {
+    const previous = marks[key] ?? 0
+    const label = kind === 'creatures' ? `${name} ${value}星` : name
+    if (value <= previous) { existing.push(label); continue }
+    if (previous) upgraded++
+    else added++
+    changes.push(label); marks[key] = value
+  }
+  const unit = proficiency ? '道' : '个'
+  const title = proficiency ? '菜肴熟练度' : categories[kind]
+  const summary = `识别到${title} ${hits.length} ${unit}，新增 ${added} ${unit}` + (upgraded ? `，升星 ${upgraded} ${unit}` : '')
+  const body = proficiency
+    ? [4, 3, 2, 1].flatMap(level => {
+        const names = hits.filter(hit => hit.value === level).map(hit => hit.name)
+        return names.length ? [`${['', '入门', '掌握', '熟练', '完美'][level]} ${level}星　${names.join('、')}`] : []
+      }).join('　·　') || '请让菜肴图标和下方熟练度标识完整显示'
+    : [...changes, ...existing].join('、') || '请确保名称和物品底板完整可见'
+  return { marks, changed: changes.length > 0, message: `${summary}\n${body}` }
+}

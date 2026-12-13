@@ -1,0 +1,175 @@
+use super::*;
+use std::{fs, path::Path};
+fn service(root: &Path) -> Service {
+    Service::new(Some(root.to_owned()), Arc::default())
+}
+fn read(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+#[test]
+fn opt_in_persistence_final_record_and_isolation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("app");
+    let drill = temp.path().join("drill");
+    let file = root.join("logs/toolbox-0.jsonl");
+    let mut s = service(&root);
+    assert!(!s.status().enabled && s.status().error.is_empty() && s.worker.is_none());
+    assert!(!root.exists());
+    assert!(s.set(true).enabled);
+    assert!(s.status().memory.unwrap() > 0.0);
+    assert!(s.status().cpu.is_none());
+    assert!(!service(&drill).status().enabled);
+    assert!(!drill.exists());
+    s.stop();
+    drop(s);
+    let mut s = service(&root);
+    assert!(s.status().enabled);
+    let features = &s.metrics.counts[Feature::Catch as usize];
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    features.hit.fetch_add(1, Relaxed);
+                    features.elapsed.fetch_add(ONE + 7, Relaxed);
+                }
+            });
+        }
+    });
+    features.blocked[Reason::Pointer as usize].fetch_add(2, Relaxed);
+    s.metrics
+        .switches
+        .store(1 << Feature::Shell as usize, Relaxed);
+    let shell = &s.metrics.counts[Feature::Shell as usize];
+    shell.hit.store(3, Relaxed);
+    shell.sent.store(2, Relaxed);
+    shell.blocked[Reason::Conflict as usize].store(1, Relaxed);
+    s.metrics.size.store(2560u64 << 32 | 1440, Relaxed);
+    assert!(!s.set(false).enabled);
+    assert!(s.status().error.is_empty());
+    assert!(s.worker.is_none());
+    assert!(!s.metrics.active.load(Acquire));
+    assert!(!service(&root).status().enabled);
+    let records = read(&file);
+    let end = records.last().unwrap();
+    assert_eq!(end["enabled"], json!(["shell"]));
+    assert_eq!(
+        end["actions"]["shell"],
+        json!({"hit":3,"sent":2,"samples":0,"mean_us":null,"blocked":{"conflict":1}})
+    );
+    assert_eq!(end["event"], "stop");
+    assert_eq!(end["resolution"], json!([2560, 1440]));
+    assert_eq!(
+        end["actions"]["catch"],
+        json!({"hit":8000,"sent":0,"samples":8000,"mean_us":7,"blocked":{"pointer":2}})
+    );
+    assert!(!end.to_string().contains("toolbox-0"));
+    assert!(s.metrics.drain().as_object().unwrap().is_empty());
+}
+#[test]
+fn marker_lock_stops_sampling_and_can_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("toolbox-debug.enabled");
+    fs::write(&path, b"broken").unwrap();
+    let mut s = service(t.path());
+    assert!(!s.status().enabled);
+    assert!(s.set(true).enabled);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .unwrap();
+    let held = s.set(false);
+    assert!(held.enabled);
+    assert!(!held.error.is_empty());
+    assert!(s.worker.is_none());
+    assert!(!s.metrics.active.load(Acquire));
+    drop(lock);
+    assert!(!s.set(false).enabled);
+    assert!(!storage::marked(t.path()).unwrap());
+}
+#[test]
+fn damaged_log_on_restart_clears_marker() {
+    let t = tempfile::tempdir().unwrap();
+    let mut s = service(t.path());
+    assert!(s.set(true).enabled);
+    s.stop();
+    fs::hard_link(
+        t.path().join("logs/toolbox-0.jsonl"),
+        t.path().join("alias"),
+    )
+    .unwrap();
+    let s = service(t.path());
+    assert!(!s.status().enabled);
+    assert_eq!(s.status().error, DISK);
+    assert!(!storage::marked(t.path()).unwrap());
+}
+#[test]
+fn periodic_sample_reports_cpu_and_memory() {
+    let t = tempfile::tempdir().unwrap();
+    let mut s = service(t.path());
+    assert!(s.set(true).enabled);
+    let start = Instant::now();
+    while s.status().cpu.is_none() && start.elapsed() < INTERVAL + Duration::from_secs(4) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(s.status().cpu.is_some());
+    s.set(false);
+    let records = read(&t.path().join("logs/toolbox-0.jsonl"));
+    assert_eq!(records[1]["event"], "sample");
+    assert!(records[1]["elapsed_ms"].as_u64().unwrap() >= 4900);
+    assert!(records[1]["working_set_mib"].as_f64().unwrap() > 0.);
+}
+#[test]
+fn process_cpu_and_working_set_are_real() {
+    let mut sampler = Sampler::default();
+    let (cpu, memory) = sampler.sample();
+    assert_eq!(cpu, None);
+    assert!(memory.unwrap() > 0.0);
+    thread::sleep(Duration::from_millis(20));
+    let (cpu, memory) = sampler.sample();
+    assert!((0.0..=100.0).contains(&cpu.unwrap()));
+    assert!(memory.unwrap() > 0.);
+}
+#[test]
+fn directory_or_hard_link_errors_do_not_modify_target() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("parent");
+    fs::create_dir(&root).unwrap();
+    let logs = root.join("logs");
+    fs::create_dir(&logs).unwrap();
+    let victim = t.path().join("target");
+    fs::write(&victim, b"untouched").unwrap();
+    fs::hard_link(&victim, logs.join("toolbox-0.jsonl")).unwrap();
+    let mut s = service(&root);
+    let rejected = s.set(true);
+    assert!(!rejected.enabled);
+    assert_eq!(rejected.error, DISK);
+    assert_eq!(fs::read(victim).unwrap(), b"untouched");
+    assert!(s.worker.is_none());
+    let root = t.path().join("second");
+    fs::write(&root, b"file").unwrap();
+    assert_eq!(service(&root).status().error, PREF);
+}
+#[test]
+fn failure_during_stop_remains_visible_and_flag_stays_off() {
+    let t = tempfile::tempdir().unwrap();
+    let mut s = service(t.path());
+    assert!(s.set(true).enabled);
+    let file = t.path().join("logs/toolbox-0.jsonl");
+    use std::os::windows::fs::OpenOptionsExt;
+    // Directory handles block creating new links while active. Deny the final write directly.
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(file)
+        .unwrap();
+    let after = s.set(false);
+    assert!(!after.enabled);
+    assert_eq!(after.error, DISK);
+    assert!(!storage::marked(t.path()).unwrap());
+}

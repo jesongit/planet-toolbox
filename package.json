@@ -1,0 +1,30 @@
+{
+  "name": "@planet/toolbox",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "data": "node scripts/catalog.mjs",
+    "dev": "pnpm data && vite",
+    "build": "pnpm data && vue-tsc --noEmit && vite build",
+    "test": "pnpm data && node --test tests/*.test.mjs",
+    "tauri": "tauri",
+    "portable": "node scripts/portable.mjs",
+    "release:prepare": "node scripts/portable.mjs --sign",
+    "release:verify": "python -B scripts/sign.py verify",
+    "release:publish": "node scripts/publish.mjs",
+    "version:set": "node scripts/version.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "tiny-pinyin": "1.3.2",
+    "vue": "3.4.21"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "typescript": "5.9.3",
+    "vite": "^8.0.0",
+    "vue-tsc": "^3.0.0"
+  }
+}

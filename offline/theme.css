@@ -1,0 +1,119 @@
+:root {
+  /* v2 核心色板（白昼绘本手账默认主题） */
+  --paper-bg: #f6f1e2;
+  --paper-card: #fffdf7;
+  --paper-soft: #faf3df;
+  --paper-warm: #f3ead3;
+  --note-yellow: #fbe39d;
+  --note-yellow-deep: #f3cf72;
+
+  /* 暖可可棕文字系统 */
+  --ink: #493c2e;
+  --ink-2: #785c3f;
+  --ink-muted: #9b8873;
+  --footer-bg: #3b3026;
+
+  /* 扁平主色调与语义色 */
+  --yellow: #f7d35e;
+  --yellow-hover: #f2c641;
+  --yellow-soft: #fff4cc;
+  --blue-book: #4a6d9c;
+  --blue-soft: #e6effb;
+  --blue-ink: #355888;
+  --green: #69b879;
+  --green-dark: #276e42;
+  --green-soft: #e6f5e8;
+  --coral: #eb7a64;
+  --coral-soft: #fdeaea;
+  --coral-ink: #a83344;
+  --purple-soft: #f1edfc;
+  --purple-ink: #4f429e;
+
+  --line-soft: #ebe1ca;
+  --line-strong: #dfd1b3;
+  --header-glass: rgba(250, 246, 234, 0.94);
+  --board-grad: linear-gradient(180deg, #faeab6 0%, #f6dfa0 100%);
+  --right-page-grad: linear-gradient(180deg, #fce7a8 0%, #f8da8b 100%);
+  --card-hover-bg: #ffffff;
+
+  --shadow-paper: 0 10px 28px rgba(73, 60, 46, 0.06);
+  --shadow-card: 0 4px 14px rgba(73, 60, 46, 0.05);
+  --shadow-hover: 0 10px 24px rgba(73, 60, 46, 0.10);
+  --shadow-lg: 0 20px 54px rgba(59, 48, 38, 0.22);
+
+  --radius-sm: 12px;
+  --radius-md: 18px;
+  --radius-lg: 26px;
+  --radius-pill: 999px;
+
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --font-heading: "WF-Ziyyt", var(--font-sans);
+
+  /* 兼容别名（保障 app.js 内联样式与旧组件变量无缝映射） */
+  --bg: var(--paper-bg);
+  --bg-soft: var(--paper-warm);
+  --surface: var(--paper-card);
+  --surface-2: var(--paper-soft);
+  --surface-glass: var(--header-glass);
+  --border: var(--line-soft);
+  --border-strong: var(--line-strong);
+  --text: var(--ink);
+  --text-2: var(--ink-2);
+  --text-muted: var(--ink-muted);
+  --primary: var(--green);
+  --primary-dark: var(--green-dark);
+  --primary-soft: var(--green-soft);
+  --gold: #d69614;
+  --gold-soft: var(--yellow-soft);
+  --sky: var(--blue-book);
+  --sky-soft: var(--blue-soft);
+  --berry: var(--coral);
+  --berry-soft: var(--coral-soft);
+  --lavender: #7c6ec9;
+  --lavender-soft: var(--purple-soft);
+  --shadow-sm: var(--shadow-card);
+  --shadow-md: var(--shadow-paper);
+}
+[data-theme="night"] {
+  --paper-bg: #121b30;
+  --paper-card: #1a2642;
+  --paper-soft: #223154;
+  --paper-warm: #283960;
+  --note-yellow: #2a395c;
+  --note-yellow-deep: #223050;
+
+  --ink: #f6efe0;
+  --ink-2: #c8beaa;
+  --ink-muted: #8f9bb8;
+  --footer-bg: #0d1426;
+
+  --yellow: #f7d35e;
+  --yellow-hover: #f2c641;
+  --yellow-soft: rgba(247, 211, 94, 0.16);
+  --blue-book: #6085b8;
+  --blue-soft: rgba(124, 179, 245, 0.16);
+  --blue-ink: #9cc8ff;
+  --green: #69c987;
+  --green-dark: #8ee3a8;
+  --green-soft: rgba(105, 201, 135, 0.16);
+  --coral: #f08a75;
+  --coral-soft: rgba(240, 138, 117, 0.18);
+  --coral-ink: #ffaca0;
+  --purple-soft: rgba(169, 158, 245, 0.18);
+  --purple-ink: #c7bfff;
+
+  --line-soft: #2d3f68;
+  --line-strong: #3d5485;
+  --header-glass: rgba(18, 27, 48, 0.92);
+  --board-grad: linear-gradient(180deg, #223357 0%, #1b2948 100%);
+  --right-page-grad: linear-gradient(180deg, #24355a 0%, #1d2c4d 100%);
+  --card-hover-bg: #203052;
+
+  --shadow-paper: 0 12px 32px rgba(0, 0, 0, 0.36);
+  --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.28);
+  --shadow-hover: 0 12px 28px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 22px 58px rgba(0, 0, 0, 0.56);
+
+  --gold: #f7d35e;
+  --lavender: #b7adff;
+}

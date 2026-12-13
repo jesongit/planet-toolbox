@@ -1,0 +1,807 @@
+//! Fixed-recipe cooking. Only the foreground game hotkey can start a session.
+mod desktop;
+mod input;
+mod vision;
+use crate::{
+    codex::win,
+    diagnostics::{self as diag, Feature, Reason},
+    repeat::Repeat,
+};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Manager, State};
+use vision::Signal;
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{KillTimer, SetTimer},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    #[default]
+    Idle,
+    Running,
+    Finished,
+}
+const STEP_TIMEOUT: Duration = Duration::from_secs(45);
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    confirm_quality: bool,
+    rounds: u8,
+    ready: bool,
+    phase: Phase,
+    done: u64,
+    message: String,
+}
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            rounds: 1,
+            confirm_quality: false,
+            ready: false,
+            phase: Phase::Idle,
+            done: 0,
+            message: String::new(),
+        }
+    }
+}
+#[derive(Default)]
+struct Job {
+    input_fault: bool,
+    status: Status,
+    finished: Option<Instant>,
+}
+impl Job {
+    fn configure(&mut self, rounds: u8, confirm_quality: bool) -> Result<Status, &'static str> {
+        if rounds > 5 {
+            return Err("请选择 1 至 5 轮或不限");
+        }
+        if self.status.phase == Phase::Running {
+            return Err("烹饪中无法修改设置");
+        }
+        self.status.rounds = rounds;
+        self.status.confirm_quality = confirm_quality;
+        Ok(self.status.clone())
+    }
+    fn begin(&mut self) -> Option<(u8, bool)> {
+        if self.input_fault
+            || !self.status.ready
+            || self.status.phase == Phase::Running
+            || self
+                .finished
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
+        {
+            return None;
+        }
+        self.status.phase = Phase::Running;
+        self.status.done = 0;
+        self.status.message.clear();
+        Some((self.status.rounds, self.status.confirm_quality))
+    }
+}
+#[derive(Default)]
+pub struct Control(Mutex<Job>);
+impl Control {
+    pub fn new(ready: bool) -> Self {
+        let mut job = Job::default();
+        job.status.ready = ready;
+        Self(Mutex::new(job))
+    }
+    fn stop_if_running(&self, stop: impl FnOnce()) -> bool {
+        let job = self.0.lock().unwrap();
+        if job.status.phase != Phase::Running {
+            return false;
+        }
+        stop();
+        true
+    }
+}
+#[tauri::command]
+pub fn cooking_status(state: State<'_, Control>) -> Status {
+    state.0.lock().unwrap().status.clone()
+}
+#[tauri::command]
+pub fn cooking_configure(
+    state: State<'_, Control>,
+    rounds: u8,
+    confirm_quality: bool,
+) -> Result<Status, &'static str> {
+    state.0.lock().unwrap().configure(rounds, confirm_quality)
+}
+pub fn stop_running(app: &AppHandle) -> bool {
+    app.try_state::<Control>()
+        .is_some_and(|control| control.stop_if_running(input::stop))
+}
+pub fn request_start(app: &AppHandle, id: usize, pid: u32) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || start(handle, id, pid));
+}
+// The timer belongs to the UI thread. The worker never waits on the UI.
+struct Worker {
+    timer: usize,
+    app: AppHandle,
+    hidden: bool,
+    anchor: win::NoticeAnchor,
+    task: thread::JoinHandle<Result<(), &'static str>>,
+}
+thread_local! {
+    static ACTIVE:RefCell<Option<Worker>>=const{RefCell::new(None)};
+    static EXITING:Cell<bool>=const{Cell::new(false)};
+}
+pub fn interrupt() {
+    EXITING.set(true);
+    input::stop();
+}
+pub fn join() {
+    if let Some(worker) = ACTIVE.take() {
+        unsafe {
+            KillTimer(std::ptr::null_mut(), worker.timer);
+        }
+        record_outcome(worker.task.join().unwrap_or(Err("烹饪线程异常退出")));
+    }
+}
+unsafe extern "system" fn completed(_: HWND, _: u32, timer: usize, _: u32) {
+    let ready = ACTIVE.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|worker| worker.timer == timer && worker.task.is_finished())
+    });
+    if ready && !EXITING.get() {
+        if let Some(worker) = ACTIVE.take() {
+            KillTimer(std::ptr::null_mut(), timer);
+            let outcome = worker.task.join().unwrap_or(Err("烹饪线程异常退出"));
+            finish(&worker.app, worker.anchor, worker.hidden, true, outcome);
+        }
+    }
+}
+fn start(app: AppHandle, id: usize, pid: u32) {
+    if EXITING.get() || unsafe { win::foreground_game() } != Some((id as HWND, pid)) {
+        return;
+    }
+    let state = app.state::<Control>();
+    let settings = {
+        let mut job = state.0.lock().unwrap();
+        if job.input_fault {
+            drop(job);
+            win::notice("自动输入已停用\n请手动按下再松开左键并重启工具箱", 5500);
+            return;
+        }
+        let settings = job.begin();
+        if settings.is_some() {
+            // Publish Running and reset cancellation under the same lock.
+            input::start();
+        }
+        settings
+    };
+    let Some((rounds, confirm_quality)) = settings else {
+        return;
+    };
+    diag::enabled(Feature::Cooking, true);
+    diag::hit(Feature::Cooking);
+    let anchor = win::notice_anchor();
+    if !crate::experience::pause_for_cooking(&app) {
+        finish(
+            &app,
+            anchor,
+            false,
+            false,
+            Err("体验优化正在释放输入，请稍后重试"),
+        );
+        return;
+    }
+    let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, 25, Some(completed)) };
+    if timer == 0 {
+        finish(&app, anchor, false, true, Err("无法启动烹饪计时器"));
+        return;
+    }
+    let hidden = win::hide_for_cooking(&app);
+    let handle = app.clone();
+    match thread::Builder::new()
+        .name("cooking".into())
+        .spawn(move || desktop::run(&handle.state::<Control>(), rounds, confirm_quality, id, pid))
+    {
+        Ok(task) => {
+            ACTIVE.replace(Some(Worker {
+                app,
+                hidden,
+                anchor,
+                timer,
+                task,
+            }));
+        }
+        Err(_) => {
+            unsafe {
+                KillTimer(std::ptr::null_mut(), timer);
+            }
+            finish(&app, anchor, hidden, true, Err("无法启动烹饪任务"));
+        }
+    }
+}
+fn stop_reason(error: &str) -> Reason {
+    match error {
+        "已手动停止" => Reason::Cancelled,
+        "体验优化正在释放输入，请稍后重试" => Reason::Busy,
+        "单步等待超时，请检查游戏画面" | "请松开 Alt+E 后重试" => {
+            Reason::Timeout
+        }
+        "画面信号冲突，已停止" => Reason::Conflict,
+        "食材不足或出现探索按钮" => Reason::NoFood,
+        "画面过期，已放弃点击" => Reason::Stale,
+        "持续采集到黑屏，已停止烹饪" => Reason::Black,
+        desktop::LOST => Reason::Blocked,
+        "遇到高品质食材确认，请手动处理" | "未能定位高品质确认按钮，请手动处理" => {
+            Reason::Confirm
+        }
+        _ => Reason::Failed,
+    }
+}
+fn record_outcome(result: Result<(), &'static str>) {
+    diag::enabled(Feature::Cooking, false);
+    match result {
+        Ok(()) => diag::sent(Feature::Cooking),
+        Err(error) => diag::blocked(Feature::Cooking, stop_reason(error)),
+    }
+}
+fn finish(
+    app: &AppHandle,
+    anchor: win::NoticeAnchor,
+    hidden: bool,
+    paused: bool,
+    result: Result<(), &'static str>,
+) {
+    input::stop();
+    record_outcome(result);
+    let (message, input_fault) = {
+        let state = app.state::<Control>();
+        let mut job = state.0.lock().unwrap();
+        job.finished = Some(Instant::now());
+        let status = &mut job.status;
+        status.phase = Phase::Finished;
+        status.message = result.err().unwrap_or("已完成").into();
+        let limit = if status.rounds == 0 {
+            "不限".into()
+        } else {
+            status.rounds.to_string()
+        };
+        (
+            format!(
+                "自动烹饪 · 已确认 {}/{} 轮\n{}",
+                status.done, limit, status.message
+            ),
+            job.input_fault,
+        )
+    };
+    if hidden {
+        win::restore_after_cooking(app)
+    }
+    if input_fault {
+        crate::experience::shutdown(app);
+    } else if paused {
+        crate::experience::resume_after_cooking(app);
+    }
+    win::notice_at(anchor, &message, 3500);
+}
+
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+enum Stage {
+    Menu,
+    Animation,
+    Result,
+    Return,
+}
+struct Session {
+    confirm_quality: bool,
+    confirmed: bool,
+    rounds: u8,
+    done: u64,
+    stage: Stage,
+    previous: Signal,
+    repeating: Option<Signal>,
+    pace: Repeat,
+    ingredients: Vec<u8>,
+    deadline: Instant,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Wait,
+    Click(i32, i32),
+    Complete,
+}
+impl Session {
+    fn new(rounds: u8, confirm_quality: bool) -> Self {
+        Self {
+            rounds,
+            confirm_quality,
+            confirmed: false,
+            done: 0,
+            stage: Stage::Menu,
+            previous: Signal::Wait,
+            repeating: None,
+            pace: Repeat::default(),
+            ingredients: vec![],
+            deadline: Instant::now() + STEP_TIMEOUT,
+        }
+    }
+    fn message(&self) -> &'static str {
+        match self.stage {
+            Stage::Menu => "等待识别开火按钮",
+            Stage::Animation => "已识别开火，等待跳过或领奖",
+            Stage::Result => "等待领奖",
+            Stage::Return => "已识别领奖，等待返回菜单",
+        }
+    }
+    // The session progresses exactly once for a first click. Only a successfully
+    // sent action can authorize a repeat, and only while every fresh frame agrees.
+    fn sent(&mut self, now: Instant) {
+        self.repeating.get_or_insert(self.previous);
+        self.pace.sent(now);
+    }
+    fn same_target(anchor: Signal, current: Signal) -> bool {
+        use Signal::*;
+        match (anchor, current) {
+            (Start(x, y), Start(a, b))
+            | (Confirm(x, y), Confirm(a, b))
+            | (Skip(x, y), Skip(a, b))
+            | (Reward(x, y), Reward(a, b)) => x.abs_diff(a) <= 2 && y.abs_diff(b) <= 2,
+            _ => false,
+        }
+    }
+    fn interrupt(&mut self) {
+        self.previous = Signal::Wait;
+        self.repeating = None;
+    }
+    fn check_ingredients(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        if frame.len() != 1280 * 720 * 4 {
+            return Err("食材画面不完整");
+        }
+        // Same 110 × 425 region and per-channel difference test as cooking_demo.py.
+        let panel = frame
+            .chunks_exact(1280 * 4)
+            .skip(155)
+            .take(425)
+            .flat_map(|row| {
+                row[1150 * 4..1260 * 4]
+                    .chunks_exact(4)
+                    .flat_map(|p| p[..3].iter().copied())
+            });
+        if self.ingredients.is_empty() {
+            self.ingredients.extend(panel);
+        } else if panel
+            .zip(&self.ingredients)
+            .filter(|(a, b)| a.abs_diff(**b) > 28)
+            .count()
+            * 40
+            > self.ingredients.len()
+        {
+            return Err("食材区发生变化，请重新核对");
+        }
+        Ok(())
+    }
+    // Recognition can propose a transition just as the user starts dragging.
+    // A deferred click must not consume a round, confirmation or deadline.
+    fn try_step(
+        &mut self,
+        frame: &[u8],
+        signal: Signal,
+        now: Instant,
+        click: impl FnOnce(i32, i32) -> Result<bool, &'static str>,
+    ) -> Result<Action, &'static str> {
+        let before = (self.stage, self.done, self.confirmed, self.deadline);
+        let action = self.step(frame, signal, now)?;
+        if let Action::Click(x, y) = action {
+            if !click(x, y)? {
+                (self.stage, self.done, self.confirmed, self.deadline) = before;
+                self.previous = Signal::Wait;
+                return Ok(Action::Wait);
+            }
+        }
+        Ok(action)
+    }
+    fn step(&mut self, frame: &[u8], signal: Signal, now: Instant) -> Result<Action, &'static str> {
+        if now >= self.deadline {
+            return Err("单步等待超时，请检查游戏画面");
+        }
+        let stable = self.previous == signal;
+        self.previous = signal;
+        if self
+            .repeating
+            .is_some_and(|anchor| !Self::same_target(anchor, signal))
+        {
+            self.repeating = None;
+        }
+        match signal {
+            Signal::Quality | Signal::Confirm(..)
+                if !self.confirm_quality || self.stage != Stage::Animation =>
+            {
+                return Err("遇到高品质食材确认，请手动处理")
+            }
+            Signal::Quality if stable && !self.confirmed => {
+                return Err("未能定位高品质确认按钮，请手动处理")
+            }
+            Signal::Missing => return Err("食材不足或出现探索按钮"),
+            Signal::Conflict => return Err("画面信号冲突，已停止"),
+            Signal::Start(..) if self.stage == Stage::Result => {
+                return Err("已返回菜单，未确认领奖")
+            }
+            _ => (),
+        }
+        let ready = self.pace.ready(now);
+        if self.repeating.is_some() {
+            // Keep the first anchor fixed even as matching jitters slightly.
+            // Only the current frame supplies the coordinates for this click.
+            let (x, y) = match signal {
+                Signal::Start(x, y) => {
+                    self.check_ingredients(frame)?;
+                    (x, y)
+                }
+                Signal::Confirm(x, y) | Signal::Skip(x, y) | Signal::Reward(x, y) => (x, y),
+                _ => return Ok(Action::Wait),
+            };
+            return Ok(if ready {
+                Action::Click(x, y)
+            } else {
+                Action::Wait
+            });
+        }
+        // Another action may already be visible inside the previous click's
+        // interval. Keep evidence but don't advance the stage until eligible.
+        if !ready {
+            return Ok(Action::Wait);
+        }
+        let (x, y) = match signal {
+            Signal::Confirm(x, y) if stable && !self.confirmed => {
+                self.confirmed = true;
+                (x, y)
+            }
+            Signal::Skip(x, y) if self.stage == Stage::Animation => {
+                self.stage = Stage::Result;
+                (x, y)
+            }
+            Signal::Start(x, y) if stable && matches!(self.stage, Stage::Menu | Stage::Return) => {
+                if self.stage == Stage::Return {
+                    self.done = self.done.saturating_add(1);
+                    if self.rounds != 0 && self.done == u64::from(self.rounds) {
+                        return Ok(Action::Complete);
+                    }
+                }
+                self.check_ingredients(frame)?;
+                self.confirmed = false;
+                self.stage = Stage::Animation;
+                (x, y)
+            }
+            Signal::Reward(x, y)
+                if stable && matches!(self.stage, Stage::Animation | Stage::Result) =>
+            {
+                self.stage = Stage::Return;
+                (x, y)
+            }
+            _ => return Ok(Action::Wait),
+        };
+        self.deadline = now + STEP_TIMEOUT;
+        Ok(Action::Click(x, y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Signal::*;
+    const START: Signal = Start(1150, 660);
+    const REWARD: Signal = Reward(640, 680);
+    const SKIP: Signal = Skip(1218, 49);
+    #[test]
+    fn deferred_click_revalidates_target_without_advancing_or_counting() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for (stage, signal) in [
+            (Stage::Return, START),
+            (Stage::Animation, Confirm(750, 580)),
+            (Stage::Animation, SKIP),
+            (Stage::Result, REWARD),
+        ] {
+            let mut session = Session::new(2, true);
+            session.stage = stage;
+            session.previous = signal;
+            let deadline = session.deadline;
+            let now = Instant::now() + Duration::from_secs(1);
+            assert_eq!(
+                session.try_step(&frame, signal, now, |_, _| Ok(false)),
+                Ok(Action::Wait)
+            );
+            assert_eq!(
+                (
+                    session.stage,
+                    session.done,
+                    session.confirmed,
+                    session.deadline
+                ),
+                (stage, 0, false, deadline)
+            );
+            if signal != SKIP {
+                assert_eq!(
+                    session.try_step(&frame, signal, now, |_, _| panic!()),
+                    Ok(Action::Wait)
+                );
+            }
+            assert!(matches!(
+                session.try_step(&frame, signal, now, |_, _| Ok(true)),
+                Ok(Action::Click(..))
+            ));
+        }
+    }
+    // A simulated successful input after each decision. No desktop or sleeps.
+    struct Script {
+        session: Session,
+        start: Instant,
+        ms: u64,
+    }
+    impl Script {
+        fn new(rounds: u8, confirm: bool) -> Self {
+            let start = Instant::now();
+            Self {
+                session: Session::new(rounds, confirm),
+                start,
+                ms: 0,
+            }
+        }
+        fn at(&mut self, frame: &[u8], signal: Signal, ms: u64) -> Result<Action, &'static str> {
+            let now = self.start + Duration::from_millis(ms);
+            let action = self.session.step(frame, signal, now)?;
+            if matches!(action, Action::Click(..)) {
+                self.session.sent(now);
+            }
+            self.ms = ms;
+            Ok(action)
+        }
+        fn step(&mut self, frame: &[u8], signal: Signal) -> Result<Action, &'static str> {
+            self.at(frame, signal, self.ms + 50)
+        }
+    }
+    const PROMPT: Signal = Confirm(753, 588);
+    fn burst(frame: &[u8], target: Signal) -> Script {
+        let mut script = Script::new(1, true);
+        for signal in [START, START, PROMPT, PROMPT, SKIP, REWARD, REWARD] {
+            let action = script.step(frame, signal).unwrap();
+            if target == signal && matches!(action, Action::Click(..)) {
+                return script;
+            }
+        }
+        panic!("no first click for {target:?}")
+    }
+    #[test]
+    fn cadence_never_extends_the_step_deadline_or_advances_a_round() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for target in [START, PROMPT, SKIP, REWARD] {
+            let mut s = burst(&frame, target);
+            let first = s.ms;
+            let phase = s.session.stage;
+            let deadline = s.session.deadline;
+            for (elapsed, should_click) in [
+                (49, false),
+                (50, true),
+                (291, true),
+                (292, false),
+                (341, true),
+                (44999, true),
+            ] {
+                let action = s.at(&frame, target, first + elapsed).unwrap();
+                assert_eq!(matches!(action, Action::Click(..)), should_click);
+                assert_eq!(s.session.stage, phase);
+                assert_eq!(s.session.deadline, deadline);
+                assert_eq!(s.session.done, 0);
+            }
+            assert!(s
+                .at(&frame, target, first + 45000)
+                .unwrap_err()
+                .contains("超时"));
+        }
+    }
+    #[test]
+    fn repeats_follow_fresh_centres_but_never_walk_the_anchor() {
+        let frame = vec![0; 1280 * 720 * 4];
+        let buttons: [fn(i32, i32) -> Signal; 4] = [Start, Confirm, Skip, Reward];
+        for (button, (x, y)) in
+            buttons
+                .into_iter()
+                .zip([(1150, 660), (753, 588), (1218, 49), (640, 680)])
+        {
+            let target = button(x, y);
+            for other in buttons {
+                assert_eq!(
+                    Session::same_target(target, other(x, y)),
+                    other(x, y) == target
+                );
+            }
+            for direction in [-1, 1] {
+                let mut s = burst(&frame, target);
+                for delta in [1, 2] {
+                    let (a, b) = (x + delta * direction, y - delta * direction);
+                    assert_eq!(s.step(&frame, button(a, b)), Ok(Action::Click(a, b)));
+                    assert_eq!(s.session.repeating, Some(target));
+                }
+                assert!(!Session::same_target(target, button(x, y + direction * 3)));
+                assert_eq!(
+                    s.step(&frame, button(x + direction * 3, y)),
+                    Ok(Action::Wait)
+                );
+                assert_eq!(s.step(&frame, target), Ok(Action::Wait));
+            }
+        }
+    }
+    #[test]
+    fn interrupted_or_displaced_target_never_rearms_in_the_same_step() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for (target, moved) in [
+            (START, Start(1153, 660)),
+            (PROMPT, Confirm(756, 588)),
+            (SKIP, Skip(1221, 49)),
+            (REWARD, Reward(643, 680)),
+        ] {
+            for break_signal in [None, Some(Wait), Some(moved)] {
+                let mut s = burst(&frame, target);
+                if let Some(signal) = break_signal {
+                    assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+                } else {
+                    s.session.interrupt();
+                }
+                for _ in 0..3 {
+                    assert_eq!(s.step(&frame, target), Ok(Action::Wait));
+                }
+            }
+            for bad in [Conflict, Missing] {
+                assert!(burst(&frame, target).step(&frame, bad).is_err());
+            }
+        }
+        let mut s = burst(&frame, PROMPT);
+        for next in [Quality, PROMPT, PROMPT, START, START] {
+            assert_eq!(s.step(&frame, next), Ok(Action::Wait));
+        }
+    }
+    #[test]
+    fn earliest_transition_requires_new_pixels_after_cadence_and_rechecks_ingredients() {
+        let mut frame = vec![0; 1280 * 720 * 4];
+        let mut s = burst(&frame, START);
+        let t = s.ms;
+        assert_eq!(s.at(&frame, SKIP, t + 10), Ok(Action::Wait));
+        assert_eq!(s.session.stage, Stage::Animation);
+        assert_eq!(s.at(&frame, Wait, t + 50), Ok(Action::Wait));
+        assert_eq!(s.at(&frame, START, t + 100), Ok(Action::Wait));
+        assert_eq!(s.at(&frame, SKIP, t + 110), Ok(Action::Click(1218, 49)));
+        assert_eq!(s.at(&frame, REWARD, t + 120), Ok(Action::Wait));
+        assert_eq!(s.at(&frame, REWARD, t + 140), Ok(Action::Wait));
+        assert_eq!(s.at(&frame, REWARD, t + 160), Ok(Action::Click(640, 680)));
+        let mut s = burst(&frame, START);
+        frame[155 * 1280 * 4..210 * 1280 * 4].fill(255);
+        assert!(s.step(&frame, START).unwrap_err().contains("食材区"));
+    }
+    #[test]
+    fn two_rounds_count_only_returned_menus_even_with_repeats() {
+        let mut session = Script::new(2, false);
+        let frame = vec![0; 1280 * 720 * 4];
+        let mut actions = Vec::new();
+        for signal in [
+            SKIP, REWARD, REWARD, START, Wait, START, START, START, SKIP, SKIP, REWARD, REWARD,
+            REWARD, START, START, START, REWARD, REWARD, START, START,
+        ] {
+            let action = session.step(&frame, signal).unwrap();
+            if action != Action::Wait {
+                actions.push(action)
+            }
+        }
+        assert_eq!(session.session.done, 2);
+        assert_eq!(
+            actions,
+            [
+                Action::Click(1150, 660),
+                Action::Click(1150, 660),
+                Action::Click(1218, 49),
+                Action::Click(1218, 49),
+                Action::Click(640, 680),
+                Action::Click(640, 680),
+                Action::Click(1150, 660),
+                Action::Click(1150, 660),
+                Action::Click(640, 680),
+                Action::Complete
+            ]
+        );
+    }
+    #[test]
+    fn stops_on_popup_timeout_or_ingredient_change() {
+        let mut session = Script::new(2, false);
+        let mut frame = vec![0; 1280 * 720 * 4];
+        for signal in [Quality, Missing, Conflict] {
+            assert!(Script::new(1, false).step(&frame, signal).is_err());
+        }
+        for signal in [START, START, REWARD, REWARD, START] {
+            session.step(&frame, signal).unwrap();
+        }
+        for row in frame.chunks_exact_mut(1280 * 4).skip(170).take(60) {
+            row[1150 * 4..1200 * 4].fill(255)
+        }
+        assert!(session.step(&frame, START).unwrap_err().contains("食材区"));
+        assert_eq!(session.session.done, 1);
+        session.session.deadline = session.start;
+        assert!(session.step(&frame, START).is_err());
+    }
+    #[test]
+    fn second_alt_e_cancels_only_the_active_job_without_exiting() {
+        let control = Control::new(true);
+        assert!(!control.stop_if_running(|| panic!()));
+        assert!(control.0.lock().unwrap().begin().is_some());
+        let mut stopped = false;
+        assert!(control.stop_if_running(|| stopped = true));
+        assert!(stopped);
+        control.0.lock().unwrap().status.phase = Phase::Finished;
+        assert!(!control.stop_if_running(|| panic!()));
+        assert!(control.0.lock().unwrap().begin().is_some());
+    }
+    #[test]
+    fn cooking_shortcut_registration_gates_cooking_and_repeated_presses() {
+        for ready in [false, true] {
+            let control = Control::new(ready);
+            let mut job = control.0.lock().unwrap();
+            assert_eq!(job.configure(2, false).unwrap().ready, ready);
+            assert_eq!(job.begin().is_some(), ready);
+            assert!(job.begin().is_none());
+        }
+    }
+    #[test]
+    fn no_overlapping_or_unbounded_jobs() {
+        let mut job = Job::default();
+        assert!(job.begin().is_none());
+        job.status.ready = true;
+        assert_eq!(job.status.rounds, 1);
+        assert!(!job.status.confirm_quality);
+        assert!(job.configure(0, true).unwrap().confirm_quality);
+        for rounds in [6, 255] {
+            assert!(job.configure(rounds, false).is_err())
+        }
+        assert!(job.configure(5, false).is_ok());
+        assert_eq!(job.begin(), Some((5, false)));
+        assert!(job.begin().is_none());
+        assert!(job.configure(1, true).is_err());
+        job.status.phase = Phase::Finished;
+        job.finished = Some(Instant::now());
+        assert!(job.begin().is_none());
+    }
+
+    #[test]
+    fn quality_requires_opt_in_own_start_and_two_frames_before_repeating() {
+        let frame = vec![0; 1280 * 720 * 4];
+        let prompt = Confirm(753, 588);
+        assert!(Script::new(0, true).step(&frame, prompt).is_err());
+        let mut off = Script::new(1, false);
+        for signal in [START, START] {
+            off.step(&frame, signal).unwrap();
+        }
+        assert!(off.step(&frame, prompt).is_err());
+        let mut on = Script::new(0, true);
+        for _ in 0..2 {
+            for signal in [START, START] {
+                on.step(&frame, signal).unwrap();
+            }
+            assert_eq!(on.step(&frame, prompt), Ok(Action::Wait));
+            assert_eq!(on.step(&frame, prompt), Ok(Action::Click(753, 588)));
+            assert_eq!(on.step(&frame, prompt), Ok(Action::Click(753, 588)));
+            for signal in [SKIP, REWARD, REWARD] {
+                on.step(&frame, signal).unwrap();
+            }
+        }
+        assert!(on.step(&frame, Missing).is_err());
+    }
+    #[test]
+    fn unlimited_survives_old_counter_boundary() {
+        let frame = vec![0; 1280 * 720 * 4];
+        let mut s = Script::new(0, false);
+        s.session.done = 255;
+        for signal in [START, START, REWARD, REWARD, START] {
+            s.step(&frame, signal).unwrap();
+        }
+        assert_eq!(s.step(&frame, START), Ok(Action::Click(1150, 660)));
+        assert_eq!(s.session.done, 256);
+    }
+}

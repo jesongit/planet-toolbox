@@ -1,0 +1,76 @@
+{
+  "version": "v0.2.6-beta.3",
+  "tree": "b8133118468aea1a70d6a2b3aff7375e14bd66bb",
+  "files": [
+    {
+      "file": "LICENSE",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/LICENSE",
+      "sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef"
+    },
+    {
+      "file": "client/src/assets/icons/nav-dish.webp",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/client/src/assets/icons/nav-dish.webp",
+      "sha256": "a0e5ac9f933c5cf8db4815b20af5800e012cf5f264da5643a0fa10800f0e8597"
+    },
+    {
+      "file": "docs/images/cooking-pantry.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/docs/images/cooking-pantry.png",
+      "sha256": "ec17998401c05c23cafc7c8ed8f8972c0f854761ec6899246a0931146b4d2f59"
+    },
+    {
+      "file": "resource/image/exploration/cook_explore_btn.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_explore_btn.png",
+      "sha256": "36568b699cf7686c2c7cf55647bbe16bc23976fbe1d9ff2a09796b52caa9d828"
+    },
+    {
+      "file": "resource/image/exploration/cook_hq_cancel.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_hq_cancel.png",
+      "sha256": "53135df02cfa8298c1247892e87ee46594bcfeafa6b5bb33206497496670157e"
+    },
+    {
+      "file": "resource/image/exploration/cook_hq_title.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_hq_title.png",
+      "sha256": "c2fca050600da967b381fdd51f92214dba903d347ec05e8d7020864c60117291"
+    },
+    {
+      "file": "resource/image/exploration/cook_insufficient_btn.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_insufficient_btn.png",
+      "sha256": "025aa51981ac91eafa158b9a64cd2e2b0be3aff44c2483d0172bbf2a32896c07"
+    },
+    {
+      "file": "resource/image/exploration/cook_reward_continue.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_reward_continue.png",
+      "sha256": "b40b464f22900470f9d02325d30736fbcd5530720d3a07cf10a0f84a03704a8e"
+    },
+    {
+      "file": "resource/image/exploration/cook_reward_title.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_reward_title.png",
+      "sha256": "0291af44b4950f34f0da4a307d66126da11f612bec8ebd50596efd0cb572aa5d"
+    },
+    {
+      "file": "resource/image/exploration/cook_skip_esc.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_skip_esc.png",
+      "sha256": "73e018e3f8512d4060eeb9f2f8b4859cd32f0ea5797514e7dd894ed8d2b60305"
+    },
+    {
+      "file": "resource/image/exploration/cook_skip_icon.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_skip_icon.png",
+      "sha256": "c0900b06393afc567c986e3434bc4d5d459f100da1d0ceeb42751637d8d70c4f"
+    },
+    {
+      "file": "resource/image/exploration/cook_start_btn.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_start_btn.png",
+      "sha256": "e617986d7c72795ee9494233c965188c5b3d36669fc1d982d9771023a5ae100b"
+    },
+    {
+      "file": "resource/image/exploration/cook_start_btn_hq.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/resource/image/exploration/cook_start_btn_hq.png",
+      "sha256": "b24fc4bc759806debe2f86779a6eda40c092ef1bf7c374f84d5f5c7c06b9a2bf"
+    },
+    {
+      "file": "docs/images/cooking-workbench.png",
+      "url": "https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/docs/images/cooking-workbench.png",
+      "sha256": "b97688515c7a6b7f4c3ed83ce1e2f1b0d0ed00b68ba4013ec521519304a288c6"
+    }
+  ]
+}

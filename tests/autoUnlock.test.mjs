@@ -1,0 +1,213 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createAutoUnlock } from '../src/autoUnlock.ts'
+
+const fish = (value = 1) => ({ kind: 'creatures', hits: [{ name: '美丽月蝶鱼', key: 'creatures:1', value }] })
+function fixture(overrides = {}) {
+  const state = { time: 0, marks: { 'other:99': 1 }, available: true, scan: fish(), saves: 0, messages: [], finished: [] }
+  const io = {
+    available: () => state.available,
+    take: async token => Uint32Array.of(token).buffer,
+    scan: async () => state.scan,
+    valid: async () => true,
+    finish: async (token, message) => {
+      state.finished.push(token)
+      if (message) state.messages.push(message)
+      return true
+    },
+    marks: () => state.marks,
+    save: next => { state.saves++; state.marks = next; return true },
+    ...overrides,
+  }
+  return Object.assign(state, createAutoUnlock(io, () => state.time))
+}
+
+const beetle = { name: '波纹扁角叶甲', key: 'creatures:44139', value: 3 }
+const minnow = { name: '马口鱼', key: 'creatures:41061', value: 3 }
+const record = hit => ({ kind: 'creatures', record: true, hits: [hit] })
+
+test('破纪录按实际星数覆盖低星，切换标题或生物需重新确认，重复或较低星级不提示', async () => {
+  const f = fixture()
+  f.marks = Object.freeze({ [beetle.key]: 1, [minnow.key]: 2, 'cooking:42': 4 })
+  f.scan = { kind: 'creatures', hits: [beetle] }
+  await f.receive(1)
+  f.scan = record(beetle)
+  await f.receive(2)
+  assert.equal(f.saves, 0)
+  await f.receive(3)
+  assert.equal(f.saves, 1)
+  assert.match(f.messages[0], /升星 1 个\n波纹扁角叶甲 3星/)
+  f.scan = record(minnow)
+  await f.receive(4)
+  assert.equal(f.saves, 1)
+  await f.receive(5)
+  await f.receive(6)
+  assert.match(f.messages[1], /升星 1 个\n马口鱼 3星/)
+  f.scan = record({ ...minnow, value: 2 })
+  await f.receive(7)
+  await f.receive(8)
+  assert.deepEqual(f.marks, { [beetle.key]: 3, [minnow.key]: 3, 'cooking:42': 4 })
+  assert.equal(f.saves, 2)
+  assert.equal(f.messages.length, 2)
+})
+
+test('两帧之间或令牌复核期间手动删除、降星，同一破纪录弹窗不覆盖操作', async () => {
+  for (const duringCheck of [true, false]) {
+    const f = fixture({ valid: async () => { if (duringCheck) f.marks = {}; return true } })
+    f.marks = { [minnow.key]: 2 }
+    f.scan = record(minnow)
+    await f.receive(1)
+    if (!duringCheck) f.marks = { [minnow.key]: 1 }
+    for (const id of [2, 3, 4]) await f.receive(id)
+    assert.deepEqual(f.marks, duringCheck ? {} : { [minnow.key]: 1 })
+    assert.equal(f.saves, 0)
+    assert.deepEqual(f.messages, [])
+  }
+})
+
+test('破纪录弹窗拒绝非生物或一星，读取手账失败不保存、不提示', async () => {
+  const partial = fixture()
+  partial.scan = record({ ...minnow, value: 1 })
+  const invalid = fixture()
+  invalid.scan = { kind: 'cooking', record: true, hits: [{ name: '炒鲜蔬', key: 'cooking:4', value: 1 }] }
+  const unreadable = fixture({ marks: () => { throw Error('模拟读取失败') } })
+  unreadable.scan = record(minnow)
+  for (const f of [partial, invalid, unreadable]) {
+    await f.receive(1)
+    await f.receive(2)
+    assert.equal(f.saves, 0)
+    assert.deepEqual(f.messages, [])
+  }
+})
+
+test('两条连续独立证据仅在新增或升星时保存和提示，保留其它手账进度', async () => {
+  const f = fixture()
+  await f.receive(1)
+  assert.equal(f.saves, 0)
+  for (const id of [2, 3, 4]) await f.receive(id)
+  assert.equal(f.saves, 1)
+  assert.equal(f.messages.length, 1)
+  assert.match(f.messages[0], /新增 1 个\n美丽月蝶鱼 1星/)
+  f.scan = fish(3)
+  await f.receive(5)
+  await f.receive(6)
+  assert.match(f.messages[1], /升星 1 个\n美丽月蝶鱼 3星/)
+  f.scan = fish(2)
+  await f.receive(7)
+  await f.receive(8)
+  assert.equal(f.saves, 2)
+  assert.deepEqual(f.finished, [1, 2, 3, 4, 5, 6, 7, 8])
+  assert.deepEqual(f.marks, { 'other:99': 1, 'creatures:1': 3 })
+})
+
+test('无命中、不确定、缺星、冲突、多条和熟练度结果中断确认，空串清理', async () => {
+  const other = { key: 'creatures:2', name: '银鱼', value: 1 }
+  for (const scan of [undefined, fish(0), fish(4), fish(1.5), fish(2), { ...fish(), hits: [] },
+    { ...fish(), hits: [other] }, { ...fish(), hits: [...fish().hits, other] }, { ...fish(), proficiency: true }]) {
+    const f = fixture()
+    await f.receive(1)
+    f.scan = scan
+    await f.receive(2)
+    f.scan = fish()
+    await f.receive(3)
+    assert.equal(f.saves, 0)
+    assert.deepEqual(f.messages, [])
+    assert.deepEqual(f.finished, [1, 2, 3])
+  }
+})
+
+test('重复、跳号、中断、过期、禁用及卸载不会把旧证据写入手账', async () => {
+  for (const [first, second] of [[1, 1], [1, 3], [3, 2]]) {
+    const f = fixture()
+    await f.receive(first)
+    await f.receive(second)
+    assert.equal(f.saves, 0)
+  }
+  for (const change of [f => f.cancel(), f => { f.time = 1001 }, f => { f.available = false }]) {
+    const f = fixture()
+    await f.receive(1)
+    change(f)
+    await f.receive(2)
+    assert.equal(f.saves, 0)
+    assert.deepEqual(f.finished, [1, 2])
+  }
+})
+
+test('原生令牌过期、读取或识别失败、持久化失败均不提示成功', async () => {
+  const fail = async () => { throw Error('模拟失败') }
+  for (const io of [{ take: fail }, { scan: fail }, { valid: fail }, { valid: async () => false }, { save: () => false }]) {
+    const f = fixture(io)
+    await f.receive(1)
+    await f.receive(2)
+    assert.deepEqual(f.marks, { 'other:99': 1 })
+    assert.deepEqual(f.messages, [])
+    assert.deepEqual(f.finished, [1, 2])
+  }
+})
+
+test('提交前复核时若收到 Alt+W 或状态变化，撤销正在处理的自动任务', async () => {
+  for (const abort of [f => f.cancel(), f => { f.available = false }, f => { f.time += 1001 }]) {
+    const pending = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    const f = fixture({ valid: () => { started.resolve(); return pending.promise } })
+    await f.receive(1)
+    const active = f.receive(2)
+    await started.promise
+    const wait = abort(f)
+    pending.resolve(true)
+    await Promise.all([active, wait])
+    assert.deepEqual(f.finished, [1, 2])
+    assert.equal(f.saves, 0)
+  }
+})
+
+test('复核结束后读取最新手账，避免覆盖用户并发升星或其它条目', async () => {
+  const f = fixture({ valid: async () => { f.marks = { 'creatures:1': 3, 'other:2': 1 }; return true } })
+  await f.receive(1)
+  await f.receive(2)
+  assert.deepEqual(f.marks, { 'creatures:1': 3, 'other:2': 1 })
+  assert.equal(f.saves, 0)
+})
+
+test('同令牌重复投递只领取一次，新帧不等挂起的旧请求，旧结果不污染新候选', async () => {
+  const pending = Promise.withResolvers()
+  let count = 0
+  const f = fixture({ take: async token => { count++; return token === 1 ? pending.promise : new ArrayBuffer(8) } })
+  const active = f.receive(1)
+  await f.receive(1)
+  await f.receive(2)
+  assert.equal(count, 2)
+  assert.deepEqual(f.finished, [1, 2])
+  pending.resolve(new ArrayBuffer(8))
+  await active
+  assert.equal(f.saves, 0)
+  await f.receive(3)
+  assert.equal(f.saves, 1)
+  assert.deepEqual(f.finished, [1, 2, 3])
+})
+
+test('手动导入同步撤销挂起的自动识别，模板或清理不响应时依然立即返回', async () => {
+  const started = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const f = fixture({ scan: () => { started.resolve(); return pending.promise }, finish: () => new Promise(() => {}) })
+  const active = f.receive(10)
+  await started.promise
+  assert.equal(f.cancel(), undefined)
+  pending.resolve(fish())
+  await active
+  assert.equal(f.saves, 0)
+})
+
+test('手动清除不会被同一持续弹窗重加，弹窗消失或跳号后允许再次双帧确认', async () => {
+  const f = fixture()
+  await f.receive(1)
+  await f.receive(2)
+  f.marks = {}
+  for (const token of [3, 4, 5]) await f.receive(token)
+  assert.equal(f.saves, 1)
+  assert.deepEqual(f.marks, {})
+  await f.receive(7)
+  assert.equal(f.saves, 1)
+  await f.receive(8)
+  assert.equal(f.saves, 2)
+})
