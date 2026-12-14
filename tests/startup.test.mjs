@@ -17,6 +17,7 @@ test('Alt+E 再按停止烹饪，Alt+Q 独立呼出搜索', () => {
   assert.match(bindings.get('Alt + Q'), /呼出工具箱.*选中搜索词/)
   assert.doesNotMatch(bindings.get('Alt + Q'), /烹饪/)
   assert.match(bindings.get('Alt + E'), /游戏.*开始自动烹饪.*再按停止/)
+  assert.match(bindings.get('Alt + R'), /游戏.*开始自动砍树.*再按停止/)
   assert.doesNotMatch(bindings.get('Alt + E'), /任意键|点击鼠标|鼠标点击/)
   assert.ok(!bindings.has('Alt + 1'))
 })

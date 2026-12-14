@@ -11,6 +11,8 @@ mod repeat;
 mod screenshot;
 mod share;
 mod storage;
+mod tool_settings;
+mod tool_startup;
 mod update;
 
 use tauri::{
@@ -25,6 +27,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 enum ShortcutAction {
     Ignore,
     Cook(usize, u32),
+    Tree(usize, u32),
     Capture,
 }
 
@@ -39,6 +42,7 @@ fn route_shortcut(
     }
     match (key, game) {
         (Code::KeyE, Some((id, pid))) if id == foreground => ShortcutAction::Cook(id, pid),
+        (Code::KeyR, Some((id, pid))) if id == foreground => ShortcutAction::Tree(id, pid),
         (Code::KeyW, Some((id, _))) if id == foreground => ShortcutAction::Capture,
         _ => ShortcutAction::Ignore,
     }
@@ -269,6 +273,20 @@ fn main() {
             codex::register(app.handle());
             screenshot::register(app.handle());
             experience::register(app.handle());
+            let tree = Shortcut::new(Some(Modifiers::ALT), Code::KeyR);
+            if let Err(error) = app.global_shortcut().on_shortcut(tree, |app, _, event| {
+                if event.state() != ShortcutState::Pressed || experience::stop_tree(app) {
+                    return;
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    if let ShortcutAction::Tree(id, pid) = foreground_action(&window, Code::KeyR) {
+                        experience::start_tree(app, id, pid);
+                    }
+                }
+            }) {
+                eprintln!("无法注册 Alt+R: {error}");
+                codex::win::notice("Alt+R 被占用，自动砍树不可用", 5000);
+            }
 
             let show = MenuItem::with_id(app, "show", "显示工具箱", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -387,7 +405,8 @@ mod tests {
         assert_eq!(route_shortcut(Code::KeyE, 10, 20, game), Cook(10, 42));
         assert_eq!(route_shortcut(Code::KeyW, 10, 20, game), Capture);
         assert_eq!(route_shortcut(Code::KeyQ, 10, 20, game), Ignore);
-        for key in [Code::KeyE, Code::KeyW] {
+        assert_eq!(route_shortcut(Code::KeyR, 10, 20, game), Tree(10, 42));
+        for key in [Code::KeyE, Code::KeyW, Code::KeyR] {
             assert_eq!(route_shortcut(key, 30, 20, None), Ignore);
             assert_eq!(route_shortcut(key, 20, 20, None), Ignore);
             assert_eq!(route_shortcut(key, 0, 20, None), Ignore);

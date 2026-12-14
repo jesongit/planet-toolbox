@@ -13,6 +13,7 @@ export const cookingWarning = 'Alt+E 不可用，请检查快捷键占用后重�
 export const backgroundKeys = [
   ['Alt + Q', '呼出工具箱并选中搜索词'],
   ['Alt + E', '在游戏中开始自动烹饪，再按停止'],
+  ['Alt + R', '在游戏中开始自动砍树，再按停止'],
   ['Alt + W', '在游戏中导入图鉴或烹饪熟练度'],
   ['Alt + S', '前台游戏截图 · 原尺寸 PNG', '保存到「图片/星笺工具箱」，不录入图鉴'],
 ]

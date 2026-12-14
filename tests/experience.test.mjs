@@ -1,11 +1,27 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
+import { compile, h } from 'vue'
+import { parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 import { useExperience, features } from '../src/experience.ts'
 
 const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false }
 const initial = { ...off, message: '' }
 
-test('体验优化默认全关，读取时不发送配置，切换各项仅更新对应开关', async () => {
+test('体验优化只保留八个开关，自动砍树只展示快捷键，喂食没有时序输入框', async () => {
+  const source = readFileSync(new URL('../src/components/Experience.vue', import.meta.url), 'utf8')
+  const { descriptor } = parse(source, { filename: 'Experience.vue' })
+  const html = await renderToString(h({
+    setup: () => ({ features, state: initial, ready: true, saving: false, hints: {}, toggle() {} }),
+    render: compile(descriptor.template.content),
+  }))
+  assert.equal(html.match(/role="switch"/g)?.length, 8)
+  assert.doesNotMatch(html, /<input\b/)
+  assert.match(html.replace(/<[^>]+>/g, ''), /自动砍树\s*Alt \+ R\s*开始\/停止/)
+})
+
+test('体验优化读取前保持关闭，读取时不发送配置，切换各项仅更新对应开关', async () => {
   const calls = []
   const ui = useExperience(async (name, options) => {
     calls.push([name, options])
@@ -186,7 +202,7 @@ test('喂食可单独启停，切换其他功能不丢失喂食状态，提交�
   assert.deepEqual(ui.state.value, initial)
 })
 
-test('自动跳过默认关闭，可独立启停，与对话、赶海和烹饪互不改写设置', async () => {
+test('旧版缺少自动跳过时按关闭处理，可独立启停，与对话、赶海和烹饪互不改写设置', async () => {
   const { skip: _, ...legacy } = initial
   const calls = []
   const ui = useExperience(async (name, options) => {
@@ -210,4 +226,37 @@ test('自动跳过默认关闭，可独立启停，与对话、赶海和烹饪�
     { ...off, dialogue: true, shell: true },
   ])
   assert.equal(ui.state.value.skip, false)
+})
+
+test('初始化前禁止保存，重开读回全部八项，关闭失败提示来自原生且不混入下次提交', async () => {
+  let native = { ...initial, settingsReady: false }
+  const writes = []
+  const open = () => useExperience(async (name, options) => {
+    if (options) {
+      writes.push(options)
+      native = { ...native, ...options, restored: false, persistenceError: '本次已关闭，未能保存' }
+    }
+    return native
+  })
+  const ui = open()
+  await ui.refresh()
+  assert.equal(ui.ready.value, false)
+  await ui.toggle('reel')
+  const enabled = Object.fromEntries(features.map(([key]) => [key, true]))
+  native = { ...initial, ...enabled, settingsReady: true, restored: true }
+  await ui.refresh()
+  assert.deepEqual(ui.state.value, native)
+  assert.equal(ui.ready.value, true)
+  await ui.toggle('skip')
+  await ui.refresh()
+  assert.deepEqual(writes, [{ ...enabled, skip: false }])
+  assert.equal(ui.state.value.skip, false)
+  assert.match(ui.state.value.persistenceError, /未能保存/)
+  await ui.toggle('unlock')
+  assert.deepEqual(writes[1], { ...enabled, skip: false, unlock: false })
+  native = { ...initial, ...off, settingsReady: true, restored: true, persistenceError: null }
+  const reopened = open()
+  await reopened.refresh()
+  assert.deepEqual(reopened.state.value, native)
+  assert.equal(writes.length, 2)
 })

@@ -6,22 +6,34 @@ pub(crate) const REPEAT_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(crate) struct Repeat {
-    next: Option<Instant>,
+    last: Option<Instant>,
+    interval: Option<Duration>,
 }
 
 impl Repeat {
+    pub(crate) fn set_interval(&mut self, interval: Duration) {
+        self.interval = Some(interval);
+    }
+
+    fn interval(&self) -> Duration {
+        self.interval.unwrap_or(REPEAT_INTERVAL)
+    }
+
     pub(crate) fn ready(&self, now: Instant) -> bool {
-        self.next.is_none_or(|deadline| now >= deadline)
+        self.last.is_none_or(|last| now >= last + self.interval())
     }
 
     pub(crate) fn sent(&mut self, sent: Instant) {
-        self.next = Some(sent + REPEAT_INTERVAL);
+        self.last = Some(sent);
     }
 
     // Wake early to acquire the next image, then check ready() before input.
     pub(crate) fn wait(&self, now: Instant, cost: Duration) -> Duration {
-        let remaining = self.next.unwrap_or(now).saturating_duration_since(now);
-        remaining.saturating_sub(cost.min(REPEAT_INTERVAL / 2))
+        let Some(last) = self.last else {
+            return Duration::ZERO;
+        };
+        let remaining = (last + self.interval()).saturating_duration_since(now);
+        remaining.saturating_sub(cost.min(self.interval() / 2))
     }
 }
 

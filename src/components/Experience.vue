@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { watch } from 'vue'
-import { invoke, isTauri } from '@tauri-apps/api/core'
-import { features, useExperience } from '../experience'
+import { features, type useExperience } from '../experience'
 import { warmCapture } from '../capture-client'
 import { update } from '../updates'
 
 const hints: Partial<Record<typeof features[number][0], string>> = {
+  feeding: '剩余体力为 0 至 5 时按住 Z 50 ms，松开后至少间隔 500 ms',
   catching: '在光标位置连点鼠标左键，直到捕抓图标消失',
   vault: '连按空格键，直到越障图标消失',
   unlock: '录入右侧「图鉴解锁」和「破纪录！星级提升」弹窗',
@@ -13,25 +13,15 @@ const hints: Partial<Record<typeof features[number][0], string>> = {
   skip: '可独立于自动烹饪使用，支持普通跳过按钮和奇迹盛宴展示页',
   shell: '出现金色贝壳图标时，在光标当前位置连点鼠标左键，直到图标消失',
 }
-const props = defineProps<{ visible: boolean }>()
-const { state, ready, saving, warning, refresh, toggle } = useExperience(invoke)
-if (isTauri()) void refresh()
+const props = defineProps<{ experience: ReturnType<typeof useExperience> }>()
+const { state, ready, saving, warning, toggle } = props.experience
+const emit = defineEmits<{ notify: [text: string] }>()
+watch(() => state.value.persistenceError || warning.value || state.value.skipError, text => {
+  if (text) emit('notify', text)
+}, { immediate: true })
 watch(() => state.value.unlock && !update.installing, enabled => {
   if (enabled) void warmCapture().catch(() => {})
 })
-watch(() => props.visible, (visible, _, cleanup) => {
-  if (!visible || !isTauri()) return
-  function sync() { if (!document.hidden) void refresh() }
-  sync()
-  document.addEventListener('visibilitychange', sync)
-  const timer = window.setInterval(() => {
-    if (!ready.value || features.some(([key]) => state.value[key])) sync()
-  }, 1500)
-  cleanup(() => {
-    clearInterval(timer)
-    document.removeEventListener('visibilitychange', sync)
-  })
-}, { immediate: true })
 </script>
 
 <template>
@@ -45,10 +35,7 @@ watch(() => props.visible, (visible, _, cleanup) => {
           <span aria-hidden="true"></span>
         </button>
       </div>
-      <p>自动跳过可单独使用，支持普通跳过按钮和奇迹盛宴展示页。自动烹饪仅在此开关开启时跳过。</p>
-      <p v-if="state.dialogue">自动对话会将光标留在点击处，不移回原位。</p>
-      <p>收起工具箱，光标留在游戏内。</p>
-      <p v-if="warning || state.message" role="status">{{ warning || state.message }}</p>
+      <div class="shortcut" title="游戏前台使用，砍树期间会自动喂食，体力恢复后继续当前步骤">自动砍树 <kbd>Alt + R</kbd> 开始/停止</div>
     </div>
   </section>
 </template>
@@ -63,6 +50,6 @@ span { flex-shrink: 0; border-radius: var(--radius-pill); width: 36px; padding: 
 span::after { content: ''; display: block; background: white; border-radius: 50%; width: 14px; height: 14px; }
 [aria-checked=true] span { background: var(--blue-book); }
 [aria-checked=true] span::after { transform: translateX(16px); }
-p { margin: 4px 0 0; line-height: 1.4; overflow-wrap: anywhere; }
-[role=status] { color: var(--gold); }
+.shortcut { display: flex; align-items: center; gap: 5px; margin-top: 6px; }
+kbd { font-size: 12px; }
 </style>

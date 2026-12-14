@@ -5,6 +5,8 @@ mod dialogue;
 mod feed;
 mod input;
 mod skip;
+mod tree;
+pub(crate) use tree::{start_tree, stop_tree};
 pub(crate) mod unlock;
 mod vision;
 
@@ -13,6 +15,8 @@ use crate::{
     diagnostics::{self as diag, Feature, Reason},
     realtime::Source,
     repeat::Repeat,
+    tool_settings::{self, Experience},
+    tool_startup::Persistence,
 };
 use std::{
     sync::{
@@ -45,8 +49,12 @@ const CLOSED: u64 = 32;
 const BUSY: u64 = 64;
 const FAULT: u64 = 128;
 const UNAVAILABLE: u64 = 256;
-const EPOCH: u64 = SKIP << 1;
-const _: () = assert!((ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE) == EPOCH - 1);
+const TREE: u64 = SKIP << 1;
+const EPOCH: u64 = TREE << 1;
+const FEED_HOLD_MS: u64 = 50;
+const FEED_INTERVAL_MS: u64 = 500;
+const _: () =
+    assert!((ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | TREE) == EPOCH - 1);
 const EMPTY: &str = "食物不足，补充后将自动喂食";
 const ABSENCE: Duration = Duration::from_millis(120);
 const RELEASE_ERROR: &str = "鼠标释放失败，体验优化已停用，请手动点击并松开左键";
@@ -56,6 +64,8 @@ const MAX_AGE: Duration = Duration::from_millis(300);
 
 #[derive(serde::Serialize)]
 pub struct Status {
+    #[serde(flatten)]
+    persistence: Persistence,
     reel: bool,
     catching: bool,
     shell: bool,
@@ -64,6 +74,8 @@ pub struct Status {
     unlock: bool,
     dialogue: bool,
     skip: bool,
+    #[serde(rename = "skipError")]
+    skip_error: Option<&'static str>,
     message: String,
 }
 
@@ -71,7 +83,10 @@ pub struct Status {
 // transition invalidate all previously captured frames, even after a quick resume.
 #[derive(Default)]
 pub struct Control {
+    persistence: Mutex<Persistence>,
     gate: AtomicU64,
+    tree_target: Mutex<Option<(usize, u32)>>,
+    tree_key: AtomicU64,
     // Serialize the cooking handoff and input. Only holds and targeted clicks
     // also set BUSY in the scanner's gate; short presses do not break its frames.
     reserved: AtomicBool,
@@ -81,6 +96,7 @@ pub struct Control {
     worker: OnceLock<Thread>,
     scanner: unlock::Scanner,
     message: Mutex<(u64, &'static str)>,
+    skip_error: Mutex<Option<&'static str>>,
 }
 impl Control {
     fn wake(&self) {
@@ -89,10 +105,15 @@ impl Control {
         }
     }
     fn update(&self, change: impl Fn(u64) -> u64) -> u64 {
+        let mut skip_error = self.skip_error.lock().unwrap();
         let old = self
             .gate
             .try_update(SeqCst, SeqCst, |v| Some(change(v).wrapping_add(EPOCH)))
             .unwrap();
+        if (old ^ self.gate.load(SeqCst)) & SKIP != 0 {
+            *skip_error = None;
+        }
+        drop(skip_error);
         let mut previous = old & ENABLED;
         loop {
             let bits = self.gate.load(SeqCst) & ENABLED;
@@ -115,12 +136,15 @@ impl Control {
             .then_some(token)
     }
     fn pause(&self) -> bool {
+        if self.gate.load(SeqCst) & TREE != 0 {
+            return false;
+        }
         // Invalidate an outstanding lease without ever arming cooking over it.
         if self.reserved.swap(true, SeqCst) {
             self.update(|v| v);
             return false;
         }
-        let blocked = BUSY | CLOSED | COOKING;
+        let blocked = BUSY | CLOSED | COOKING | TREE;
         let prior = self.update(|v| if v & blocked == 0 { v | COOKING } else { v });
         self.reserved.store(false, SeqCst);
         prior & blocked == 0
@@ -128,8 +152,18 @@ impl Control {
     fn report(&self, token: u64, message: &'static str) {
         *self.message.lock().unwrap() = (token, message)
     }
+    // Retain only explicit failures for this switch cycle. A callback from a
+    // former worker must not repopulate the warning after a rapid off/on.
+    pub(crate) fn skip_failed(&self, token: u64, error: &'static str) {
+        let mut last = self.skip_error.lock().unwrap();
+        if !error.is_empty() && token & SKIP != 0 && self.gate.load(SeqCst) & !BUSY == token {
+            *last = Some(error);
+        }
+    }
     fn release_error(&self) -> &'static str {
-        if self.space_down.load(SeqCst) {
+        if self.tree_key.load(SeqCst) != 0 {
+            "砍树按键释放失败，请手动按下并松开 W、F、D"
+        } else if self.space_down.load(SeqCst) {
             "空格键释放失败，自动操作已停用，请手动按下并松开空格键"
         } else if self.z_down.load(SeqCst) {
             "Z 键释放失败，自动操作已停用，请手动按下并松开 Z 键"
@@ -138,6 +172,9 @@ impl Control {
         }
     }
     fn status(&self) -> Status {
+        self.snapshot(self.persistence.lock().unwrap().clone())
+    }
+    fn snapshot(&self, persistence: Persistence) -> Status {
         let token = self.gate.load(SeqCst) & !BUSY;
         let (epoch, text) = *self.message.lock().unwrap();
         let message = if token & FAULT != 0 {
@@ -158,6 +195,7 @@ impl Control {
             ""
         };
         Status {
+            persistence,
             reel: token & REEL != 0,
             catching: token & CATCHING != 0,
             shell: token & SHELL != 0,
@@ -166,6 +204,7 @@ impl Control {
             unlock: token & UNLOCK != 0,
             dialogue: token & DIALOGUE != 0,
             skip: token & SKIP != 0,
+            skip_error: *self.skip_error.lock().unwrap(),
             message: message.into(),
         }
     }
@@ -174,7 +213,7 @@ impl Control {
     }
     fn reserve_action(&self, token: u64, interrupt_scan: bool) -> Option<Reservation<'_>> {
         if token & (CLOSED | COOKING | BUSY) != 0
-            || token & ACTIONS == 0
+            || token & (ACTIONS | TREE) == 0
             || self.reserved.swap(true, SeqCst)
         {
             return None;
@@ -215,6 +254,7 @@ pub fn experience_status(state: State<'_, Arc<Control>>) -> Status {
 }
 #[tauri::command]
 pub fn experience_configure(
+    app: AppHandle,
     state: State<'_, Arc<Control>>,
     reel: bool,
     catching: bool,
@@ -224,32 +264,68 @@ pub fn experience_configure(
     dialogue: bool,
     shell: Option<bool>,
     skip: Option<bool>,
-) -> Status {
-    let bits = if unlock && state.scanner.available() {
-        UNLOCK
-    } else {
-        0
+) -> Result<Status, &'static str> {
+    let requested = Experience {
+        reel,
+        catching,
+        shell: shell.unwrap_or(false),
+        vault,
+        feeding,
+        unlock,
+        dialogue,
+        skip: skip.unwrap_or(false),
     };
-    let bits = bits
-        | (dialogue as u64) * DIALOGUE
-        | (reel as u64) * REEL
-        | (catching as u64) * CATCHING
-        | (vault as u64) * VAULT
-        | (feeding as u64) * FEEDING
-        | (shell.unwrap_or(false) as u64) * SHELL
-        | (skip.unwrap_or(false) as u64) * SKIP;
-    state.update(|v| {
-        if v & (CLOSED | UNAVAILABLE) == 0 {
-            (v & !ENABLED) | bits
-        } else {
-            v
+    state.configure(requested, |value| {
+        tool_settings::save_experience(&app, value)
+    })
+}
+impl Control {
+    pub(crate) fn restore(&self, persistence: Persistence, settings: Option<Experience>) {
+        let mut current = self.persistence.lock().unwrap();
+        if let Some(value) = settings {
+            self.apply(value);
         }
-    });
-    let mut status = state.status();
-    if unlock && !state.scanner.available() {
-        status.message = "无法启动自动图鉴录入，请重启工具箱".into();
+        *current = persistence;
     }
-    status
+    fn apply(&self, value: Experience) {
+        let selected = [
+            (value.reel, REEL),
+            (value.catching, CATCHING),
+            (value.vault, VAULT),
+            (value.feeding, FEEDING),
+            (value.dialogue, DIALOGUE),
+            (value.shell, SHELL),
+            (value.skip, SKIP),
+            (value.unlock && self.scanner.available(), UNLOCK),
+        ]
+        .into_iter()
+        .fold(0, |mask, (on, bit)| if on { mask | bit } else { mask });
+        self.update(|v| {
+            if v & (CLOSED | UNAVAILABLE | FAULT) == 0 {
+                (v & !(ENABLED | TREE)) | selected
+            } else {
+                v & !ENABLED
+            }
+        });
+    }
+    fn configure(
+        &self,
+        requested: Experience,
+        save: impl FnOnce(Experience) -> Result<(), String>,
+    ) -> Result<Status, &'static str> {
+        let mut persistence = self.persistence.lock().unwrap();
+        if !persistence.settings_ready {
+            return Err("工具设置尚未就绪");
+        }
+        // Disable immediately even when the settings file is damaged or read-only.
+        self.apply(requested);
+        persistence.saved(save(requested));
+        let mut status = self.snapshot(persistence.clone());
+        if requested.unlock && !self.scanner.available() {
+            status.message = "无法启动自动图鉴录入，请重启工具箱".into();
+        }
+        Ok(status)
+    }
 }
 pub fn register(app: &AppHandle) {
     let state = Arc::new(Control::default());
@@ -294,6 +370,7 @@ pub fn shutdown(app: &AppHandle) {
         while state.reserved.load(SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1))
         }
+        tree::emergency_up(&state);
         if state.down.load(SeqCst) {
             input::emergency_up();
         }
@@ -386,7 +463,6 @@ impl InputRepeat {
         self.clock.wait(now, cost)
     }
 }
-#[derive(Default)]
 struct Feeding {
     repeat: InputRepeat,
     empty: bool,
@@ -400,6 +476,20 @@ enum FeedAction {
     None,
     Notify,
     Press,
+}
+impl Default for Feeding {
+    fn default() -> Self {
+        let mut repeat = InputRepeat::default();
+        repeat
+            .clock
+            .set_interval(Duration::from_millis(FEED_INTERVAL_MS));
+        Self {
+            repeat,
+            empty: false,
+            notified: false,
+            restock_seen: false,
+        }
+    }
 }
 impl Feeding {
     fn observe(&mut self, hungry: bool, empty: bool, allowed: bool, now: Instant) -> FeedAction {
@@ -510,6 +600,14 @@ struct Edges {
     vault: InputRepeat,
     feeding: Feeding,
 }
+fn black_frame(bgra: &[u8]) -> bool {
+    // The cropped scaler leaves zero padding along the top and left.
+    // Try the middle row first, still checking every pixel on dark frames.
+    let (first, last) = bgra.split_at(bgra.len() / 8 * 4);
+    last.chunks_exact(4)
+        .chain(first.chunks_exact(4))
+        .all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8)
+}
 impl Edges {
     // A missing/stale frame or window transition is not evidence of disappearance.
     fn interrupt(&mut self) {
@@ -523,13 +621,7 @@ impl Edges {
         self.reel_absent = None;
     }
     fn usable(&mut self, bgra: &[u8], gap: Duration) -> bool {
-        // The cropped scaler leaves zero padding along the top and left.
-        // Try the middle row first, still checking every pixel on dark frames.
-        let (first, last) = bgra.split_at(bgra.len() / 8 * 4);
-        let black = last
-            .chunks_exact(4)
-            .chain(first.chunks_exact(4))
-            .all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8);
+        let black = black_frame(bgra);
         if black || gap > MAX_AGE {
             self.interrupt()
         }
@@ -868,13 +960,26 @@ fn monitor(
                 drop(lease);
                 match result {
                     Ok(()) => diag::sent(Feature::Skip),
-                    Err(error) => mouse_error(Feature::Skip, error, &game, frame.captured),
+                    Err(error) => {
+                        mouse_error(Feature::Skip, error, &game, frame.captured);
+                        state.skip_failed(
+                            token,
+                            if error == input::OCCUPIED {
+                                "请松开按键和鼠标"
+                            } else {
+                                error
+                            },
+                        );
+                    }
                 }
                 after = Instant::now();
                 edges.skip.finish(button, result, after);
                 state.report(token, result.err().unwrap_or(""));
             } else {
                 diag::blocked(Feature::Skip, Reason::Confirm);
+                if edges.skip.confirming() {
+                    wait = Some(Duration::from_millis(32));
+                }
             }
         } else if let Some(point) = if feed_only {
             None
@@ -1006,12 +1111,18 @@ fn monitor(
             after = Instant::now();
             edges.feeding.finish(result, after);
             if result == input::FeedResult::Handled {
-                wait = Some(edges.feeding.repeat.wait(after, cost));
+                wait = Some(edges.feeding.repeat.wait(after, cost).min(IDLE_INTERVAL));
             }
             state.report(token, edges.feeding.message());
         } else if check_feed || !icons.iter().any(|&v| v) {
             if detected && !empty && !edges.feeding.repeat.failed {
-                wait = Some(edges.feeding.repeat.wait(Instant::now(), cost));
+                wait = Some(
+                    edges
+                        .feeding
+                        .repeat
+                        .wait(Instant::now(), cost)
+                        .min(IDLE_INTERVAL),
+                );
             }
             state.report(
                 token,
@@ -1043,6 +1154,11 @@ fn run(state: &Control, app: &AppHandle) {
         if token & CLOSED != 0 {
             return;
         }
+        if token & TREE != 0 {
+            edges.interrupt();
+            tree::run(state, token, &mut edges.feeding, app);
+            continue;
+        }
         if token & FEEDING == 0 {
             edges.feeding.empty = false;
             edges.feeding.repeat.failed = false;
@@ -1072,6 +1188,83 @@ fn run(state: &Control, app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn feed_interval_does_not_change_other_actions() {
+        let start = Instant::now();
+        let mut f = Feeding::default();
+        f.finish(input::FeedResult::Handled, start);
+        let mut other = Repeat::default();
+        other.sent(start);
+        let now = start + Duration::from_millis(50);
+        assert_eq!(f.observe(true, false, true, now), FeedAction::None);
+        assert!(other.ready(now));
+    }
+
+    #[test]
+    fn restore_and_failed_save_never_prevent_switching_off() {
+        let state = Control::default();
+        let all = Experience {
+            reel: true,
+            catching: true,
+            shell: true,
+            vault: true,
+            feeding: true,
+            dialogue: true,
+            skip: true,
+            unlock: true,
+        };
+        assert!(state.configure(all, |_| panic!("not ready")).is_err());
+        assert_eq!(state.gate.load(SeqCst) & ENABLED, 0);
+        let mut ready = Persistence::default();
+        ready.settings_ready = true;
+        state.restore(ready, Some(all));
+        // Without a scanner thread, even a saved opt-in cannot start unlock.
+        assert_eq!(state.gate.load(SeqCst) & ENABLED, ACTIONS);
+        let off = Experience::default();
+        let status = state
+            .configure(off, |saved| {
+                assert_eq!(saved, off);
+                assert_eq!(state.gate.load(SeqCst) & ENABLED, 0);
+                Err("只读".into())
+            })
+            .unwrap();
+        let json = serde_json::to_value(status).unwrap();
+        assert_eq!(json["skip"], false);
+        assert_eq!(json["settingsReady"], true);
+        assert!(json["persistenceError"]
+            .as_str()
+            .unwrap()
+            .contains("旧设置"));
+        assert_eq!(serde_json::to_value(state.status()).unwrap(), json);
+        state.configure(off, |_| Ok(())).unwrap();
+        assert!(serde_json::to_value(state.status()).unwrap()["persistenceError"].is_null());
+        for flag in [FAULT, CLOSED, UNAVAILABLE] {
+            state.update(|_| flag);
+            state.apply(all);
+            assert_eq!(state.gate.load(SeqCst) & (flag | ENABLED), flag);
+        }
+    }
+    #[test]
+    fn only_current_skip_errors_survive_worker_transitions() {
+        let state = Control::default();
+        state.update(|_| SKIP);
+        let token = state.gate.load(SeqCst);
+        state.skip_failed(token, input::OUTSIDE);
+        state.report(token, "");
+        assert!(state.pause());
+        assert_eq!(state.status().skip_error, Some(input::OUTSIDE));
+        let cooking = state.cooking_skip().unwrap();
+        state.skip_failed(cooking, input::FAILED);
+        state.skip_failed(cooking, "");
+        state.update(|v| v & !COOKING);
+        assert_eq!(state.status().skip_error, Some(input::FAILED));
+        state.update(|v| v & !SKIP);
+        assert_eq!(state.status().skip_error, None);
+        state.update(|v| v | SKIP);
+        state.skip_failed(token, input::FAILED);
+        state.skip_failed(cooking, input::OUTSIDE);
+        assert_eq!(state.status().skip_error, None);
+    }
     #[test]
     fn skip_defaults_off_and_only_one_worker_can_use_the_current_token() {
         let state = Control::default();
@@ -1434,19 +1627,19 @@ mod tests {
         let origin = Instant::now();
         let at = |ms| origin + Duration::from_millis(ms);
         let mut pressed = Vec::new();
-        for ms in [0, 1, 49, 50, 51, 52, 99, 103, 104, 325, 326, 327, 376, 377] {
+        for ms in [0, 1, 499, 500, 501, 502, 1003, 1004, 2025, 2026, 2526, 2527] {
             if f.observe(true, false, true, at(ms)) == FeedAction::Press {
                 pressed.push(ms);
                 f.repeat.finish(input::FeedResult::Handled, at(ms + 2));
             }
         }
-        assert_eq!(pressed, [0, 52, 104, 325, 377]);
+        assert_eq!(pressed, [0, 502, 1004, 2025, 2527]);
         assert_eq!(
-            f.repeat.wait(at(379), Duration::from_millis(9)),
-            Duration::from_millis(41)
+            f.repeat.wait(at(2529), Duration::from_millis(9)),
+            Duration::from_millis(491)
         );
-        assert_eq!(f.observe(false, false, true, at(500)), FeedAction::None);
-        assert_eq!(f.observe(true, false, true, at(501)), FeedAction::Press);
+        assert_eq!(f.observe(false, false, true, at(3028)), FeedAction::None);
+        assert_eq!(f.observe(true, false, true, at(3029)), FeedAction::Press);
     }
     #[test]
     fn covered_prompts_cannot_keep_evidence_but_clear_food_hud_still_works() {

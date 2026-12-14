@@ -1,6 +1,9 @@
 //! Only the capture worker calls these functions. The two low-level hooks are
 //! installed for the lifetime of a reel hold, never during capture or sleep.
-use super::{Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, MAX_AGE};
+use super::{
+    Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, FEED_HOLD_MS,
+    FEED_INTERVAL_MS, MAX_AGE,
+};
 use crate::diagnostics::{self as diag, Feature, Reason};
 use std::{
     cell::Cell,
@@ -34,13 +37,14 @@ pub(super) fn last_input() -> Option<u32> {
     };
     (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
 }
-fn manual_mouse(flags: u32, tag: usize) -> bool {
-    flags & LLMHF_INJECTED == 0 || tag != TAG
+fn interrupts_reel(msg: u32, flags: u32, tag: usize) -> bool {
+    // The hold loop independently checks that the pointer stays inside the game.
+    msg != WM_MOUSEMOVE && (flags & LLMHF_INJECTED == 0 || tag != TAG)
 }
 unsafe extern "system" fn mouse(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let e = &*(data as *const MSLLHOOKSTRUCT);
-        if manual_mouse(e.flags, e.dwExtraInfo) {
+        if interrupts_reel(msg as u32, e.flags, e.dwExtraInfo) {
             STOP.set(true)
         }
     }
@@ -91,8 +95,11 @@ impl Drop for Hooks {
     }
 }
 
-fn send(flags: &[u32]) -> u32 {
+pub(super) fn send(flags: &[u32]) -> u32 {
     let mut batch = [INPUT::default(); 2];
+    if flags.len() > batch.len() {
+        return 0;
+    }
     for (event, &flag) in batch.iter_mut().zip(flags) {
         event.r#type = INPUT_MOUSE;
         event.Anonymous.mi = MOUSEINPUT {
@@ -173,7 +180,7 @@ impl ActionKey {
     }
     fn enabled(self) -> u64 {
         match self {
-            Self::Feed => super::FEEDING,
+            Self::Feed => super::FEEDING | super::TREE,
             Self::Vault => super::VAULT,
         }
     }
@@ -200,11 +207,14 @@ fn key_pressed(state: i16) -> bool {
     // Injected Z and Space also set the low bit. Only the high bit means held.
     state < 0
 }
-fn pressed(vk: u16) -> bool {
+pub(super) fn pressed(vk: u16) -> bool {
     key_pressed(unsafe { GetAsyncKeyState(vk as i32) })
 }
-fn send_key(vk: u16, flags: &[u32]) -> u32 {
+pub(super) fn send_key(vk: u16, flags: &[u32]) -> u32 {
     let mut batch = [INPUT::default(); 2];
+    if flags.len() > batch.len() {
+        return 0;
+    }
     let scan = unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC) } as u16;
     for (event, &flag) in batch.iter_mut().zip(flags) {
         event.r#type = INPUT_KEYBOARD;
@@ -239,12 +249,7 @@ pub(super) enum FeedResult {
     Handled,
     Failed,
 }
-fn press_key(
-    lease: &Reservation<'_>,
-    key: ActionKey,
-    keys: KeyState,
-    mut send: impl FnMut(u16, &[u32]) -> u32,
-) -> FeedResult {
+fn can_press(lease: &Reservation<'_>, key: ActionKey, keys: KeyState) -> bool {
     if !lease.valid() || lease.1 & key.enabled() == 0 || keys != KeyState::Free {
         diag::blocked(
             key.feature(),
@@ -254,38 +259,138 @@ fn press_key(
                 Reason::Input
             },
         );
+        return false;
+    }
+    true
+}
+
+// Own exactly one accepted DOWN. Even cancellation must return the same key.
+struct HeldKey<'a, F: FnMut(u16, &[u32]) -> u32> {
+    state: &'a Control,
+    key: ActionKey,
+    send: F,
+    attempts: usize,
+}
+impl<'a, F: FnMut(u16, &[u32]) -> u32> HeldKey<'a, F> {
+    fn new(state: &'a Control, key: ActionKey, send: F) -> Self {
+        key.down(state).store(true, SeqCst);
+        Self {
+            state,
+            key,
+            send,
+            attempts: 0,
+        }
+    }
+    fn release(&mut self) -> FeedResult {
+        while self.attempts < UP_ATTEMPTS {
+            self.attempts += 1;
+            if (self.send)(self.key.vk(), &[KEYEVENTF_KEYUP]) == 1 {
+                self.key.down(self.state).store(false, SeqCst);
+                if self.attempts > 1 || self.key == ActionKey::Vault {
+                    diag::blocked(self.key.feature(), Reason::Partial);
+                }
+                diag::sent(self.key.feature());
+                return FeedResult::Handled;
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        self.state.update(|v| (v & !ENABLED) | FAULT | CLOSED);
+        diag::blocked(self.key.feature(), Reason::Partial);
+        FeedResult::Failed
+    }
+}
+impl<F: FnMut(u16, &[u32]) -> u32> Drop for HeldKey<'_, F> {
+    fn drop(&mut self) {
+        if self.attempts == 0 {
+            self.release();
+        }
+    }
+}
+
+fn press_vault(
+    lease: &Reservation<'_>,
+    keys: KeyState,
+    mut send: impl FnMut(u16, &[u32]) -> u32,
+) -> FeedResult {
+    if !can_press(lease, ActionKey::Vault, keys) {
         return FeedResult::Deferred;
     }
-    match send(key.vk(), &[0, KEYEVENTF_KEYUP]) {
+    match send(VK_SPACE, &[0, KEYEVENTF_KEYUP]) {
         2 => {
-            diag::sent(key.feature());
+            diag::sent(Feature::Vault);
             FeedResult::Handled
         }
-        1 => {
-            // Only a partial SendInput grants ownership. Release that same key
-            // even after cancellation, without ever retrying the DOWN event.
-            let state = lease.0;
-            let down = key.down(state);
-            down.store(true, SeqCst);
-            for _ in 0..UP_ATTEMPTS {
-                if send(key.vk(), &[KEYEVENTF_KEYUP]) == 1 {
-                    down.store(false, SeqCst);
-                    diag::blocked(key.feature(), Reason::Partial);
-                    diag::sent(key.feature());
-                    return FeedResult::Handled;
-                }
-                thread::sleep(Duration::from_millis(8));
-            }
-            state.update(|v| (v & !ENABLED) | FAULT | CLOSED);
-            diag::blocked(key.feature(), Reason::Partial);
-            FeedResult::Failed
-        }
+        1 => HeldKey::new(lease.0, ActionKey::Vault, send).release(),
         _ => {
-            diag::blocked(key.feature(), Reason::Failed);
+            diag::blocked(Feature::Vault, Reason::Failed);
             FeedResult::Failed
         }
     }
 }
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn press_feed(
+    lease: &Reservation<'_>,
+    mut send: impl FnMut(u16, &[u32]) -> u32,
+    valid: impl Fn() -> bool,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(Duration),
+) -> FeedResult {
+    let debug = diag::is_enabled();
+    if !lease.valid() {
+        return FeedResult::Deferred;
+    }
+    if send(VK_Z, &[0]) != 1 {
+        diag::blocked(Feature::Feed, Reason::Failed);
+        if debug {
+            diag::feed_press(diag::FeedPress {
+                down_unix_ms: None,
+                up_unix_ms: None,
+                hold_ms: FEED_HOLD_MS,
+                interval_ms: FEED_INTERVAL_MS,
+                actual_hold_ms: None,
+                up_attempts: 0,
+                interrupted: false,
+            });
+        }
+        return FeedResult::Failed;
+    }
+    let mut key = HeldKey::new(lease.0, ActionKey::Feed, send);
+    let start = now();
+    let down_unix_ms = debug.then(unix_ms);
+    let deadline = start + Duration::from_millis(FEED_HOLD_MS);
+    let interrupted = loop {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            break false;
+        }
+        if !lease.valid() || !valid() {
+            break true;
+        }
+        wait(remaining.min(POLL));
+    };
+    let result = key.release();
+    if debug {
+        let released = result == FeedResult::Handled;
+        diag::feed_press(diag::FeedPress {
+            down_unix_ms,
+            up_unix_ms: released.then(unix_ms),
+            hold_ms: FEED_HOLD_MS,
+            interval_ms: FEED_INTERVAL_MS,
+            actual_hold_ms: released.then(|| now().duration_since(start).as_millis() as u64),
+            up_attempts: key.attempts,
+            interrupted,
+        });
+    }
+    result
+}
+
 pub(super) fn perform_feed(lease: &Reservation<'_>, game: &Game, captured: Instant) -> FeedResult {
     if !game.valid_for_feed() {
         diag::blocked(Feature::Feed, game.invalid_reason());
@@ -299,11 +404,15 @@ pub(super) fn perform_feed(lease: &Reservation<'_>, game: &Game, captured: Insta
         diag::blocked(Feature::Feed, Reason::Focus);
         return FeedResult::Deferred;
     }
-    press_key(
+    if !can_press(lease, ActionKey::Feed, key_state(ActionKey::Feed, pressed)) {
+        return FeedResult::Deferred;
+    }
+    press_feed(
         lease,
-        ActionKey::Feed,
-        key_state(ActionKey::Feed, pressed),
         send_key,
+        || (unsafe { GetForegroundWindow() == game.hwnd }) && game.valid_for_feed(),
+        Instant::now,
+        thread::park_timeout,
     )
 }
 pub(super) fn vault(lease: &Reservation<'_>, game: &Game, captured: Instant) -> FeedResult {
@@ -327,10 +436,10 @@ pub(super) fn vault(lease: &Reservation<'_>, game: &Game, captured: Instant) -> 
         diag::blocked(Feature::Vault, Reason::Focus);
         return FeedResult::Deferred;
     }
-    press_key(lease, ActionKey::Vault, keys, send_key)
+    press_vault(lease, keys, send_key)
 }
 
-fn pointer_in_game(game: &Game) -> bool {
+pub(super) fn pointer_in_game(game: &Game) -> bool {
     unsafe {
         let mut p = POINT::default();
         GetCursorPos(&mut p) != 0
@@ -779,10 +888,26 @@ mod tests {
     }
 
     #[test]
-    fn ignores_only_own_injected_mouse() {
-        assert!(!manual_mouse(LLMHF_INJECTED, TAG));
-        assert!(manual_mouse(0, TAG));
-        assert!(manual_mouse(LLMHF_INJECTED, 0));
+    fn reel_ignores_motion_but_stops_on_buttons_and_wheels() {
+        assert!(!interrupts_reel(WM_MOUSEMOVE, 0, 0));
+        assert!(!interrupts_reel(WM_MOUSEMOVE, LLMHF_INJECTED, 0));
+        for msg in [
+            WM_LBUTTONDOWN,
+            WM_LBUTTONUP,
+            WM_RBUTTONDOWN,
+            WM_RBUTTONUP,
+            WM_MBUTTONDOWN,
+            WM_MBUTTONUP,
+            WM_XBUTTONDOWN,
+            WM_XBUTTONUP,
+            WM_MOUSEWHEEL,
+            WM_MOUSEHWHEEL,
+        ] {
+            assert!(interrupts_reel(msg, 0, 0));
+            assert!(interrupts_reel(msg, 0, TAG));
+            assert!(interrupts_reel(msg, LLMHF_INJECTED, 0));
+            assert!(!interrupts_reel(msg, LLMHF_INJECTED, TAG));
+        }
     }
     #[test]
     fn balance_down_without_touching_user_button() {
@@ -864,7 +989,6 @@ mod tests {
 
     #[test]
     fn key_guards_block_manual_or_modified_input_and_invalid_leases() {
-        let never = |_: u16, _: &[u32]| -> u32 { panic!("must not send input") };
         for (key, vk, bit) in [
             (ActionKey::Feed, VK_Z, super::super::FEEDING),
             (ActionKey::Vault, VK_SPACE, super::super::VAULT),
@@ -874,24 +998,30 @@ mod tests {
             let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
             for held in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, vk] {
                 let keys = key_state(key, |test| test == held);
-                assert_eq!(press_key(&lease, key, keys, never), FeedResult::Deferred);
+                assert!(!can_press(&lease, key, keys));
             }
             for held in [VK_W, VK_A, VK_S, VK_D, VK_UP, VK_LEFT, VK_DOWN, VK_RIGHT] {
                 assert_eq!(key_state(key, |test| test == held), KeyState::Free);
             }
             assert_eq!(key_state(key, |_| key_pressed(1)), KeyState::Free);
             state.update(|v| v & !bit);
-            assert_eq!(
-                press_key(&lease, key, KeyState::Free, never),
-                FeedResult::Deferred
-            );
+            assert!(!can_press(&lease, key, KeyState::Free));
             drop(lease);
             let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
-            assert_eq!(
-                press_key(&lease, key, KeyState::Free, never),
-                FeedResult::Deferred
-            );
+            assert!(!can_press(&lease, key, KeyState::Free));
         }
+    }
+    #[test]
+    fn tree_can_feed_without_enabling_vault_or_overriding_manual_input() {
+        let state = Control::default();
+        state.update(|_| super::super::TREE);
+        let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
+        assert!(can_press(&lease, ActionKey::Feed, KeyState::Free));
+        assert!(!can_press(&lease, ActionKey::Vault, KeyState::Free));
+        assert!(!can_press(&lease, ActionKey::Feed, KeyState::Manual));
+        assert!(!can_press(&lease, ActionKey::Feed, KeyState::Modified));
+        state.update(|v| v & !super::super::TREE);
+        assert!(!can_press(&lease, ActionKey::Feed, KeyState::Free));
     }
     #[test]
     fn previous_injected_click_is_not_a_held_mouse_button() {
@@ -900,6 +1030,77 @@ mod tests {
         assert!(mouse_held(
             |vk| vk == VK_LBUTTON && key_pressed(i16::MIN | 1)
         ));
+    }
+    #[test]
+    fn feed_waits_once_then_counts_interval_from_release() {
+        let state = Control::default();
+        state.update(|_| ENABLED);
+        let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
+        let start = Instant::now();
+        let at = Cell::new(start);
+        let mut events = vec![];
+        let result = press_feed(
+            &lease,
+            |vk, flags| {
+                assert_eq!(vk, VK_Z);
+                events.push((at.get().duration_since(start), flags.to_vec()));
+                1
+            },
+            || true,
+            || at.get(),
+            |d| at.set(at.get() + d),
+        );
+        assert_eq!(result, FeedResult::Handled);
+        assert_eq!(
+            events,
+            vec![
+                (Duration::ZERO, vec![0]),
+                (Duration::from_millis(50), vec![KEYEVENTF_KEYUP])
+            ]
+        );
+        assert!(!state.z_down.load(SeqCst));
+        let mut feed = super::super::Feeding::default();
+        feed.finish(result, at.get());
+        assert!(!feed.repeat.ready(at.get() + Duration::from_millis(499)));
+        assert!(feed.repeat.ready(at.get() + Duration::from_millis(500)));
+    }
+    #[test]
+    fn invalidated_lease_defers_feed_before_key_down() {
+        let state = Control::default();
+        state.update(|_| ENABLED);
+        let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
+        state.update(|v| v & !ENABLED);
+        assert_eq!(
+            press_feed(&lease, |_, _| panic!(), || true, Instant::now, |_| panic!()),
+            FeedResult::Deferred
+        );
+        assert!(!state.z_down.load(SeqCst));
+    }
+    #[test]
+    fn lost_focus_releases_z_early() {
+        let state = Control::default();
+        state.update(|_| ENABLED);
+        let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
+        let start = Instant::now();
+        let at = Cell::new(start);
+        let mut events = vec![];
+        let mut send = |_: u16, flags: &[u32]| {
+            events.extend_from_slice(flags);
+            1
+        };
+        assert_eq!(
+            press_feed(
+                &lease,
+                &mut send,
+                || at.get() == start,
+                || at.get(),
+                |d| at.set(at.get() + d)
+            ),
+            FeedResult::Handled
+        );
+        assert_eq!(at.get(), start + POLL);
+        assert_eq!(events, [0, KEYEVENTF_KEYUP]);
+        assert!(!state.z_down.load(SeqCst));
     }
     #[test]
     fn feeding_balances_only_owned_z_and_never_retries_down() {
@@ -920,11 +1121,18 @@ mod tests {
             state.update(|_| ENABLED);
             let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
             let mut attempts = 0;
-            let result = press_key(&lease, key, KeyState::Free, |vk, flags| {
+            if key == ActionKey::Feed && accepted == 2 {
+                continue;
+            }
+            let send = |vk: u16, flags: &[u32]| {
                 assert_eq!(vk, expected_vk);
                 attempts += 1;
                 if attempts == 1 {
-                    assert_eq!(flags, [0, KEYEVENTF_KEYUP]);
+                    if key == ActionKey::Feed {
+                        assert_eq!(flags, [0]);
+                    } else {
+                        assert_eq!(flags, [0, KEYEVENTF_KEYUP]);
+                    }
                     state.update(|v| v & !ENABLED);
                     return accepted;
                 }
@@ -932,7 +1140,11 @@ mod tests {
                 assert_eq!(state.z_down.load(SeqCst), expected_vk == VK_Z);
                 assert_eq!(state.space_down.load(SeqCst), expected_vk == VK_SPACE);
                 u32::from(attempts == 3 && ups == 2)
-            });
+            };
+            let result = match key {
+                ActionKey::Feed => press_feed(&lease, send, || true, Instant::now, |_| panic!()),
+                ActionKey::Vault => press_vault(&lease, KeyState::Free, send),
+            };
             assert_eq!(result, expected);
             assert_eq!(attempts, 1 + ups);
             assert!(!lease.valid());

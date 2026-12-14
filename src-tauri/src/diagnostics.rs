@@ -1,4 +1,4 @@
-//! Local diagnostics. Producers publish only typed counters, never strings or frames.
+//! Local diagnostics. Producers publish only typed measurements, never strings or frames.
 pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
@@ -54,8 +54,24 @@ struct Counts {
     elapsed: AtomicU64,
 }
 const ONE: u64 = 1 << 40;
+#[derive(Serialize)]
+pub(crate) struct FeedPress {
+    pub down_unix_ms: Option<u64>,
+    pub up_unix_ms: Option<u64>,
+    pub hold_ms: u64,
+    pub interval_ms: u64,
+    pub actual_hold_ms: Option<u64>,
+    pub up_attempts: usize,
+    pub interrupted: bool,
+}
+
+pub(crate) fn feed_press(press: FeedPress) {
+    metrics().record_feed(press);
+}
+
 #[derive(Default)]
 struct Metrics {
+    feed_presses: Mutex<Vec<FeedPress>>,
     active: AtomicBool,
     switches: AtomicU64,
     size: AtomicU64,
@@ -110,6 +126,15 @@ pub(crate) fn enabled(f: Feature, on: bool) {
     }
 }
 impl Metrics {
+    fn record_feed(&self, press: FeedPress) {
+        if !self.active.load(Acquire) {
+            return;
+        }
+        let mut presses = self.feed_presses.lock().unwrap();
+        if self.active.load(Acquire) && presses.len() < 4096 {
+            presses.push(press);
+        }
+    }
     fn drain(&self) -> Value {
         let mut out = json!({});
         for (&name, c) in Feature::LABELS.iter().zip(&self.counts) {
@@ -131,6 +156,10 @@ impl Metrics {
                 let n = t / ONE;
                 out[name] = json!({"hit":hit,"sent":sent,"blocked":reasons,"samples":n,"mean_us":(t%ONE).checked_div(n)});
             }
+        }
+        let presses = std::mem::take(&mut *self.feed_presses.lock().unwrap());
+        if !presses.is_empty() {
+            out["feed"]["presses"] = json!(presses);
         }
         out
     }

@@ -70,6 +70,33 @@ fn opt_in_persistence_final_record_and_isolation() {
     assert!(s.metrics.drain().as_object().unwrap().is_empty());
 }
 #[test]
+fn feed_press_log_is_opt_in_and_preserves_pairs_across_samples() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("app");
+    let mut s = service(&root);
+    let press = |down| FeedPress {
+        down_unix_ms: Some(down),
+        up_unix_ms: Some(down + 50),
+        hold_ms: 50,
+        interval_ms: 3000,
+        actual_hold_ms: Some(50),
+        up_attempts: 1,
+        interrupted: false,
+    };
+    s.metrics.record_feed(press(1));
+    assert_eq!(s.metrics.drain(), json!({}));
+    assert!(s.set(true).enabled);
+    s.metrics.record_feed(press(100));
+    s.metrics.record_feed(press(3150));
+    s.stop();
+    let records = read(&root.join("logs/toolbox-0.jsonl"));
+    assert_eq!(
+        records.last().unwrap()["actions"]["feed"]["presses"],
+        json!([press(100), press(3150)])
+    );
+    assert_eq!(s.metrics.drain(), json!({}));
+}
+#[test]
 fn marker_lock_stops_sampling_and_can_retry() {
     use std::os::windows::fs::OpenOptionsExt;
     let t = tempfile::tempdir().unwrap();
