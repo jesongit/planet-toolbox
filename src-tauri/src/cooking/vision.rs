@@ -845,6 +845,76 @@ mod tests {
             assert_eq!(detect(&showcase(&[key], true)), expected, "{key}");
         }
     }
+    fn perfect_showcase(keys: &[usize]) -> Vec<u8> {
+        let mut frame = showcase(keys, true);
+        let mut paint = |x: usize, y: usize, w: usize, h: usize, bgr: [u8; 3]| {
+            for row in y..y + h {
+                for col in x..x + w {
+                    let i = row * STRIDE + col * 4;
+                    frame[i..i + 3].copy_from_slice(&bgr);
+                }
+            }
+        };
+        let white = [210, 245, 255];
+        paint(40, 26, 260, 50, [35; 3]);
+        paint(293, 80, 44, 25, [35; 3]);
+        paint(104, 37, 10, 22, white);
+        paint(194, 37, 4, 14, white);
+        paint(194, 57, 4, 4, white);
+        for (x, y, w, h) in [(44, 35, 57, 27), (131, 35, 57, 27), (294, 82, 42, 20)] {
+            for row in 0..8 {
+                for col in 0..16 {
+                    let level = if x == 44 {
+                        feast::PERFECT[row * 16 + col] - b'0'
+                    } else if (row + col) % 2 == 0 {
+                        6
+                    } else {
+                        0
+                    };
+                    let color = if level >= 5 {
+                        white
+                    } else if level == 4 {
+                        [190, 218, 245]
+                    } else {
+                        [172 + 10 * level; 3]
+                    };
+                    paint(
+                        x + col * w / 16,
+                        y + row * h / 8,
+                        (col + 1) * w / 16 - col * w / 16,
+                        (row + 1) * h / 8 - row * h / 8,
+                        color,
+                    );
+                }
+            }
+        }
+        frame
+    }
+    #[test]
+    fn perfect_cooking_needs_both_words_clear_landing_and_no_controls() {
+        let f = perfect_showcase(&[]);
+        assert_eq!(detect(&f), Feast);
+        assert_eq!(skip_prompt(&f), Some(Feast));
+        for (x, y, w, h) in [
+            (44, 35, 57, 27),
+            (194, 36, 5, 26),
+            (294, 82, 42, 20),
+            (43, 120, 200, 32),
+            (40, 609, 72, 70),
+            (580, 650, 40, 20),
+        ] {
+            let mut altered = f.clone();
+            for row in y..y + h {
+                altered[row * STRIDE + x * 4..row * STRIDE + (x + w) * 4].fill(35);
+            }
+            assert_eq!(skip_prompt(&altered), None, "{x},{y}");
+        }
+        for key in 0..=8 {
+            let frame = perfect_showcase(&[key]);
+            assert!(!detect(&frame).is_skip(), "{key}");
+            assert!(!skip_prompt(&frame).is_some_and(Signal::is_skip), "{key}");
+        }
+    }
     #[test]
     fn confirm_requires_both_anchors_and_visible_label() {
         let mark = |frame: &mut [u8], x: usize| {
@@ -1041,6 +1111,9 @@ mod tests {
             let now = std::time::Instant::now();
             let signal = detect(&frame);
             println!("FRAME {signal:?} {:?}", now.elapsed());
+            if matches!(signal, Signal::Feast) {
+                assert_eq!(skip_prompt(&frame), Some(signal));
+            }
         }
     }
 }

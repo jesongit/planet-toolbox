@@ -1,5 +1,5 @@
-//! The miracle showcase has no ordinary skip or reward button. Compare the
-//! two renderings of 盛宴 within this frame, independent of the dish and scene.
+//! Buttonless cooking showcases. Match repeated words within the frame,
+//! independent of the dish, character and background.
 use super::STRIDE;
 
 fn pixels(frame: &[u8], x: usize, y: usize, w: usize, h: usize) -> impl Iterator<Item = &[u8]> {
@@ -41,23 +41,47 @@ fn agrees(a: &[f64; 128], b: &[f64; 128]) -> bool {
     }
     aa > 0. && bb > 0. && ab >= super::MATCH * (aa * bb).sqrt()
 }
-pub(super) fn visible(frame: &[u8]) -> bool {
-    // Slanted fork and knife flanking the five-character heading, then !.
-    let white = |x, y, w, h| pixels(frame, x, y, w, h).filter(ivory).count();
-    if !(180..=420).contains(&white(42, 28, 32, 44))
-        || !(190..=430).contains(&white(260, 28, 32, 44))
-        || white(47, 33, 17, 14) < 55
-        || white(58, 54, 11, 14) < 38
-        || white(274, 34, 13, 14) < 65
-        || white(266, 53, 12, 15) < 38
-        || white(236, 37, 11, 24) < 35
-        || white(236, 51, 11, 5) > 16
-    {
+// Pooled strokes of 完美 only (16 × 8, brightness in tens), without scene pixels.
+pub(super) const PERFECT: &[u8; 128] = b"0002200000200310\
+3556666314655652\
+3411114202245330\
+0344443001124000\
+1222222124455442\
+2354443213345332\
+0161331300165200\
+1520144224420342";
+
+fn perfect(frame: &[u8]) -> bool {
+    let reference = PERFECT.map(|v| (v - b'0') as f64 * 10.);
+    if !agrees(&reference, &text(frame, 44, 35, 57, 27)) {
         return false;
     }
+    // 完美的烹饪！ / 此味难得，厨运来到！成功烹饪出——
+    let heading = text(frame, 131, 35, 57, 27);
+    (81..=83).any(|y| (293..=295).any(|x| agrees(&heading, &text(frame, x, y, 42, 20))))
+}
+
+pub(super) fn visible(frame: &[u8]) -> bool {
+    let white = |x, y, w, h| pixels(frame, x, y, w, h).filter(ivory).count();
+    let bang = |x| white(x, 37, 11, 24) >= 35 && white(x, 51, 11, 5) <= 16;
+    // Distinguish the shifted title with cutlery from the plain perfect title.
+    let miracle = bang(236)
+        && (180..=420).contains(&white(42, 28, 32, 44))
+        && (190..=430).contains(&white(260, 28, 32, 44))
+        && white(47, 33, 17, 14) >= 55
+        && white(58, 54, 11, 14) >= 38
+        && white(274, 34, 13, 14) >= 65
+        && white(266, 53, 12, 15) >= 38;
+    let left = if miracle {
+        90
+    } else if bang(191) {
+        43
+    } else {
+        return false;
+    };
     // Title, success caption, golden dish name, level badge and profession.
     if !(0..5).all(|i| {
-        (120..=480).contains(&white(90 + 29 * i, 35, 28, 27))
+        (120..=480).contains(&white(left + 29 * i, 35, 28, 27))
             && (75..=350).contains(&white(124 + 25 * i, 602, 25, 25))
     }) || !(0..3).all(|i| (200..=1100).contains(&white(43 + 116 * i, 80, 116, 25)))
         || !(0..3).all(|i| {
@@ -78,6 +102,9 @@ pub(super) fn visible(frame: &[u8]) -> bool {
     let (lo, hi) = landing.fold((255, 0), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
     if !(3..=65).contains(&(hi - lo)) {
         return false;
+    }
+    if !miracle {
+        return perfect(frame);
     }
     let heading = text(frame, 176, 35, 57, 27);
     (601..=605).any(|y| (121..=125).any(|x| agrees(&heading, &text(frame, x, y, 49, 23))))

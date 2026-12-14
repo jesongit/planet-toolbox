@@ -405,7 +405,7 @@ impl Session {
             Stage::Menu => "等待识别开火按钮",
             Stage::Animation => "已识别开火，等待播放结束或领奖",
             Stage::Result => "等待展示或领奖",
-            Stage::AfterFeast => "已尝试跳过奇迹盛宴，等待领奖",
+            Stage::AfterFeast => "已尝试跳过烹饪展示，等待领奖",
             Stage::Return => "已识别领奖，等待返回菜单",
         }
     }
