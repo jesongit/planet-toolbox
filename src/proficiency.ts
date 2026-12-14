@@ -55,13 +55,24 @@ export function decodeCooking(data: ArrayBuffer) {
   const hat = pattern(take(42*44), 42, 0, 0, 42, 44, 3)
   const badge = take(190*56)
   const goldHat = pattern(badge, 190, 2, 1, 52, 53, 2)
+  // Below half scale a single source pixel covers more than two template pixels.
+  // Approximate the downsampling and bilinear reconstruction on the same lossless badge.
+  const smallHat = new Uint8Array(52*53)
+  for (let y = 0; y < 53; y++) for (let x = 0; x < 52; x++) {
+    let sum = 0
+    for (let j = y-1; j <= y+3; j++) for (let i = x; i <= x+4; i++) {
+      sum += badge[Math.max(0, j)*190+i]
+    }
+    smallHat[y*52+x] = Math.round(sum / 25)
+  }
+  const smallGoldHat = pattern(smallHat, 52, 0, 0, 52, 53, 2)
   const perfect = pattern(badge, 190, 76, 13, 78, 34, 2)
   const icons = keys.map(key => ({ key, vector: edges(take(70*70), 70, 0, 0) }))
-  return { anchor, hat, goldHat, perfect, icons }
+  return { anchor, hat, goldHat, smallGoldHat, perfect, icons }
 }
 type Library = ReturnType<typeof decodeCooking>
 
-function ranks(gray: Uint8Array, gold: Int16Array, x: number, lib: Library) {
+function ranks(gray: Uint8Array, gold: Int16Array, x: number, lib: Library, small: boolean) {
   const found: { y: number; value: number }[] = []
   for (let y = 202; y <= 1292; y++) {
     // A gold chef hat alone is insufficient. Require the lettering on the same gold banner.
@@ -69,7 +80,10 @@ function ranks(gray: Uint8Array, gold: Int16Array, x: number, lib: Library) {
       let matched = false
       for (let dx = -5; dx <= 5; dx++) {
         const left = x-95+dx, top = y-28
-        if (lib.perfect(gray, left+76, top+13) > .78 && lib.goldHat(gray, left+2, top+1) > .73) {
+        const label = lib.perfect(gray, left+76, top+13)
+        if (label <= .78) continue
+        if (lib.goldHat(gray, left+2, top+1) > .73 ||
+            (small && label > .82 && lib.smallGoldHat(gray, left+2, top+1) > .73)) {
           matched = true; break
         }
       }
@@ -118,11 +132,11 @@ function identify(gray: Uint8Array, x: number, y: number, lib: Library) {
   if (best >= .72 && best - Math.max(...scores) >= .055) return lib.icons[index].key
 }
 
-export function cookingScan(gray: Uint8Array, gold: Int16Array, lib: Library, items: {key:string; name:string; max:number}[]): Scan | undefined {
+export function cookingScan(gray: Uint8Array, gold: Int16Array, lib: Library, items: {key:string; name:string; max:number}[], small = false): Scan | undefined {
   // Bottom-left switch between recipes and free cooking, independent of list scroll position.
   if (lib.anchor(gray, 72, 1335) < .75) return
   const hits = new Map<string, Scan['hits'][number]>()
-  for (const x of columns) for (const { y, value } of ranks(gray, gold, x, lib)) {
+  for (const x of columns) for (const { y, value } of ranks(gray, gold, x, lib, small)) {
     const key = identify(gray, x, y-107, lib)
     if (!key || (hits.get(key)?.value ?? 0) >= value) continue
     const item = items.find(i => i.key === key)

@@ -112,7 +112,8 @@ function frame(buffer: ArrayBuffer) {
   if (width < 800 || height < 450 || buffer.byteLength !== 8 + width * height * 4) throw Error('请放大游戏窗口后重试')
   const area = { x: 0, y: 0, w: W, h: H }
   const source = { x: 0, y: 0, w: width, h: height }
-  return sampleFrame(new Uint8Array(buffer, 8), width, height, source, area)!
+  const pixels = sampleFrame(new Uint8Array(buffer, 8), width, height, source, area)!
+  return { ...pixels, small: width < W/2 || height < H/2 }
 }
 
 // Merge horizontal ink runs separated by small character gaps, then adjacent rows.
@@ -400,10 +401,10 @@ function sampleFrame(rgba: Uint8Array, width: number, height: number, source: Bo
 }
 
 export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entry[], recipes?: ReturnType<typeof decodeCooking>): Scan {
-  const { gray, gold } = frame(buffer)
+  const { gray, gold, small } = frame(buffer)
   const unlock = unlockScan(gray, gold, templates, items)
   if (unlock) return unlock
-  const cooking = recipes && cookingScan(gray, gold, recipes, items)
+  const cooking = recipes && cookingScan(gray, gold, recipes, items, small)
   if (cooking) return cooking
   const { kind, winter } = page(gray, templates)
   const entries = new Map<string, Entry | null>()
