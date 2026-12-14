@@ -270,17 +270,31 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
     const labels = runs.filter(b => Math.abs(b.x-title.x) < 9 && b.h >= 26 && b.h <= 39)
     if (labels.length !== 1) continue
     const label = labels[0], n = Math.round(label.w/34.7)
-    // Never match a shorter creature name from the visible prefix of a split or cropped label.
-    if (!n || (promotion && (label.x+label.w >= row.x+row.w || runs.some(b => b !== label && b.w > 4 && b.h > 4)))) continue
-    const pixels = sample(gray, label, n, false, stride, offset)
-    let best = 0, second = 0, name = ''
-    for (const word of templates.words.get(n) ?? []) {
-      const score = dot(pixels, word.pixels)
-      if (score > best) { second = best; best = score; name = word.name }
-      else second = Math.max(second, score)
+    // A split or clipped furniture label can itself start with a valid shorter name.
+    if (!n || label.x+label.w >= row.x+row.w || runs.some(b => b !== label && b.w > 4 && b.h > 4)) continue
+    function rank(box: Box) {
+      const pixels = sample(gray, box, n, false, stride, offset)
+      let best = 0, second = 0, name = ''
+      for (const word of templates.words.get(n) ?? []) {
+        const score = dot(pixels, word.pixels)
+        if (score > best) { second = best; best = score; name = word.name }
+        else second = Math.max(second, score)
+      }
+      return { name, best, gap: best-second }
+    }
+    const { name, best, gap } = rank(label)
+    if (gap < .06) continue
+    if (best < .78) {
+      // Downsampling can erase a thin outer row. Restore the nominal text box
+      // only for small symmetric losses, requiring the same unambiguous winner.
+      const w = Math.round(n*34.7)-3, y = title.y+45
+      if (label.h >= 32 || label.h < 30 || Math.abs(w-label.w) > 2 ||
+        Math.abs(label.y+label.h/2-y-16) > 1) continue
+      const aligned = rank({ x: label.x-Math.round((w-label.w)/2), y, w, h: 32 })
+      if (aligned.name !== name || aligned.best < .78 || aligned.gap < .06) continue
     }
     const matches = items.filter(i => i.name === name && i.max && Object.hasOwn(categories, category(i)))
-    if (best < .78 || best-second < .06 || matches.length !== 1) continue
+    if (matches.length !== 1) continue
     const { key } = matches[0], kind = category(matches[0])
     if (kind === 'plants') continue // Only the manual grid confirms the plant category.
     if (promotion && kind !== 'creatures') continue

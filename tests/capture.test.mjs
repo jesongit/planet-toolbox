@@ -165,7 +165,8 @@ function banner(recordName, unlockName = '美丽月蝶鱼') {
     return { frame, rgba, drawStar: i => draw(2056+i*39, 495, 22, 22, templates.unlockStar.map(v => -v), 24) }
   }
   draw(2050, 400, 135, 33, templates.unlockTitle, 96, true)
-  draw(2050, 445, 172, 32, templates.words.get(5).find(p => p.name === '美丽月蝶鱼').pixels, 120)
+  const n = Array.from(unlockName).length
+  draw(2050, 445, Math.round(34.7*n)-2, 32, templates.words.get(n).find(p => p.name === unlockName).pixels, 24*n)
   return { frame, rgba, drawStar: i => draw(2058+i*32, 497, 22, 22, templates.unlockStar.map(v => -v), 24) }
 }
 
@@ -183,6 +184,45 @@ function crop(frame) {
   }
   return packet
 }
+
+test('无星标的家具解锁弹窗在自动右侧裁切和手动整帧中均只记解锁', () => {
+  for (const [name,id] of [['星空下露天影院',2175],['海岸边大音响',2529],['菇木小圆凳',1525],
+    ['专业放映机',2532],['专业拍摄补光灯',2531],['海岸边爆米花车',2530]]) {
+    const { frame } = banner(undefined, name)
+    const scan = { kind: 'furniture', hits: [{ key: `furniture:${id}`, name, value: 1 }] }
+    assert.deepEqual(recognizeUnlock(crop(frame), templates, items), scan)
+    assert.deepEqual(recognize(frame, templates, items), scan)
+    assert.equal(mergeScan(scan, { [`furniture:${id}`]: 1 }).changed, false)
+  }
+})
+
+test('小尺寸名称少一行时按字号复核，残缺半行时拒绝录入', () => {
+  const { frame, rgba } = banner(undefined, '海岸边大音响')
+  rgba.fill(245, 476*2560*4, 477*2560*4)
+  const scan = { kind: 'furniture', hits: [{ name: '海岸边大音响', key: 'furniture:2529', value: 1 }] }
+  assert.deepEqual(recognizeUnlock(crop(frame), templates, items), scan)
+  assert.deepEqual(recognize(frame, templates, items), scan)
+  rgba.fill(245, 461*2560*4, 477*2560*4)
+  assert.equal(recognizeUnlock(crop(frame), templates, items), undefined)
+})
+
+test('家具解锁弹窗拒绝同名、相近候选、分离后缀和多标题', () => {
+  const { frame, rgba } = banner(undefined, '菇木小圆凳')
+  const scan = (entries = items, t = templates) => recognizeUnlock(crop(frame), t, entries)
+  const item = items.find(i => i.name === '菇木小圆凳')
+  assert.equal(scan([...items, { ...item, key: 'furniture:duplicate' }]), undefined)
+  const words = new Map(templates.words), row = words.get(5)
+  words.set(5, [...row, { ...row.find(p => p.name === item.name), name: '印花小圆凳' }])
+  assert.equal(scan(items, { ...templates, words }), undefined)
+  const other = banner(undefined, '专业放映机')
+  rgba.set(other.rgba.subarray(400*2560*4, 530*2560*4), 700*2560*4)
+  assert.equal(scan(), undefined)
+  assert.equal(recognize(frame, templates, items).hits[0].name, item.name)
+  rgba.fill(245, 700*2560*4, 830*2560*4)
+  for (let y=445;y<477;y++) rgba.copyWithin((y*2560+2260)*4, (y*2560+2050)*4, (y*2560+2085)*4)
+  assert.equal(scan(), undefined)
+  assert.throws(() => recognize(frame, templates, items), /请打开/)
+})
 
 test('解锁弹窗只记当前生物，缺失星标或标题时跳过', () => {
   const { frame, rgba, drawStar } = banner()

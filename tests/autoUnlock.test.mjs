@@ -22,6 +22,28 @@ function fixture(overrides = {}) {
   return Object.assign(state, createAutoUnlock(io, () => state.time))
 }
 
+test('连续家具解锁按条目独立双帧确认，切换、单帧和重复解锁不额外写入', async () => {
+  const f = fixture()
+  const before = { 'creatures:1': 4, 'cooking:42': 4 }
+  f.marks = Object.freeze(before)
+  const chair = { name: '菇木小圆凳', key: 'furniture:1525', value: 1 }
+  const projector = { name: '专业放映机', key: 'furniture:2532', value: 1 }
+  const lamp = { name: '专业拍摄补光灯', key: 'furniture:2531', value: 1 }
+  const cart = { name: '海岸边爆米花车', key: 'furniture:2530', value: 1 }
+  let token = 0
+  for (const [hit, count] of [[chair,0],[chair,1],[projector,1],[projector,2],
+    [lamp,2],[cart,2],[lamp,2],[lamp,3],[chair,3],[chair,3]]) {
+    f.scan = { kind: 'furniture', hits: [hit] }
+    f.time += 200
+    await f.receive(++token)
+    assert.equal(f.saves, count)
+    assert.equal(f.messages.length, count)
+  }
+  assert.deepEqual(f.marks, { ...before, [chair.key]: 1, [projector.key]: 1, [lamp.key]: 1 })
+  assert.deepEqual(f.messages.map(s => s.split('\n')[1]), [chair.name, projector.name, lamp.name])
+  assert.ok(f.messages.every(s => s.startsWith('识别到家具 1 个，新增 1 个\n')))
+})
+
 const beetle = { name: '波纹扁角叶甲', key: 'creatures:44139', value: 3 }
 const minnow = { name: '马口鱼', key: 'creatures:41061', value: 3 }
 const record = hit => ({ kind: 'creatures', record: true, hits: [hit] })
