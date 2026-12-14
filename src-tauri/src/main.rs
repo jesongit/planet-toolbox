@@ -10,6 +10,7 @@ mod realtime;
 mod repeat;
 mod screenshot;
 mod share;
+mod storage;
 mod update;
 
 use tauri::{
@@ -182,6 +183,8 @@ fn main() {
             update::update_ready,
             journal::read_record,
             journal::write_record,
+            storage::storage_usage,
+            storage::clear_disk_cache,
             toolbox_visible,
             open_website,
             hide_window,

@@ -14,6 +14,7 @@
       {
         "label": "main",
         "create": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disk-cache-size=33554432",
         "visible": false,
         "focus": false,
         "title": "星笺工具箱",

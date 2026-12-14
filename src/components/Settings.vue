@@ -8,6 +8,7 @@ import cookingLicense from '../../offline/maapetit/v0.2.6-beta.3/LICENSE?raw'
 const mib = (bytes: number) => (bytes / 1048576).toFixed(1) + ' MiB'
 import type { Marks } from '../backup'
 import { scopes } from '../catalog-core'
+import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
 
 defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: (marks: Marks, silent?: boolean) => Promise<boolean>; warning: string; native: boolean; pinned: boolean; busy: boolean; night: boolean; status: string; refreshing: boolean }>()
@@ -73,6 +74,8 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
         </template>
         <small v-if="update.checked">上次检查 {{ update.checked }}</small>
       </div>
+      <h2>本机存储</h2>
+      <StorageSettings :visible="visible" :installing="update.installing" />
       <h2>诊断</h2>
       <DiagnosticsSettings :native="native" :visible="visible" />
     </template>

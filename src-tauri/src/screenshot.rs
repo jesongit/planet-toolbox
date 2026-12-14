@@ -12,7 +12,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 pub struct ScreenshotKey(bool);
 static SAVING: AtomicBool = AtomicBool::new(false);
-const FOLDER: &str = "星笺工具箱";
+pub(crate) const FOLDER: &str = "星笺工具箱";
 const WRITE_ERROR: &str = "无法保存截图，请检查图片文件夹权限和磁盘空间";
 
 #[tauri::command]
