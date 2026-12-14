@@ -33,8 +33,8 @@ function acknowledge() {
       <template v-if="welcome">
         <section v-for="group in groups" :key="group.title">
           <h3>{{ group.title }}</h3>
-          <div v-for="[key, text, detail] in group.keys" :key="key" class="key">
-            <kbd>{{ key }}</kbd><span>{{ text }}<small v-if="detail">{{ detail }}</small></span>
+          <div v-for="[key, text, detail] in group.keys" :key="key" class="key" :title="detail">
+            <kbd>{{ key }}</kbd><span>{{ text }}</span>
           </div>
           <p v-if="group.keys === backgroundKeys && !cookingReady" class="warning" role="alert">{{ cookingWarning }}</p>
           <p v-if="group.keys === backgroundKeys && !screenshotReady" class="warning" role="alert">{{ screenshotWarning }}</p>
@@ -55,7 +55,6 @@ h2 { font-size: 18px; }
 h3 { color: var(--blue-ink); font-size: 13px; margin: 0 0 5px; }
 section + section { margin-top: 12px; }
 .key { justify-content: space-between; padding: 5px 0; text-align: right; }
-.key small { display: block; color: var(--ink-2); font-size: 11px; }
 .key + .key { border-top: 1px solid var(--line-soft); }
 kbd { font-size: 12px; }
 ul { margin: 0; padding-left: 20px; line-height: 1.7; }

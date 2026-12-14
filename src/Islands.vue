@@ -94,7 +94,7 @@ watch([area, kind, () => props.query, () => props.explore], () => {
       </select>
       <small>{{ results.length }} 座</small>
     </div>
-    <p v-if="!results.length" class="hint">{{ explore ? '未找到对应星位，可在星屿图鉴查询全部岛屿。' : '没有符合条件的星屿。' }}</p>
+    <p v-if="!results.length" class="hint">{{ explore ? '未找到星位，可查星屿图鉴' : '没有符合条件的星屿。' }}</p>
     <component :is="explore ? 'dialog' : 'div'" ref="details" class="island-cards" :aria-label="explore ? current?.name : undefined">
       <article v-for="i in cards" :key="i.id" :aria-label="i.name">
         <div class="heading">
@@ -131,7 +131,7 @@ watch([area, kind, () => props.query, () => props.explore], () => {
           </div>
         </details>
       </article>
-      <p v-if="cards.some(i => i.groups.some(g => g.key === 'abundanceChest'))" class="hint">丰饶宝箱位置与开启限制参考阿城整理的星图。</p>
+      <p v-if="cards.some(i => i.groups.some(g => g.key === 'abundanceChest'))" class="hint">丰饶宝箱资料来自阿城星图</p>
     </component>
   </section>
 </template>

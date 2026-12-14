@@ -102,10 +102,10 @@ async function apply() {
     <div class="actions">
       <button :disabled="busy || !isShareCode(code)" @click="run('导入')">导入</button>
       <button :disabled="busy || !isShareCode(code)" @click="run('合并')">合并</button>
-      <button :disabled="busy || !count" @click="run('导出')">导出</button>
+      <button :disabled="busy || !count" title="生物焕彩按三星导出" @click="run('导出')">导出</button>
     </div>
     <p v-if="message" role="status" :class="{ error }">{{ message }}</p>
-    <p>导入覆盖可分享标记，合并保留较高星级。<br>本机保留生物焕彩，网页分享按三星。<br>导出会上传至 xbgd.pid.im，持码人可读取。</p>
+    <p>导出会上传至 xbgd.pid.im，持码人可读取</p>
     <dialog ref="dialog" @close="preview = undefined" @keydown.esc.stop>
       <template v-if="preview">
         <strong>确认{{ preview.mode }} {{ Object.keys(preview.incoming).length }} 项？</strong>

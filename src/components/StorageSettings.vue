@@ -15,14 +15,12 @@ watch(() => props.visible, visible => { if (visible) void load() }, { immediate:
         <dt>{{ label }}</dt><dd>{{ formatBytes(usage[key]) }}</dd>
       </div>
     </dl>
-    <small>仅清理 WebView2 网页磁盘缓存，目标大小 32 MiB。手账、偏好、日志、备份和截图均保留。</small>
-    <small>Alt+S 截图请在「图片 → 星笺工具箱」自行管理。</small>
     <div class="actions">
       <button class="refresh" :disabled="busy" @click="load()">刷新统计</button>
-      <button class="refresh" :disabled="busy || installing" @click="load(true)">一键清理缓存</button>
+      <button class="refresh" :disabled="busy || installing" @click="load(true)">清理网页缓存</button>
     </div>
     <small v-if="busy || message" role="status">{{ busy ? '处理中…' : message }}</small>
-    <small v-if="usage?.partial">部分目录不可用或包含链接，统计可能不完整。</small>
+    <small v-if="usage?.partial">部分目录未统计，结果可能不完整</small>
     <small v-if="error" role="alert">{{ error }}</small>
   </div>
 </template>

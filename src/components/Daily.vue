@@ -110,8 +110,7 @@ defineExpose({ dismiss })
       <button aria-label="添加每日任务" :aria-expanded="adding" title="添加每日任务" @click="toggleForm"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></button>
     </div>
     <div role="status" class="announcement">{{ pending ? removalLabel(pending) + '，按 Esc 取消' : '' }}</div>
-    <div v-if="editing" class="hint">勾选展示，点两次删除，再点齿轮返回</div>
-    <div v-else class="track"><div :style="{ width: 100 * completed / (state.visible.length || 1) + '%' }" /></div>
+    <div v-if="!editing" class="track"><div :style="{ width: 100 * completed / (state.visible.length || 1) + '%' }" /></div>
     <form v-if="adding" @submit.prevent="add">
       <input ref="field" v-model="draft" maxlength="40" placeholder="输入任务名称" aria-label="任务名称" @input="warning = ''" />
       <button class="soft" :disabled="!draft.trim()">添加</button><button type="button" @click="toggleForm">取消</button>
@@ -130,7 +129,7 @@ defineExpose({ dismiss })
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path v-if="checked(task)" d="m7.5 12 3 3 6-6"/></svg>
         </button>
       </div>
-      <p v-if="!tasks.length">{{ editing ? '点加号添加任务，输入同名可恢复已删除的预设。' : '点齿轮选择要展示的任务，或点加号添加。' }}</p>
+      <p v-if="!tasks.length">{{ editing ? '点加号添加任务，同名可恢复预设' : '点齿轮选择任务，或点加号添加' }}</p>
     </div>
     <small>北京时间每天 06:00 重置完成记录</small>
   </section>
@@ -148,7 +147,6 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .heading button[aria-pressed=true], .heading button[aria-expanded=true] { background: var(--blue-book); color: white; }
 .track, .track div { height: 5px; border-radius: 5px; background: var(--line-soft); }
 .track div { background: var(--green); }
-.hint { font-size: 12px; color: var(--blue-ink); }
 form { margin-top: 6px; }
 input { background: var(--paper-card); padding: 6px 10px; border-radius: 8px; }
 .task-list { overflow-y: auto; margin: 8px 0; padding: 0 4px 0 0; }
