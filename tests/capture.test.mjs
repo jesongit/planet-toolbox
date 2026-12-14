@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { decodeTemplates, mergeScan, recognize, recognizeUnlock } from '../src/capture.ts'
 import { items } from '../src/model.ts'
-import { recordTitle, starTitle } from '../src/starTitle.ts'
+import { radiantTitle, radiantLetters, recordTitle, starTitle } from '../src/starTitle.ts'
 
 const bytes = readFileSync(new URL('../src/capture-templates.bin', import.meta.url))
 const templates = decodeTemplates(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
@@ -217,7 +217,7 @@ test('仅手动完整 MAX 记焕彩，缺字、问号、纯色横条跳过，普
   }
 })
 
-function banner(recordName, unlockName = '美丽月蝶鱼') {
+function banner(recordName, unlockName = '美丽月蝶鱼', radiant = false) {
   const frame = new ArrayBuffer(8 + 2560 * 1440 * 4)
   new Uint32Array(frame, 0, 2).set([2560, 1440])
   const rgba = new Uint8Array(frame, 8)
@@ -236,7 +236,7 @@ function banner(recordName, unlockName = '美丽月蝶鱼') {
     draw(2047, 444, Math.round(34.7*n)-3, 32, templates.words.get(n).find(p => p.name === recordName).pixels, 24*n)
     return { frame, rgba, drawStar: i => draw(2056+i*39, 495, 22, 22, templates.unlockStar.map(v => -v), 24) }
   }
-  draw(2050, 400, 135, 33, templates.unlockTitle, 96, true)
+  draw(2050, 400, 135, 33, radiant ? radiantTitle.map(v => v-.5) : templates.unlockTitle, 96, true)
   const n = Array.from(unlockName).length
   draw(2050, 445, Math.round(34.7*n)-2, 32, templates.words.get(n).find(p => p.name === unlockName).pixels, 24*n)
   return { frame, rgba, drawStar: i => draw(2058+i*32, 497, 22, 22, templates.unlockStar.map(v => -v), 24) }
@@ -265,6 +265,30 @@ test('纱钩蛾翅膀与解锁标题相连时仍识别一星，星标缺失不�
   const expected = { kind: 'creatures', hits: [{ name: '纱钩蛾', key: 'creatures:44078', value: 1 }] }
   assert.deepEqual(inspectUnlock(crop(frame), templates, items), expected)
   assert.deepEqual(recognize(frame, templates, items), expected)
+})
+
+test('焕彩个体要求专用标题、唯一生物和完整金色 MAX，裁切与整帧结果一致', () => {
+  function render({ name = '波纹扁角叶甲', omit, gold = true, radiant = true } = {}) {
+    const { frame, rgba } = banner(undefined, name, radiant)
+    radiantLetters.forEach((mask, index) => {
+      const x = [2076, 2113, 2141][index], w = index ? 28 : 37
+      for (let j = 0; j < 30; j++) for (let i = 0; i < w; i++) {
+        const ink = omit !== index && mask[Math.floor(j*24/30)*24 + Math.floor(i*24/w)]
+        rgba.set(ink ? (gold ? [255,226,95] : [245,245,245]) : [85,70,52], ((496+j)*2560+x+i)*4)
+      }
+    })
+    return frame
+  }
+  const frame = render(), expected = { kind: 'creatures', radiant: true, hits: [{ name: '波纹扁角叶甲', key: 'creatures:44139', value: 4 }] }
+  assert.deepEqual(inspectUnlock(crop(frame), templates, items), expected)
+  assert.deepEqual(recognize(frame, templates, items), expected)
+  assert.equal(inspectUnlock(crop(render({ name: '美丽月蝶鱼' })), templates, items).hits[0].value, 4)
+  for (const options of [{ omit: 0 }, { omit: 1 }, { omit: 2 }, { gold: false }, { radiant: false }, { name: '瘦小水稻' }]) {
+    assert.equal(inspectUnlock(crop(render(options)), templates, items), 'unresolved')
+  }
+  const ordinary = banner(undefined, '波纹扁角叶甲', true)
+  for (let i = 0; i < 3; i++) ordinary.drawStar(i)
+  assert.equal(inspectUnlock(crop(ordinary.frame), templates, items), 'unresolved')
 })
 
 test('无星标植物弹窗按唯一正式条目解锁，保留原植株键，拒绝升星和跨类重名', () => {

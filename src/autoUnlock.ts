@@ -10,7 +10,7 @@ type UnlockIO = {
   valid: (token: number) => Promise<boolean>
   finish: (token: number, message: string, outcome: Outcome, identity: string, confirmed: boolean) => Promise<boolean>
   marks: () => Marks
-  save: (marks: Marks, canCommit: () => Promise<boolean>) => boolean | Promise<boolean>
+  save: (marks: Marks, canCommit: () => Promise<boolean>, radiantKey?: string) => boolean | Promise<boolean>
 }
 
 // Identity survives an uncertain frame for deduplication. Only consecutive,
@@ -64,8 +64,11 @@ export function createAutoUnlock(io: UnlockIO, now = () => performance.now()) {
       }
       if (scan === 'unresolved' || scan.proficiency || scan.hits.length !== 1) return
       const { key, name, value } = scan.hits[0]
-      if (!key || !name || !Number.isInteger(value) || value < 1 || value > (scan.kind === 'creatures' ? 3 : 1)) return
-      const record = scan.record === true
+      if (!key || !name || !Number.isInteger(value) || value < 1 || scan.locked?.length) return
+      const record = scan.record === true, radiant = scan.radiant === true
+      if (radiant) {
+        if (record || scan.kind !== 'creatures' || !key.startsWith('creatures:') || value !== 4) return
+      } else if (value > (scan.kind === 'creatures' ? 3 : 1)) return
       if (record && (scan.kind !== 'creatures' || value < 2)) return
       identity = `${scan.kind}:${key}`
       const observation = `${identity}:${name}:${value}:${record}`
@@ -114,7 +117,7 @@ export function createAutoUnlock(io: UnlockIO, now = () => performance.now()) {
         return true
       }
       failure = saveError
-      if (await io.save(result.marks, canCommit)) {
+      if (await io.save(result.marks, canCommit, radiant ? key : undefined)) {
         evidence.initial = value
         outcome = 'saved'
         message = result.message

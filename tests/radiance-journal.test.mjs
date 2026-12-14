@@ -40,6 +40,19 @@ test('本机焕彩按 4 保存，重开保留其他进度、固定和最近，�
   }
 })
 
+test('自动焕彩仅可新增已确认键，重开保留且不能顺带授予其他生物焕彩', async () => {
+  storage.clear()
+  const state = useJournal(() => {})
+  await state.ready
+  const source = { radiantKey: fish.key }
+  assert.equal(await state.restore(radiant, true, () => true, source), false)
+  assert.deepEqual(state.marks.value, {})
+  assert.ok(await state.restore({ [fish.key]: 4 }, true, () => true, source))
+  const reopened = useJournal(() => {})
+  await reopened.ready
+  assert.deepEqual(reopened.marks.value, { [fish.key]: 4 })
+})
+
 test('仅手动录入显式清除的未解锁项可移除焕彩，取消保存和无关缺项保留原记录', async () => {
   storage.clear()
   const state = useJournal(() => {})

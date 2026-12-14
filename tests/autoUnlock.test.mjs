@@ -71,6 +71,30 @@ const beetle = { name: '波纹扁角叶甲', key: 'creatures:44139', value: 3 }
 const minnow = { name: '马口鱼', key: 'creatures:41061', value: 3 }
 const record = hit => ({ kind: 'creatures', record: true, hits: [hit] })
 
+test('焕彩只授权连续两帧一致的生物键，普通四星、混合标题和非生物不写入', async () => {
+  const shiny = { kind: 'creatures', radiant: true, hits: [{ ...beetle, value: 4 }] }
+  const f = fixture({ save: async (next, valid, key) => {
+    assert.equal(key, beetle.key)
+    assert.ok(await valid())
+    f.marks = next; f.saves++; return true
+  } })
+  f.marks = { [beetle.key]: 3, [minnow.key]: 4 }
+  let token = 0
+  for (const bad of [fish(4), { ...shiny, record: true }, { ...shiny, kind: 'plants' }, { ...fish(3), radiant: true }]) {
+    f.scan = bad
+    await f.receive(++token); await f.receive(++token)
+  }
+  for (const scan of [shiny, 'unresolved', { ...fish(4), radiant: true }, shiny]) {
+    f.scan = scan; await f.receive(++token)
+  }
+  assert.equal(f.saves, 0)
+  await f.receive(++token); await f.receive(++token)
+  assert.equal(f.saves, 1)
+  assert.deepEqual(f.marks, { [beetle.key]: 4, [minnow.key]: 4 })
+  assert.equal(f.messages.length, 1)
+  assert.match(f.messages[0], /波纹扁角叶甲 焕彩/)
+})
+
 test('破纪录按实际星数覆盖低星，切换标题或生物需重新确认，重复或较低星级不改写', async () => {
   const f = fixture()
   f.marks = Object.freeze({ [beetle.key]: 1, [minnow.key]: 2, 'cooking:42': 4 })

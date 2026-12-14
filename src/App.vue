@@ -215,7 +215,7 @@ const autoUnlock = createAutoUnlock({
   finish: (token, message, outcome, identity, confirmed) =>
     invoke<boolean>('auto_unlock_finish', { token, message, outcome, identity, confirmed }),
   marks: () => marks.value,
-  save: (next, canCommit) => restore(next, true, canCommit),
+  save: (next, canCommit, radiantKey) => restore(next, true, canCommit, radiantKey ? { radiantKey } : undefined),
 })
 const manual = createManualCapture({
   available: availableForCapture,

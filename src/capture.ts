@@ -1,5 +1,5 @@
 import { cookingScan, type decodeCooking } from './proficiency.ts'
-import { recordTitle, starTitle } from './starTitle.ts'
+import { radiantLetters, radiantTitle, recordTitle, starTitle } from './starTitle.ts'
 // All geometry is in 2560 × 1440 game client pixels, excluding window chrome.
 export const categories = { creatures: '生物', cooking: '菜肴', furniture: '家具', appearance: '服饰', other: '杂物', plants: '植物' }
 type Kind = keyof typeof categories
@@ -11,7 +11,7 @@ function category(item: Entry) {
   return item.kind === 'crops' || item.kind === 'flowers' || item.section === 'plants' ? 'plants' : item.kind
 }
 type Hit = { name: string; key: string; value: number }
-export type Scan = { kind: Kind; proficiency?: boolean; record?: true; hits: Hit[]; locked?: Pick<Hit, 'name' | 'key'>[] }
+export type Scan = { kind: Kind; proficiency?: boolean; record?: true; radiant?: true; hits: Hit[]; locked?: Pick<Hit, 'name' | 'key'>[] }
 type Pattern = { name: string; pixels: Float32Array }
 type Box = { x: number; y: number; w: number; h: number }
 const W = 2560, H = 1440
@@ -178,7 +178,7 @@ function page(gray: Uint8Array, templates: Templates) {
       if (selected && best > .62 && best - runner >= .045) return { kind: selected, winter }
     }
   }
-  throw Error('请打开图鉴或烹饪列表，或在「图鉴解锁」「破纪录！星级提升」提示出现时按 Alt+W')
+  throw Error('请打开图鉴或烹饪列表，或在「图鉴解锁」「破纪录！星级提升」「焕彩个体」提示出现时按 Alt+W')
 }
 
 // 普通图鉴以名称中心定位问号。整个搜索区必须在顶栏下方，名称和标记
@@ -281,6 +281,29 @@ function stars(gold: Int16Array, x: number, y: number, winter: boolean) {
 
 const recordMask = normalize(recordTitle.slice()), promotionMask = normalize(starTitle.slice())
 
+const radiantMask = normalize(radiantTitle.slice())
+const letters = radiantLetters.map((mask, i) => ({ dx: [26, 63, 91][i], w: i ? 28 : 37, mask: normalize(mask.slice()) }))
+
+// The popup badge is larger than the grid MAX. All three gold letters must
+// match at one shared position against the dark backing, even on a small crop.
+function popupMax(gray: Uint8Array, gold: Int16Array, title: Box, stride: number, offset: number) {
+  for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+    const x = title.x + dx, y = title.y + 96 + dy
+    if (letters.every(letter => {
+      const box = { x: x + letter.dx, y, w: letter.w, h: 30 }
+      if (dot(sample(gray, box, 1, true, stride, offset), letter.mask) < .72) return false
+      let ink = 0, backing = 0
+      for (let j = 0; j < box.h; j++) for (let i = 0; i < box.w; i++) {
+        const k = (y+j)*stride + box.x+i-offset
+        if (gray[k] > 165 && gold[k] > 55) ink++
+        if (gray[k] < 145) backing++
+      }
+      return ink > 180 && backing > 180
+    })) return true
+  }
+  return false
+}
+
 // The exclamation mark leaves a gap before 星级提升. Verify both gold text runs independently.
 function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, items: Entry[], stride = W, offset = 0, onTitle?: () => void): Scan | undefined {
   const strip = { x: 1970, y: 140, w: 480, h: 1100 }
@@ -314,10 +337,11 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
   for (const title of headings) {
     if (title.x + title.w > 2315) continue
     const promotion = title.w <= 120
+    const radiant = title.w >= 127 && matchesTitle(title, radiantMask)
     if (promotion) {
       if (!matchesTitle(title, recordMask) || !headings.some(b => b.w >= 127 && Math.abs(b.x-title.x-139) <= 3 &&
         Math.abs(b.y-title.y) <= 2 && matchesTitle(b, promotionMask))) continue
-    } else if (title.w < 127 || !matchesTitle(title, templates.unlockTitle)) continue
+    } else if (title.w < 127 || (!radiant && !matchesTitle(title, templates.unlockTitle))) continue
     if (offset && sawTitle) return
     sawTitle = true
     onTitle?.()
@@ -357,7 +381,10 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
     if (!max || !Object.hasOwn(categories, kind) || (kind === 'plants' && max !== 1)) continue
     if (promotion && kind !== 'creatures') continue
     let value = 1
-    if (kind === 'creatures') {
+    if (radiant) {
+      if (kind !== 'creatures' || max !== 4 || !popupMax(gray, gold, title, stride, offset)) continue
+      value = 4
+    } else if (kind === 'creatures') {
       // Unlock stars are muted, left aligned and below the name, unlike the codex grid.
       const region = { x: title.x-3, y: title.y+88, w: promotion ? 158 : 114, h: 40 }
       const marks = boxes(gray, region, false, 207, 1, stride, offset)
@@ -371,6 +398,7 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
     }
     result = { kind: kind as Kind, hits: [{ key, name, value }] }
     if (promotion) result.record = true
+    if (radiant) result.radiant = true
     if (!offset) return result
   }
   return result

@@ -105,18 +105,19 @@ export function useJournal(notify: (message: string) => void) {
     return true
   }
 
-  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'share-code', cleared: readonly string[] = []): Promise<boolean> {
+  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'share-code' | { radiantKey: string }, cleared: readonly string[] = []): Promise<boolean> {
     if (!loaded) return false
     const base = marks.value
     const snapshot = { ...next }
-    // 批量写入保护本机焕彩。仅手动识别和用户确认的分享码可新增焕彩。
+    // 自动录入只允许双帧确认的「焕彩个体」对应键新增焕彩。
+    const radiantKey = typeof source === 'object' ? source.radiantKey : undefined
     for (const [key, value] of Object.entries(base)) {
       // 只有手动图鉴明确识别为未解锁的条目允许清除，缺项和低星仍保护焕彩。
       if (source === 'manual-capture' && cleared.includes(key) && !(key in snapshot)) continue
       if (value === 4 && key.startsWith('creatures:')) snapshot[key] = 4
     }
     if (source !== 'manual-capture' && source !== 'share-code' && Object.entries(snapshot).some(([key, value]) =>
-      value === 4 && key.startsWith('creatures:') && base[key] !== 4)) return false
+      value === 4 && key.startsWith('creatures:') && base[key] !== 4 && key !== radiantKey)) return false
     if (!await persist(() => {
       // A manual edit may have completed between recognition/preview and this queued write.
       if (base !== marks.value) throw Error('手账已变化')
