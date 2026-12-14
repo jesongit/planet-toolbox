@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref } from 'vue'
-import { addDaily, dailyPeriod, dailyTasks, readDaily, removeDaily, toggleDaily } from '../daily'
+import { addDaily, dailyPeriod, dailyTasks, moveDaily, readDaily, removeDaily, toggleDaily } from '../daily'
 import { dailyRecord } from '../records'
 const state = ref(readDaily(null))
 const warning = ref('')
@@ -8,7 +8,68 @@ const editing = ref(false), adding = ref(false), draft = ref('')
 const field = ref<HTMLInputElement>(), list = ref<HTMLElement>()
 const tasks = computed(() => dailyTasks(state.value).filter(name => editing.value || state.value.visible.includes(name)))
 const pending = ref(''), removing = ref(false)
-function disarm() { pending.value = '' }
+function disarm() { pending.value = ''; cancelDrag() }
+const dragging = ref(''), target = ref('')
+const movingDown = computed(() => tasks.value.indexOf(dragging.value) < tasks.value.indexOf(target.value))
+let pointer = -1, frame = 0, y = 0
+function cancelDrag() {
+  cancelAnimationFrame(frame)
+  frame = 0
+  if (pointer !== -1 && list.value?.hasPointerCapture(pointer)) list.value.releasePointerCapture(pointer)
+  pointer = -1
+  dragging.value = target.value = ''
+}
+function locateTarget() {
+  const rows = list.value!.children
+  let distance = Infinity
+  for (let i = 0; i < tasks.value.length; i++) {
+    const rect = rows[i].getBoundingClientRect()
+    const delta = Math.abs(y - rect.top - rect.height / 2)
+    if (delta < distance) { distance = delta; target.value = tasks.value[i] }
+  }
+}
+function scrollDrag() {
+  const el = list.value
+  if (!el || !dragging.value) return
+  const { top, bottom } = el.getBoundingClientRect()
+  const step = y < top + 20 ? -6 : y > bottom - 20 ? 6 : 0
+  if (step) { el.scrollTop += step; locateTarget() }
+  frame = requestAnimationFrame(scrollDrag)
+}
+function startDrag(event: PointerEvent, task: string) {
+  if (event.button !== 0 || !event.isPrimary || removing.value || !list.value) return
+  disarm()
+  pointer = event.pointerId
+  list.value.setPointerCapture(pointer)
+  dragging.value = target.value = task
+  y = event.clientY
+}
+function trackDrag(event: PointerEvent) {
+  if (event.pointerId !== pointer) return
+  // 轻点列表边缘的任务不触发滚动或换位。
+  if (!frame && Math.abs(event.clientY - y) < 4) return
+  if (!frame) frame = requestAnimationFrame(scrollDrag)
+  y = event.clientY
+  locateTarget()
+}
+function drop(event: PointerEvent) {
+  if (event.pointerId !== pointer) return
+  trackDrag(event)
+  const from = dragging.value, to = target.value
+  cancelDrag()
+  void move(from, to)
+}
+async function move(from: string, to?: string) {
+  if (!to || from === to || removing.value) return
+  try {
+    await dailyRecord.update(current => moveDaily(current, from, to))
+    if (disposed) return
+    warning.value = ''
+    sync()
+    await nextTick()
+    list.value?.children[tasks.value.indexOf(from)]?.scrollIntoView({ block: 'nearest' })
+  } catch { warning.value = '排序保存失败，请检查本机数据和权限后重试' }
+}
 function removalLabel(name: string) {
   return pending.value === name ? `再次点击确认删除「${name}」` : `删除「${name}」`
 }
@@ -32,6 +93,7 @@ void dailyRecord.settled().then(() => {
   document.addEventListener('visibilitychange', sync)
 })
 onUnmounted(() => {
+  cancelDrag()
   disposed = true
   clearTimeout(timer)
   window.removeEventListener('focus', sync)
@@ -92,7 +154,7 @@ function toggleForm() {
   if (adding.value) nextTick(() => field.value?.focus())
 }
 function dismiss() {
-  if (pending.value) disarm()
+  if (dragging.value || pending.value) disarm()
   else if (adding.value) toggleForm()
   else if (editing.value) editing.value = false
   else return false
@@ -116,9 +178,17 @@ defineExpose({ dismiss })
       <button class="soft" :disabled="!draft.trim()">添加</button><button type="button" @click="toggleForm">取消</button>
     </form>
     <div v-if="warning" role="alert" class="warning">{{ warning }}</div>
-    <div ref="list" class="task-list">
-      <div v-for="task in tasks" :key="task" class="task" :class="{ done: !editing && checked(task) }">
-        <span>{{ task }}</span>
+    <div ref="list" class="task-list" @pointermove="trackDrag" @pointerup="drop" @pointercancel="cancelDrag" @lostpointercapture="cancelDrag">
+      <div v-for="(task, index) in tasks" :key="task" class="task" :class="{
+        done: !editing && checked(task), dragging: dragging === task,
+        before: target === task && dragging !== task && !movingDown,
+        after: target === task && dragging !== task && movingDown,
+      }">
+        <button class="grip" :aria-label="`排序「${task}」`" title="上下拖动排序，或按 ↑ ↓ 移动" :disabled="removing"
+          @pointerdown="startDrag($event, task)" @keydown.up.stop.prevent="move(task, tasks[index - 1])" @keydown.down.stop.prevent="move(task, tasks[index + 1])">
+          <svg viewBox="0 0 16 20" aria-hidden="true"><path d="M5 5h.1M11 5h.1M5 10h.1M11 10h.1M5 15h.1M11 15h.1"/></svg>
+        </button>
+        <span @pointerdown="startDrag($event, task)">{{ task }}</span>
         <button v-if="editing" type="button" class="remove" :class="{ confirm: pending === task }"
           :aria-label="removalLabel(task)" :title="removalLabel(task)" :disabled="removing"
           @blur="disarm" @keydown.enter="$event.repeat && $event.preventDefault()" @click="requestRemoval(task, $event)">
@@ -150,7 +220,15 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 form { margin-top: 6px; }
 input { background: var(--paper-card); padding: 6px 10px; border-radius: 8px; }
 .task-list { overflow-y: auto; margin: 8px 0; padding: 0 4px 0 0; }
-.task { padding: 5px 6px 5px 10px; border: 1px solid var(--line-soft); background: color-mix(in srgb, var(--paper-card) 74%, transparent); border-radius: 13px; margin-bottom: 7px; font-size: 14px; }
+.task .grip, .task span { cursor: grab; touch-action: none; user-select: none; }
+.task .grip { width: 20px; }
+.grip svg { width: 16px; stroke-width: 3; }
+.task.dragging { background: var(--blue-soft); border-color: var(--blue-book); }
+.task.before, .task.after { position: relative; }
+.task.before::before, .task.after::after { content: ''; position: absolute; left: 4px; right: 4px; height: 3px; border-radius: 3px; background: var(--blue-book); }
+.task.before::before { top: -6px; }
+.task.after::after { bottom: -6px; }
+.task { padding: 5px 6px; border: 1px solid var(--line-soft); background: color-mix(in srgb, var(--paper-card) 74%, transparent); border-radius: 13px; margin-bottom: 7px; font-size: 14px; }
 .task svg { width: 22px; height: 22px; }
 .task button { color: var(--ink-muted); flex: none; }
 .task .remove { color: var(--ink-2); }
