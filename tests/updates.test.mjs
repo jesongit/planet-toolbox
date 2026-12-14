@@ -33,3 +33,21 @@ test('后台连接失败保持静默，手动检查反馈失败，两者均显�
   assert.equal(update.status, '更新清单签名验证失败')
   assert.equal(update.checked, checked)
 })
+
+test('启动握手等待手账读回，失败后即使重复调用也不能转成功', async t => {
+  const calls = []
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (name, args) => { calls.push([name, args]) } } }
+  t.after(() => { delete globalThis.window })
+  for (const result of [true, false, 'reject']) {
+    const { confirmStartup } = await import(`../src/updates.ts?ready=${result}`)
+    const ready = Promise.withResolvers()
+    const pending = confirmStartup(ready.promise)
+    await Promise.resolve()
+    assert.deepEqual(calls, [])
+    if (result === 'reject') ready.reject(Error('读回失败'))
+    else ready.resolve(result)
+    await pending
+    await confirmStartup(Promise.resolve(true))
+    assert.deepEqual(calls.splice(0), [['update_ready', result === true ? {} : { failed: true }]])
+  }
+})

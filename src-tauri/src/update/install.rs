@@ -17,6 +17,8 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempDir};
 
+mod recovery;
+mod retention;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -103,6 +105,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 struct Snapshot {
     root: PathBuf,
     data: [PathBuf; 2],
+    present: [bool; 2],
 }
 impl Snapshot {
     fn create(id: &str, target: &Path) -> io::Result<Self> {
@@ -124,8 +127,10 @@ impl Snapshot {
             .tempdir_in(base)?;
         let root = backup.path();
         copy_tree(target, &root.join("previous.exe"))?;
-        for (src, name) in data.iter().zip(["local", "roaming"]) {
-            if src.try_exists()? {
+        let mut present = [false; 2];
+        for (i, (src, name)) in data.iter().zip(["local", "roaming"]).enumerate() {
+            if recovery::exists(src)? {
+                present[i] = true;
                 if !valid_item(src)?.is_dir()
                     || target.canonicalize()?.starts_with(src.canonicalize()?)
                 {
@@ -137,37 +142,8 @@ impl Snapshot {
         Ok(Self {
             root: backup.keep(),
             data,
+            present,
         })
-    }
-    fn restore_data(&self) -> io::Result<()> {
-        for (dst, name) in self.data.iter().zip(["local", "roaming"]) {
-            let parent = dst.parent().ok_or_else(|| invalid("无效数据路径"))?;
-            let recovery = tempfile::Builder::new()
-                .prefix(".planet-restore-")
-                .tempdir_in(parent)?;
-            let original = self.root.join(name);
-            let prepared = recovery.path().join("restore");
-            if original.try_exists()? {
-                copy_tree(&original, &prepared)?;
-            }
-            let restore = prepared.try_exists()?;
-            let failed = recovery.path().join("failed");
-            if dst.try_exists()? {
-                valid_item(dst)?;
-                // From here on, no error path may recursively delete the failed profile.
-                let _ = recovery.keep();
-                retry(|| fs::rename(dst, &failed))?;
-            }
-            if restore {
-                if let Err(err) = retry(|| fs::rename(&prepared, dst)) {
-                    if failed.exists() {
-                        let _ = fs::rename(&failed, dst);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -217,20 +193,23 @@ fn signal(value: &str) -> io::Result<()> {
     out.flush()
 }
 
-pub fn ready(app: &tauri::AppHandle) -> Option<String> {
-    if WAITING.swap(false, Ordering::AcqRel) {
-        #[cfg(feature = "update-test")]
-        if !ROLLED_BACK.load(Ordering::Acquire)
-            && env::var_os("PLANET_UPDATE_TEST_FAIL").as_deref() == Some(std::ffi::OsStr::new("1"))
-        {
-            app.exit(42);
-            return None;
-        }
-        let _ = signal(&app.package_info().version.to_string());
+pub fn ready(app: &tauri::AppHandle, failed: bool) -> Option<String> {
+    if !WAITING.swap(false, Ordering::AcqRel) {
+        return None;
     }
-    ROLLED_BACK
-        .swap(false, Ordering::AcqRel)
-        .then(|| "更新未完成，已恢复原版本和用户数据。".into())
+    let restored = ROLLED_BACK.swap(false, Ordering::AcqRel);
+    #[cfg(feature = "update-test")]
+    let failed = failed || (!restored && env::var("PLANET_UPDATE_TEST_FAIL").as_deref() == Ok("1"));
+    if failed {
+        if !restored {
+            app.exit(42);
+        }
+        return Some("已恢复原版本，但无法确认手账，请保留备份并检查数据。".into());
+    }
+    if let Err(e) = signal(&app.package_info().version.to_string()) {
+        return Some(format!("无法确认更新结果，请保留备份。{e}"));
+    }
+    restored.then(|| "更新未完成，已恢复原版本和用户数据。".into())
 }
 
 #[cfg(windows)]
@@ -280,6 +259,7 @@ fn worker(id: &str, current: &str) -> io::Result<()> {
         return Err(invalid("无效更新请求"));
     }
     let _lock = os::Lock::acquire(id)?;
+    recovery::check_pending(id)?;
     let mut raw = Vec::new();
     exclusive(&stage.join("update.json"))?
         .take((MANIFEST_LIMIT + 1) as u64)
@@ -312,15 +292,25 @@ fn worker(id: &str, current: &str) -> io::Result<()> {
             );
         }
         if safe_to_restart {
-            let mut original = exclusive(target)?;
-            if digest(&mut original)?.finalize() != digest(&mut exclusive(&this)?)?.finalize() {
-                return Err(invalid("回滚程序校验失败，已停止重启"));
+            let restart = || -> io::Result<()> {
+                let mut original = exclusive(target)?;
+                if digest(&mut original)?.finalize() != digest(&mut exclusive(&this)?)?.finalize() {
+                    return Err(invalid("回滚程序校验失败，已停止重启"));
+                }
+                let mut restored = Command::new(target)
+                    .arg(REVERT)
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                wait_line(&mut restored, format!("{OK}{current}"), 60)
+            };
+            if let Err(e) = restart() {
+                recovery::report(&format!(
+                    "更新失败 {error}\n原版本重启未确认 {e}\n请检查 {} 和手账备份。",
+                    target.display()
+                ));
             }
-            let mut restored = Command::new(target)
-                .arg(REVERT)
-                .stdout(Stdio::piped())
-                .spawn()?;
-            wait_line(&mut restored, format!("{OK}{current}"), 60)?;
+        } else {
+            recovery::report(&format!("更新失败，已停止自动重启。\n{error}"));
         }
     }
     result
@@ -354,31 +344,76 @@ fn run_transaction(
     {
         return Err(invalid("旧版本备份校验失败"));
     }
-    retry(|| replace(source, target, Some(r)))?;
+    let expected = retention::fingerprint(id, &backup.root)?;
+    let note = backup.begin(target)?;
     *safe_to_restart = false;
-    let result = Command::new(target)
-        .arg(BOOT)
-        .arg(
-            backup
-                .root
-                .file_name()
-                .ok_or_else(|| invalid("备份路径无效"))?,
-        )
-        .stdout(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
+    let blocked = |e: io::Error| {
+        invalid(format!(
+            "{e}\n请按恢复说明操作 {}\n完整备份 {}",
+            note.display(),
+            backup.root.display()
+        ))
+    };
+    if let Err(e) = retry(|| replace(source, target, Some(r))) {
+        fs::remove_file(&note).map_err(blocked)?;
+        *safe_to_restart = true;
+        return Err(e);
+    }
+    #[cfg(feature = "update-test")]
+    let fault = env::var("PLANET_UPDATE_TEST_FAIL").unwrap_or_default();
+    let launch = || -> io::Result<Child> {
+        #[cfg(feature = "update-test")]
+        if matches!(fault.as_str(), "journal" | "roaming") {
+            fs::write(backup.data[0].join("offline-check.bin"), b"changed")?;
+            fs::write(backup.data[1].join("records/journal.json"), b"{broken")?;
+        }
+        Command::new(target)
+            .arg(BOOT)
+            .arg(
+                backup
+                    .root
+                    .file_name()
+                    .ok_or_else(|| invalid("备份路径无效"))?,
+            )
+            .stdout(Stdio::piped())
+            .spawn()
+    };
+    let result = match launch() {
+        Ok(mut child) => {
             let check = wait_line(&mut child, format!("{OK}{}", r.version), 60);
-            if check.is_err() && child.try_wait()?.is_none() {
-                child.kill()?;
-                child.wait()?;
+            // Never change either profile while the candidate might still own it.
+            if check.is_err() && child.try_wait().map_err(blocked)?.is_none() {
+                child.kill().map_err(blocked)?;
+                child.wait().map_err(blocked)?;
             }
             check
-        });
+        }
+        Err(e) => Err(e),
+    };
     if let Err(error) = result {
-        retry(|| replace(&backup.root.join("previous.exe"), target, None))?;
-        backup.restore_data()?;
+        let restore = || -> io::Result<()> {
+            if retention::fingerprint(id, &backup.root)? != expected {
+                return Err(invalid("备份校验失败，禁止覆盖数据"));
+            }
+            backup.restore(
+                |_dst| {
+                    #[cfg(feature = "update-test")]
+                    if fault == "roaming" && _dst == backup.data[1] {
+                        return Err(invalid("模拟 Roaming 提交失败"));
+                    }
+                    Ok(())
+                },
+                || retry(|| replace(&previous, target, None)),
+            )
+        };
+        restore().map_err(|e| blocked(invalid(format!("{error}\n回滚未完成 {e}"))))?;
+        fs::remove_file(&note).map_err(blocked)?;
         *safe_to_restart = true;
         return Err(error);
+    }
+    fs::remove_file(&note).map_err(blocked)?;
+    if let Err(e) = backup.verified(id, &expected, target) {
+        eprintln!("更新已完成，旧备份清理未完成 {e}");
     }
     Ok(())
 }
@@ -454,8 +489,12 @@ pub fn startup(id: &str, current: &str) -> bool {
         ROLLED_BACK.store(arg == REVERT, Ordering::Release);
         true
     } else {
-        if os::Lock::acquire(id).is_err() {
+        let Ok(_lock) = os::Lock::acquire(id) else {
             process::exit(0);
+        };
+        if let Err(e) = recovery::check_pending(id) {
+            recovery::report(&format!("无法确认更新恢复状态。{e}"));
+            process::exit(1);
         }
         false
     }
@@ -538,13 +577,177 @@ mod tests {
         fs::create_dir(&roaming).unwrap();
         fs::write(&target, b"new").unwrap();
         replace(&snapshot.root.join("previous.exe"), &target, None).unwrap();
-        snapshot.restore_data().unwrap();
+        snapshot.restore(|_| Ok(()), || Ok(())).unwrap();
         assert_eq!(fs::read(target).unwrap(), b"binary");
         assert_eq!(fs::read(database.join("0001.ldb")).unwrap(), b"journal");
         assert!(local.join("empty").is_dir());
         assert!(!local.join("added").exists());
         assert!(!roaming.exists());
     }
+    fn fixture(root: &Path) -> Snapshot {
+        let data = [root.join("local"), root.join("roaming")];
+        for dir in &data {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("state"), b"before").unwrap();
+        }
+        let target = root.join("original.exe");
+        fs::write(&target, b"original").unwrap();
+        Snapshot::backup(data, &root.join("backups"), &target).unwrap()
+    }
+
+    fn staging_dirs(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".planet-restore-")
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    #[test]
+    fn failed_second_swap_or_exe_rewinds_both_profiles_and_keeps_instructions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let backup = fixture(root);
+        let target = root.join("original.exe");
+        let note = backup.begin(&target).unwrap();
+        assert!(backup.begin(&target).is_err());
+        for dir in &backup.data {
+            fs::write(dir.join("state"), b"candidate").unwrap();
+        }
+        for step in ["local", "roaming", "exe"] {
+            let err = backup
+                .restore(
+                    |path| {
+                        if path.ends_with(step) {
+                            Err(invalid(step))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || Err(invalid("exe")),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains(step));
+            assert!(staging_dirs(root).is_empty());
+            for dir in &backup.data {
+                assert_eq!(fs::read(dir.join("state")).unwrap(), b"candidate");
+            }
+        }
+        let text = fs::read_to_string(note).unwrap();
+        for path in [&backup.root, &target, &backup.data[0], &backup.data[1]] {
+            assert!(text.contains(&path.display().to_string()));
+        }
+        backup.restore(|_| Ok(()), || Ok(())).unwrap();
+        assert!(staging_dirs(root).is_empty());
+        for dir in &backup.data {
+            assert_eq!(fs::read(dir.join("state")).unwrap(), b"before");
+        }
+    }
+
+    #[test]
+    fn failed_compensation_keeps_the_displaced_profile_and_reports_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let backup = fixture(root);
+        let err = backup
+            .restore(
+                |path| {
+                    if path.ends_with("roaming") {
+                        fs::write(path, b"occupied")?;
+                        return Err(invalid("simulated failure"));
+                    }
+                    Ok(())
+                },
+                || unreachable!(),
+            )
+            .unwrap_err()
+            .to_string();
+        let remaining = staging_dirs(root);
+        assert_eq!(fs::read(&backup.data[1]).unwrap(), b"occupied");
+        assert_eq!(remaining.len(), 1, "{err}");
+        let failed = remaining[0].join("failed");
+        assert!(err.contains(&failed.display().to_string()));
+        assert_eq!(fs::read(failed.join("state")).unwrap(), b"before");
+    }
+
+    #[test]
+    fn missing_originals_report_both_and_never_touch_live_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let backup = fixture(temp.path());
+        for name in ["local", "roaming"] {
+            fs::rename(
+                backup.root.join(name),
+                backup.root.join(format!("missing-{name}")),
+            )
+            .unwrap();
+        }
+        let err = backup
+            .restore(|_| unreachable!(), || unreachable!())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local") && err.contains("roaming"));
+        assert!(staging_dirs(temp.path()).is_empty());
+    }
+
+    #[test]
+    fn prunes_only_unchanged_successful_snapshots_for_this_app() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let target = root.join("original.exe");
+        let success = |id: &str| {
+            let backup = fixture(root);
+            let fingerprint = retention::fingerprint(id, &backup.root).unwrap();
+            backup.verified(id, &fingerprint, &target).unwrap();
+            backup.root
+        };
+        let unrelated = success("other");
+        let failed = fixture(root).root;
+        let changed = success("app");
+        fs::write(changed.join("local/state"), b"custom").unwrap();
+        let linked = success("app");
+        let outside = root.join("keep");
+        fs::hard_link(linked.join("local/state"), &outside).unwrap();
+        let old = success("app");
+        let current = success("app");
+        assert!(!old.exists());
+        for dir in [unrelated, failed, changed, linked, current] {
+            assert!(dir.join("previous.exe").is_file());
+        }
+        assert_eq!(fs::read(outside).unwrap(), b"before");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reparse_point_in_verified_tree_is_never_followed_or_pruned() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let target = root.join("original.exe");
+        let old = fixture(root);
+        let receipt = retention::fingerprint("app", &old.root).unwrap();
+        old.verified("app", &receipt, &target).unwrap();
+        // A junction needs no symlink privilege. Its content exactly matches the
+        // displaced snapshot, so digest comparison alone cannot protect it.
+        fs::rename(old.root.join("local"), root.join("outside")).unwrap();
+        assert!(Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J", "local", "..\\..\\outside"])
+            .current_dir(&old.root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(retention::fingerprint("app", &old.root).is_err());
+        let current = fixture(root);
+        let receipt = retention::fingerprint("app", &current.root).unwrap();
+        current.verified("app", &receipt, &target).unwrap();
+        assert!(old.root.join("previous.exe").exists());
+        assert_eq!(fs::read(root.join("outside/state")).unwrap(), b"before");
+    }
+
     #[test]
     fn staged_bytes_are_checked_before_atomic_replace() {
         let temp = tempfile::tempdir().unwrap();

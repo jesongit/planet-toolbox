@@ -43,6 +43,8 @@ export async function installUpdate() {
   state.status = '正在核对版本…'
   state.progress = null
   try {
+    const { flushRecords } = await import('./records.ts')
+    await flushRecords()
     await invoke('install_update', { version: state.release.version })
     state.status = '正在备份，重启后请从托盘打开'
   } catch (error) {
@@ -52,15 +54,27 @@ export async function installUpdate() {
   }
 }
 
-export function useUpdates(native: boolean) {
+// 挂载失败和异步读回共享一次性确认，失败后不得再发送成功信号。
+let confirmed = false
+export async function confirmStartup(ready: Promise<boolean>, disposed: () => boolean = () => false) {
+  const ok = await ready.catch(() => false)
+  await nextTick()
+  if (confirmed || disposed()) return
+  confirmed = true
+  try {
+    state.recovery = await invoke<string | null>('update_ready', ok ? undefined : { failed: true }) || ''
+    if (!ok && !state.recovery) state.recovery = '本机记录未能正常读取，启动验证未通过'
+  } catch { state.recovery = '无法确认本次启动状态，请重新打开工具箱' }
+}
+
+export function useUpdates(native: boolean, ready: Promise<boolean>) {
   if (!native) return
   let initial: number, repeat: number, stop: (() => void) | undefined, disposed = false
   function background() { if (state.automatic && !disposed) void checkUpdate(true) }
   onMounted(async () => {
     await nextTick()
     try { state.automatic = localStorage.getItem(preference) !== 'false' } catch { /* 默认检查 */ }
-    try { state.recovery = await invoke<string | null>('update_ready') || '' }
-    catch { state.recovery = '无法确认本次启动状态，请重新打开工具箱' }
+    await confirmStartup(ready, () => disposed)
     if (disposed) return
     try {
       stop = await listen<Progress>('update-progress', ({ payload }) => {

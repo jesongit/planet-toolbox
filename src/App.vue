@@ -68,7 +68,7 @@ watch(prefs, value => {
   try { localStorage.setItem(preferencesKey, JSON.stringify(value)) }
   catch { notify('偏好仅在本次运行生效') }
 }, { deep: true })
-const { marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
+const { ready, marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
 const { navigate, islandView, query, scope, tab, book, channel, filter, rows, shortcuts, quick, changeScope, cycle,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
@@ -143,7 +143,7 @@ async function openWebsite() {
   try { await invoke('open_website') }
   catch { notify('无法打开浏览器，请访问 https://xbgd.pid.im') }
 }
-useUpdates(native)
+useUpdates(native, ready)
 const pinned = ref(false)
 const hotkey = ref(false)
 const busy = ref(native)

@@ -353,8 +353,8 @@ pub async fn install_update(app: AppHandle, version: String) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn update_ready(app: AppHandle) -> Option<String> {
-    install::ready(&app)
+pub fn update_ready(app: AppHandle, failed: Option<bool>) -> Option<String> {
+    install::ready(&app, failed.unwrap_or(false))
 }
 
 #[cfg(test)]
