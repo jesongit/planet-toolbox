@@ -2,7 +2,7 @@
 import { computed, nextTick, ref } from 'vue'
 import { exportCode, importMarks, isShareCode, mergeMarks, readMarks, shareCount, type Marks } from './backup.ts'
 
-const props = defineProps<{ marks: Marks; restore: (marks: Marks, silent?: boolean) => boolean }>()
+const props = defineProps<{ marks: Marks; restore: (marks: Marks, silent?: boolean) => Promise<boolean> }>()
 const count = computed(() => shareCount(props.marks))
 const code = ref(''), message = ref(''), error = ref(false), busy = ref(false)
 const field = ref<HTMLElement>(), dialog = ref<HTMLDialogElement>()
@@ -77,12 +77,15 @@ async function run(mode: '导入' | '合并' | '导出') {
     status(reason instanceof Error ? reason.message : '请求失败，请重试。', true)
   } finally { busy.value = false }
 }
-function apply() {
+async function apply() {
   const data = preview.value
-  if (!data) return
+  if (!data || busy.value) return
   const next = replacement.value?.next ?? mergeMarks(props.marks, data.incoming)
   dialog.value?.close()
-  if (!props.restore(next, true)) return status('保存失败，本机记录未更改。', true)
+  busy.value = true
+  const saved = await props.restore(next, true)
+  busy.value = false
+  if (!saved) return status('保存失败，请核对本机记录后重试。', true)
   edit('')
   status(`已${data.mode} ${Object.keys(data.incoming).length} 项`)
 }

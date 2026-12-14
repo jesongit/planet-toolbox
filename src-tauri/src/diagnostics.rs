@@ -1,5 +1,5 @@
 //! Local diagnostics. Producers publish only typed counters, never strings or frames.
-mod storage;
+pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 use serde::Serialize;

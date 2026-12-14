@@ -1,8 +1,8 @@
 import { ref, shallowRef } from 'vue'
-import { items, displayKey, journalKey, normalizeFurnitureMarks, type Item } from '../model'
+import { displayKey, journalKey, journalMax, normalizeFurnitureMarks, type Item } from '../catalog-core.ts'
+import { dailyRecord, openRecord, RecordCancelled, reminderRecord } from '../records.ts'
 
 export type Marks = Record<string, number>
-const byKey = new Map(items.map(item => [item.key, item]))
 const storageKey = 'xingjian.toolbox.journal.v1'
 
 interface Journal {
@@ -16,78 +16,113 @@ function keys(value: unknown): string[] {
   return [...new Set<string>(value.map(displayKey))]
 }
 
-function load(): Journal {
-  const raw = localStorage.getItem(storageKey)
+export function readJournal(raw: string | null): Journal {
   if (raw === null) return { marks: {}, fixed: [], recent: [] }
   const { marks, fixed, recent } = JSON.parse(raw)
   if (!marks || typeof marks !== 'object' || Array.isArray(marks)) throw Error()
   for (const [key, value] of Object.entries(marks)) {
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > (byKey.get(journalKey(key))?.max ?? 4)) throw Error()
+    const max = journalMax(journalKey(key)) ?? 4
+    // Older creature catalogues cap the three visible stars at 3. Radiance is stored as 4.
+    const limit = key.startsWith('creatures:') && max === 3 ? 4 : max
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > limit) throw Error()
   }
   return { marks: normalizeFurnitureMarks(marks), fixed: keys(fixed), recent: keys(recent) }
 }
 
 export function useJournal(notify: (message: string) => void) {
   const warning = ref('')
-  let blocked = false
-  let data: Journal = { marks: {}, fixed: [], recent: [] }
-  try {
-    data = load()
-  } catch {
-    blocked = true
-    warning.value = '手账读取失败，已暂停写入。请检查本机数据和权限后重新打开。'
-  }
-  const marks = shallowRef(data.marks)
-  const fixed = shallowRef(data.fixed)
-  const recent = shallowRef(data.recent)
-
-  function persist(changes: Partial<Journal>): boolean {
-    if (blocked) return false
-    const next = { marks: marks.value, fixed: fixed.value, recent: recent.value, ...changes }
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(next))
-    } catch {
-      notify('')
-      warning.value = '手账保存失败，本次更改未生效。请检查存储空间和权限。'
+  const marks = shallowRef<Marks>({})
+  const fixed = shallowRef<string[]>([])
+  const recent = shallowRef<string[]>([])
+  const store = openRecord('journal', storageKey, readJournal)
+  let loaded = false
+  const initialized = store.ready.then(ok => {
+    if (!ok) {
+      warning.value = '手账读取失败，已暂停写入。请检查本机数据和权限后重新打开。'
       return false
     }
-    marks.value = next.marks
-    fixed.value = next.fixed
-    recent.value = next.recent
-    warning.value = ''
+    const data = store.read()
+    marks.value = data.marks
+    fixed.value = data.fixed
+    recent.value = data.recent
+    loaded = true
     return true
+  })
+  const ready = Promise.all([initialized, dailyRecord.ready, reminderRecord.ready]).then(results => results.every(Boolean))
+
+  async function persist(change: (current: Journal) => Partial<Journal>, canCommit?: () => boolean | Promise<boolean>) {
+    let changes: Partial<Journal> = {}
+    try {
+      const next = await store.update(current => {
+        changes = change(current)
+        return { ...current, ...changes }
+      }, canCommit)
+      if (changes.marks) marks.value = next.marks
+      if (changes.fixed) fixed.value = next.fixed
+      if (changes.recent) recent.value = next.recent
+      warning.value = ''
+      return true
+    } catch (error) {
+      if (error instanceof RecordCancelled) return false
+      if (loaded) {
+        notify('')
+        warning.value = '手账保存失败，请检查记录是否变化、存储空间和权限后重试。'
+      }
+      return false
+    }
   }
 
-  function withRecent(item: Item) {
-    return [item.key, ...recent.value.filter(key => key !== item.key)].slice(0, 50)
+  function withRecent(item: Item, previous: string[]) {
+    return [item.key, ...previous.filter(key => key !== item.key)].slice(0, 50)
   }
 
   function remember(item: Item) {
-    return persist({ recent: withRecent(item) })
+    return persist(current => ({ recent: withRecent(item, current.recent) }))
   }
 
-  function toggleFixed(item: Item) {
+  async function toggleFixed(item: Item) {
     const keys = (item.parts ?? [item]).map(part => part.key)
-    const remove = keys.some(key => fixed.value.includes(key))
-    const next = remove ? fixed.value.filter(key => !keys.includes(key)) : [...keys, ...fixed.value]
-    if (persist({ fixed: next })) notify(remove ? '已取消固定' : '已加入固定清单')
+    let remove = false
+    if (await persist(({ fixed }) => {
+      remove = keys.some(key => fixed.includes(key))
+      return { fixed: remove ? fixed.filter(key => !keys.includes(key)) : [...keys, ...fixed] }
+    })) notify(remove ? '已取消固定' : '已加入固定清单')
   }
 
-  function record(item: Item, value: number) {
-    const next = { ...marks.value }
-    if (value) next[item.key] = value
-    else delete next[item.key]
-    if (!persist({ marks: next, recent: withRecent(item) })) return false
-    if (item.targets) return true
-    notify(`${item.name} · ${value ? item.max === 1 ? '已标记' : `${value} 星` : '已清除'}`)
+  async function record(item: Item, value: number) {
+    const previous = marks.value[item.key]
+    if (!await persist(({ marks, recent }) => {
+      // A click made before the long press finished saving never confirmed a downgrade.
+      if (item.kind === 'creatures' && marks[item.key] === 4 && previous !== 4 && value !== 4) throw new RecordCancelled()
+      if (value) marks[item.key] = value
+      else delete marks[item.key]
+      return { marks, recent: withRecent(item, recent) }
+    })) return false
+    if (!item.targets) {
+      const label = item.kind === 'creatures' && value === 4 ? '焕彩' : `${value} 星`
+      notify(`${item.name} · ${value ? item.max === 1 ? '已标记' : label : '已清除'}`)
+    }
     return true
   }
 
-  function restore(next: Marks, silent = false): boolean {
-    if (!persist({ marks: { ...next } })) return false
+  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture'): Promise<boolean> {
+    if (!loaded) return false
+    const base = marks.value
+    const snapshot = { ...next }
+    // Bulk imports cannot clear local radiance. Only manual capture can add it in bulk.
+    for (const [key, value] of Object.entries(base)) {
+      if (value === 4 && key.startsWith('creatures:')) snapshot[key] = 4
+    }
+    if (source !== 'manual-capture' && Object.entries(snapshot).some(([key, value]) =>
+      value === 4 && key.startsWith('creatures:') && base[key] !== 4)) return false
+    if (!await persist(() => {
+      // A manual edit may have completed between recognition/preview and this queued write.
+      if (base !== marks.value) throw Error('手账已变化')
+      return { marks: snapshot }
+    }, canCommit)) return false
     if (!silent) notify('已合并手账')
     return true
   }
 
-  return { marks, fixed, recent, warning, remember, toggleFixed, record, restore }
+  return { ready, journalReady: initialized, marks, fixed, recent, warning, remember, toggleFixed, record, restore }
 }

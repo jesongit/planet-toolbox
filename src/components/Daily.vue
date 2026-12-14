@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref } from 'vue'
-import { addDaily, dailyKey, dailyPeriod, presets, readDaily, toggleDaily, type Daily } from '../daily'
+import { addDaily, dailyPeriod, presets, readDaily, toggleDaily } from '../daily'
+import { dailyRecord } from '../records'
 const state = ref(readDaily(null))
 const warning = ref('')
 const editing = ref(false), adding = ref(false), draft = ref('')
@@ -13,32 +14,47 @@ function sync() {
   clearTimeout(timer)
   const now = Date.now()
   timer = window.setTimeout(sync, Math.max(1, Date.parse(dailyPeriod(now).resetAt) - now))
-  try { state.value = readDaily(localStorage.getItem(dailyKey), now); warning.value = ''; return true }
-  catch { warning.value = '每日记录读取失败，已暂停写入'; return false }
+  try { state.value = dailyRecord.read() }
+  catch { warning.value = '每日记录读取失败，已暂停写入' }
 }
-sync()
-window.addEventListener('focus', sync)
-document.addEventListener('visibilitychange', sync)
+let disposed = false
+void dailyRecord.settled().then(() => {
+  if (disposed) return
+  sync()
+  window.addEventListener('focus', sync)
+  document.addEventListener('visibilitychange', sync)
+})
 onUnmounted(() => {
+  disposed = true
   clearTimeout(timer)
   window.removeEventListener('focus', sync)
   document.removeEventListener('visibilitychange', sync)
 })
-function save(data: Daily) {
-  try { localStorage.setItem(dailyKey, JSON.stringify(data)); state.value = data; return true }
-  catch { warning.value = '保存失败，请检查本机存储空间'; return false }
-}
-function toggle(name: string) {
-  if (sync()) save(toggleDaily(state.value, name, editing.value))
-}
-function add() {
-  if (!sync()) return
+async function toggle(name: string) {
+  const edit = editing.value
   try {
-    if (!save(addDaily(state.value, draft.value))) return
-    adding.value = false
-    draft.value = ''
+    await dailyRecord.update(current => toggleDaily(current, name, edit))
+    warning.value = ''
+    if (!disposed) sync()
+  } catch { warning.value = '每日记录读写失败，请检查本机数据和权限后重试' }
+}
+async function add() {
+  const input = draft.value
+  let validation = ''
+  try {
+    await dailyRecord.update(current => {
+      try { return addDaily(current, input) }
+      catch (e) { validation = (e as Error).message; throw e }
+    })
+    if (disposed) return
+    sync()
+    warning.value = ''
+    if (draft.value === input) {
+      adding.value = false
+      draft.value = ''
+    }
     list.value?.scrollTo(0, 0)
-  } catch (e) { warning.value = (e as Error).message }
+  } catch { warning.value = validation || '每日记录读写失败，请检查本机数据和权限后重试' }
 }
 function toggleForm() {
   adding.value = !adding.value

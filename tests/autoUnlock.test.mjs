@@ -211,3 +211,27 @@ test('手动清除不会被同一持续弹窗重加，弹窗消失或跳号后�
   await f.receive(8)
   assert.equal(f.saves, 2)
 })
+
+test('排队保存后重新复核原生令牌，已过期或取消的任务不能写入或提示', async () => {
+  for (const cancel of [true, false]) {
+    const queued = Promise.withResolvers(), release = Promise.withResolvers()
+    let valid = true, writes = 0
+    const f = fixture({ valid: async () => valid, save: async (_, __, canCommit) => {
+      queued.resolve()
+      await release.promise
+      if (!await canCommit()) return false
+      writes++
+      return true
+    } })
+    await f.receive(1)
+    const pending = f.receive(2)
+    await queued.promise
+    if (cancel) f.cancel()
+    else valid = false
+    release.resolve()
+    await pending
+    assert.equal(writes, 0)
+    assert.deepEqual(f.messages, [])
+    assert.deepEqual(f.finished, [1, 2])
+  }
+})

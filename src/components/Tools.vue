@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watchEffect } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { digits, duration, readReminder, reminderKey, startReminder, type Reminder } from '../fertilizer'
+import { digits, duration, readReminder, startReminder, type Reminder } from '../fertilizer'
+import { reminderRecord } from '../records'
 import TimeWheel from './TimeWheel.vue'
 import AutoCooking from './AutoCooking.vue'
 import Experience from './Experience.vue'
@@ -26,10 +27,9 @@ function select(n: number) {
   hours.value = Math.floor(n / 60)
   minutes.value = n % 60
 }
-function save(next: Reminder) {
-  state.value = next
-  try { localStorage.setItem(reminderKey, JSON.stringify(next)); warning.value = '' }
-  catch { warning.value = '无法保存提醒，重启后可能恢复旧记录。' }
+async function save(next: Reminder) {
+  state.value = await reminderRecord.update(() => next)
+  warning.value = ''
 }
 async function schedule(deadline: number | null) {
   if (isTauri()) await invoke('fertilizer_set', { deadline })
@@ -37,15 +37,20 @@ async function schedule(deadline: number | null) {
 let stop: (() => void) | undefined
 onMounted(async () => {
   try {
-    state.value = readReminder(localStorage.getItem(reminderKey))
+    await reminderRecord.settled()
+    state.value = reminderRecord.read()
     select(state.value.recent[0] ?? 30)
   } catch {
     warning.value = '暂时无法读取肥料发酵提醒，已保留原记录。'
     return
   }
   try {
-    if (isTauri()) stop = await listen<number>('fertilizer-confirmed', e => {
-      if (e.payload === state.value.deadline) save({ ...state.value, deadline: null })
+    if (isTauri()) stop = await listen<number>('fertilizer-confirmed', async e => {
+      if (e.payload !== state.value.deadline) return
+      busy.value = true
+      try { await save({ ...state.value, deadline: null }) }
+      catch { warning.value = '无法保存确认状态，重启后可能再次提醒。' }
+      finally { busy.value = false }
     })
     if (state.value.deadline) await schedule(state.value.deadline)
   } catch {
@@ -61,10 +66,17 @@ async function change(n: number | null) {
   busy.value = true
   try {
     const next = n === null ? { ...state.value, deadline: null } : startReminder(state.value.recent, n)
-    await schedule(next.deadline)
+    const previous = state.value
+    await save(next)
+    try { await schedule(next.deadline) }
+    catch {
+      try { await save(previous) }
+      catch { warning.value = '提醒服务连接失败，请重启后核对已保存的提醒。'; return }
+      warning.value = '提醒服务连接失败，已恢复之前的记录。'
+      return
+    }
     if (n !== null) select(n)
-    save(next)
-  } catch { warning.value = '操作失败，请重试。' }
+  } catch { warning.value = '提醒保存失败，请检查本机数据和权限后重试。' }
   finally { busy.value = false }
 }
 </script>

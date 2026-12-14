@@ -34,6 +34,10 @@ fn verify(f: &File, dir: bool) -> io::Result<()> {
     Ok(())
 }
 fn directory(path: &Path, create: bool) -> io::Result<File> {
+    pin_directory(path, create, FILE_SHARE_READ)
+}
+
+pub(crate) fn pin_directory(path: &Path, create: bool, sharing: u32) -> io::Result<File> {
     if create {
         match fs::create_dir(path) {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
@@ -43,12 +47,12 @@ fn directory(path: &Path, create: bool) -> io::Result<File> {
     let f = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(sharing)
         .open(path)?;
     verify(&f, true)?;
     Ok(f)
 }
-fn leaf(path: &Path, access: u32, new: bool) -> io::Result<File> {
+pub(crate) fn leaf(path: &Path, access: u32, new: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .access_mode(access | FILE_READ_ATTRIBUTES)
         .write(new)
@@ -59,7 +63,7 @@ fn leaf(path: &Path, access: u32, new: bool) -> io::Result<File> {
     verify(&file, false)?;
     Ok(file)
 }
-fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+pub(crate) fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),

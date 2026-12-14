@@ -223,8 +223,8 @@ const autoUnlock = createAutoUnlock({
   valid: token => invoke<boolean>('auto_unlock_valid', { token }),
   finish: (token, message) => invoke<boolean>('auto_unlock_finish', { token, message }),
   marks: () => marks.value,
-  save: (next, message) => {
-    if (!restore(next, true)) return false
+  save: async (next, message, canCommit, current) => {
+    if (!await restore(next, true, canCommit) || !current()) return false
     lastCapture.value = message
     return true
   },
@@ -243,7 +243,7 @@ async function importScreen() {
       recipes = decodeCooking(await response.arrayBuffer())
     }
     const result = mergeScan(recognize(frame, atlas, items, recipes), marks.value)
-    if (result.changed && !restore(result.marks, true)) throw Error(warning.value || '手账保存失败')
+    if (result.changed && !await restore(result.marks, true)) throw Error(warning.value || '手账保存失败')
     lastCapture.value = result.message
   } catch (error) {
     const reason = typeof error === 'string' ? error : error instanceof Error ? error.message : ''

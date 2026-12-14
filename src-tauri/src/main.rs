@@ -4,6 +4,7 @@ mod codex;
 mod cooking;
 mod diagnostics;
 mod experience;
+mod journal;
 mod market;
 mod realtime;
 mod repeat;
@@ -179,6 +180,8 @@ fn main() {
             update::check_update,
             update::install_update,
             update::update_ready,
+            journal::read_record,
+            journal::write_record,
             toolbox_visible,
             open_website,
             hide_window,

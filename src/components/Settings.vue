@@ -10,7 +10,7 @@ import type { Marks } from '../backup'
 import { scopes } from '../catalog-core'
 import type { Preferences } from '../preferences'
 
-defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: (marks: Marks) => boolean; warning: string; native: boolean; pinned: boolean; busy: boolean; night: boolean; status: string; refreshing: boolean }>()
+defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: (marks: Marks, silent?: boolean) => Promise<boolean>; warning: string; native: boolean; pinned: boolean; busy: boolean; night: boolean; status: string; refreshing: boolean }>()
 const showVersion = ref(false)
 const prefs = defineModel<Preferences>({ required: true })
 const opacity = defineModel<number>('opacity', { required: true })

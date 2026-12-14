@@ -8,7 +8,7 @@ type UnlockIO = {
   valid: (token: number) => Promise<boolean>
   finish: (token: number, message: string) => Promise<boolean>
   marks: () => Marks
-  save: (marks: Marks, message: string) => boolean
+  save: (marks: Marks, message: string, canCommit: () => Promise<boolean>, current: () => boolean) => boolean | Promise<boolean>
 }
 
 // Keep only the previous popup's identity, never a captured frame or a stale journal snapshot.
@@ -60,7 +60,7 @@ export function createAutoUnlock(io: UnlockIO, now = () => performance.now()) {
       }
       if (!same) { previous = evidence; return }
       if (!await io.valid(token) || !current()) return
-      // Re-read after the final await, then merge and persist synchronously as for Alt+W.
+      // 排队保存时还需复核令牌，避免复用旧帧覆盖更新后的手账。
       const latest = io.marks()
       const level = latest[key] ?? 0
       if (level < initial || level >= value) {
@@ -68,7 +68,8 @@ export function createAutoUnlock(io: UnlockIO, now = () => performance.now()) {
         return
       }
       const result = mergeScan(scan, latest)
-      if (result.changed && io.save(result.marks, result.message)) {
+      const canCommit = async () => current() && await io.valid(token) && current()
+      if (result.changed && await io.save(result.marks, result.message, canCommit, current) && current()) {
         previous = { ...evidence, consumed: true }
         message = result.message
       }
