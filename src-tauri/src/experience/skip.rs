@@ -54,6 +54,9 @@ impl Tracker {
         self.retry = None;
         self.absent = None;
     }
+    pub(super) fn confirming(&self) -> bool {
+        self.previous.is_some() && self.sent != self.previous
+    }
     pub(super) fn observe(&mut self, prompt: Prompt, now: Instant) -> Option<Target> {
         let target = match prompt {
             Prompt::Conflict => {
@@ -62,7 +65,9 @@ impl Tracker {
             }
             Prompt::Absent => {
                 self.previous = None;
-                self.retry = None;
+                if self.absent.is_some() {
+                    self.retry = None;
+                }
                 if now.duration_since(*self.absent.get_or_insert(now)) >= ABSENCE {
                     self.sent = None;
                 }
@@ -76,7 +81,9 @@ impl Tracker {
             .replace(target)
             .is_some_and(|prev| prev.same(target))
         {
-            self.retry = None;
+            if self.sent.is_some_and(|sent| !sent.same(target)) {
+                self.retry = None;
+            }
             return None;
         }
         if let Some(anchor) = self.sent {
@@ -132,6 +139,25 @@ mod tests {
             assert_eq!(s.observe(Absent, at(2000)), None);
             assert_eq!(s.observe(prompt, at(2080)), None);
             assert_eq!(s.observe(prompt, at(2160)), Some(target));
+        }
+    }
+    #[test]
+    fn a_single_miss_needs_two_fresh_frames_and_preserves_one_retry() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for target in [Button(1218, 49), Feast] {
+            let mut s = Tracker::default();
+            let prompt = Visible(target);
+            assert_eq!(s.observe(prompt, at(0)), None);
+            assert_eq!(s.observe(prompt, at(32)), Some(target));
+            s.finish(target, Ok(()), at(40));
+            assert_eq!(s.observe(Absent, at(600)), None);
+            assert_eq!(s.observe(prompt, at(680)), None);
+            assert_eq!(s.observe(prompt, at(712)), Some(target));
+            s.finish(target, Ok(()), at(720));
+            for t in 10..60 {
+                assert_eq!(s.observe(prompt, at(t * 80)), None);
+            }
         }
     }
     #[test]

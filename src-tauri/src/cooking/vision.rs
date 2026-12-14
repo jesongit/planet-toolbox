@@ -383,25 +383,98 @@ impl Icon {
         normalized.is_finite() && normalized <= 0.20
     }
 }
+// The triangle and detached bar must have bright interiors and darker
+// outlines on three rows. Geometry only nominates a region for verification.
+fn icon_shape(frame: &[u8], x: usize, y: usize) -> bool {
+    let green = |dx: usize, dy: usize| frame[(y + dy) * STRIDE + (x + dx) * 4 + 1];
+    green(6, 10) >= 180
+        && green(17, 10) >= 180
+        && [6, 10, 14].into_iter().all(|dy| {
+            let bar = green(17, dy);
+            bar >= 160
+                && bar.saturating_sub(
+                    green(15, dy)
+                        .min(green(14, dy))
+                        .max(green(20, dy).min(green(21, dy))),
+                ) >= 12
+                && green(6, dy).saturating_sub(green(2, dy).min(green(0, dy))) >= 12
+        })
+}
+// Apply [1,2,1] along each axis and replicate the edges of this candidate.
+// Preserve the source stride for the existing masks. Never sample neighbouring UI.
+fn smooth_icon(frame: &[u8], at: Area, patch: &mut [u8]) {
+    for y in 0..at.h {
+        let top = y.saturating_sub(1);
+        let bottom = (y + 1).min(at.h - 1);
+        for x in 0..at.w {
+            let left = x.saturating_sub(1);
+            let right = (x + 1).min(at.w - 1);
+            for c in 0..3 {
+                let pixel = |row: usize, col: usize| {
+                    u16::from(frame[at.offset() + row * STRIDE + col * 4 + c])
+                };
+                let horizontal = |row| pixel(row, left) + 2 * pixel(row, x) + pixel(row, right);
+                patch[y * STRIDE + x * 4 + c] =
+                    ((horizontal(top) + 2 * horizontal(y) + horizontal(bottom) + 8) / 16) as u8;
+            }
+        }
+    }
+}
 impl Templates {
     fn skip(&self, frame: &[u8]) -> Option<Signal> {
-        let mut at = Area {
-            w: self.w,
-            h: self.h,
-            ..self.prompt
-        };
-        let mut best = -1.0;
-        let mut icon = &self.icons[0];
+        // Only use the coarse score to nominate local peaks. Nearby scale and
+        // phase fits describe one glyph. Distinct verified buttons are ambiguous.
+        let mut peaks: Vec<(f64, Area)> = Vec::new();
         for y in self.prompt.y..=self.prompt.y + self.prompt.h - self.h {
             for x in self.prompt.x..=self.prompt.x + self.prompt.w - self.w {
-                let score = icon.score(frame, y * STRIDE + x * 4);
-                if score > best {
-                    best = score;
-                    at.x = x;
-                    at.y = y;
+                let score = self.icons[0].score(frame, y * STRIDE + x * 4);
+                if score < 0.45 {
+                    continue;
+                }
+                let at = Area {
+                    x,
+                    y,
+                    w: self.w,
+                    h: self.h,
+                };
+                if let Some(peak) = peaks
+                    .iter_mut()
+                    .find(|(_, p)| p.x.abs_diff(x) <= 4 && p.y.abs_diff(y) <= 4)
+                {
+                    if score > peak.0 {
+                        *peak = (score, at);
+                    }
+                } else {
+                    peaks.push((score, at));
                 }
             }
         }
+        let mut found = None;
+        for (score, at) in peaks {
+            // Weak edges can produce many high correlations. Never stop the scan
+            // based on their count. Prune costly fallback checks by local shape.
+            if score < MATCH
+                && !(at.y.saturating_sub(3).max(self.prompt.y)
+                    ..=(at.y + 3).min(self.prompt.y + self.prompt.h - self.h))
+                    .any(|y| {
+                        (at.x.saturating_sub(3).max(self.prompt.x)
+                            ..=(at.x + 3).min(self.prompt.x + self.prompt.w - self.w))
+                            .any(|x| icon_shape(frame, x, y))
+                    })
+            {
+                continue;
+            }
+            if let Some(button) = self.verify_skip(frame, at, score) {
+                if found.is_some() {
+                    return Some(Signal::Conflict);
+                }
+                found = Some(button);
+            }
+        }
+        found
+    }
+    fn verify_skip(&self, frame: &[u8], at: Area, mut best: f64) -> Option<Signal> {
+        let mut icon = &self.icons[0];
         if best < MATCH {
             for variant in &self.icons[1..] {
                 let fit = variant.score(frame, at.offset());
@@ -412,7 +485,90 @@ impl Templates {
             }
         }
         let (x, y) = at.center();
-        (best >= MATCH && icon.pixels_match(frame, at.offset())).then_some(Signal::Skip(x, y))
+        if best >= MATCH {
+            return icon
+                .pixels_match(frame, at.offset())
+                .then_some(Signal::Skip(x, y));
+        }
+        // A nearby rendering size can put the bar just outside the nominal
+        // mask. Its peak only suggests where to look. Reproject the pixels to
+        // the original grid and verify the full mask, contrast and pixel error.
+        let mut patch = vec![0; self.h * STRIDE];
+        // Native rendering can have sharper edges than the antialiased asset.
+        // Compare a 3x3 binomial-filtered copy with the existing phase masks,
+        // but require the original pixels to agree in contrast and colour too.
+        if icon_shape(frame, at.x, at.y)
+            && icon.contrast(frame, at.offset())
+            && icon.pixels_match(frame, at.offset())
+        {
+            smooth_icon(frame, at, &mut patch);
+            if self.icons.iter().any(|v| {
+                v.score(&patch, 0) >= MATCH && v.contrast(&patch, 0) && v.pixels_match(&patch, 0)
+            }) {
+                return Some(Signal::Skip(x, y));
+            }
+        }
+        let mut strongest = MATCH;
+        let mut result = None;
+        for delta in [-1isize, 1, -2, 2] {
+            let (w, h) = (
+                self.w.checked_add_signed(delta)?,
+                self.h.checked_add_signed(delta)?,
+            );
+            for cy in (y - 2)..=(y + 2) {
+                for cx in (x - 2)..=(x + 2) {
+                    let (l, t) = (cx as usize - w / 2, cy as usize - h / 2);
+                    if l < self.prompt.x
+                        || t < self.prompt.y
+                        || l + w > self.prompt.x + self.prompt.w
+                        || t + h > self.prompt.y + self.prompt.h
+                        || !(1071..=1269).contains(&cx)
+                        || !(14..=84).contains(&cy)
+                    {
+                        continue;
+                    }
+                    self.resample_icon(frame, Area { x: l, y: t, w, h }, &mut patch);
+                    for variant in &self.icons {
+                        let score = variant.score(&patch, 0);
+                        if score >= strongest
+                            && variant.contrast(&patch, 0)
+                            && variant.pixels_match(&patch, 0)
+                        {
+                            strongest = score;
+                            result = Some(Signal::Skip(cx, cy));
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+    // Bilinear sampling at pixel centres, with read bounds confined to the
+    // candidate. Keep the native stride so all existing mask checks are reused.
+    fn resample_icon(&self, frame: &[u8], Area { x: l, y: t, w, h }: Area, patch: &mut [u8]) {
+        let axis = |i: usize, len: usize, n: usize| {
+            let p = ((2 * i + 1) * len * 128 / n)
+                .saturating_sub(128)
+                .min((len - 1) * 256);
+            (p / 256, p % 256)
+        };
+        for row in 0..self.h {
+            let (sy, dy) = axis(row, h, self.h);
+            for col in 0..self.w {
+                let (sx, dx) = axis(col, w, self.w);
+                let base = (t + sy) * STRIDE + (l + sx) * 4;
+                for c in 0..3 {
+                    let blend = |p: usize| {
+                        frame[p] as usize * (256 - dx)
+                            + frame[p + 4 * usize::from(dx != 0)] as usize * dx
+                    };
+                    patch[row * STRIDE + col * 4 + c] = ((blend(base + c) * (256 - dy)
+                        + blend(base + c + STRIDE * usize::from(dy != 0)) * dy
+                        + 32768)
+                        >> 16) as u8;
+                }
+            }
+        }
     }
 }
 
@@ -431,19 +587,8 @@ pub(crate) fn skip_prompt(frame: &[u8]) -> Option<Signal> {
     // The triangular head and the separated vertical bar both have a bright
     // core. Check their geometry cheaply before scanning every masked pixel.
     // This filter can only veto a frame, never authorize a click.
-    let potential = (t.prompt.y..=t.prompt.y + t.prompt.h - t.h).any(|y| {
-        (t.prompt.x..=t.prompt.x + t.prompt.w - t.w).any(|x| {
-            let green = |dx: usize, dy: usize| frame[(y + dy) * STRIDE + (x + dx) * 4 + 1];
-            green(6, 10) >= 180
-                && green(17, 10) >= 180
-                && [6, 10, 14].into_iter().all(|dy| {
-                    let bar = green(17, dy);
-                    bar >= 160
-                        && bar.saturating_sub(green(15, dy).max(green(20, dy))) >= 12
-                        && green(6, dy).saturating_sub(green(2, dy)) >= 12
-                })
-        })
-    });
+    let potential = (t.prompt.y..=t.prompt.y + t.prompt.h - t.h)
+        .any(|y| (t.prompt.x..=t.prompt.x + t.prompt.w - t.w).any(|x| icon_shape(frame, x, y)));
     let feast = feast::visible(frame);
     if !potential && !feast {
         return None;
@@ -784,6 +929,80 @@ mod tests {
         assert_eq!(skip_prompt(&[]), None);
         let disabled = Scaler::assists(1280, 720, false, false, false);
         assert_eq!(disabled.crop, Area(269, 78, 1280, 592));
+    }
+    #[test]
+    fn sharp_skip_needs_a_complete_glyph_even_among_weak_edges() {
+        // Render the lossless mask with hard edges instead of the baked-in
+        // antialiasing. No screen captures or absolute pixel samples required.
+        let t = templates();
+        let mut frame = scene(&[], 160);
+        let base = 39 * STRIDE + 1207 * 4;
+        for sample in &t.icons[0].samples {
+            let i = base + sample.offset;
+            let color = if sample.bgr[1] > 155 {
+                [228, 250, 255]
+            } else {
+                [58, 70, 82]
+            };
+            frame[i..i + 3].copy_from_slice(&color);
+        }
+        assert!(t.icons.iter().all(|v| v.score(&frame, base) < MATCH));
+        for y in 5..94 {
+            let row = y * STRIDE;
+            frame[row + 1060 * 4..row + 1200 * 4].fill(60);
+            frame[row + 1120 * 4..row + 1121 * 4].fill(50);
+        }
+        assert_eq!(detect(&frame), Skip(1218, 49));
+        assert_eq!(skip_prompt(&frame), Some(Skip(1218, 49)));
+        for (first, last) in [(0, 14), (14, 22), (0, 22)] {
+            let mut covered = frame.clone();
+            for y in 0..21 {
+                let row = base + y * STRIDE;
+                covered[row + first * 4..row + last * 4].fill(160);
+            }
+            assert_eq!(detect(&covered), Wait);
+            assert_eq!(skip_prompt(&covered), None);
+        }
+    }
+    #[test]
+    fn scaled_skip_is_unique_and_still_needs_both_parts_and_full_brightness() {
+        let src = scene(&[8], 35);
+        for w in [20, 21, 22, 23, 24] {
+            let h = w - 1;
+            let mut frame = scene(&[], 35);
+            for y in 0..h {
+                for x in 0..w {
+                    let a = (39 + (2 * y + 1) * 21 / (2 * h)) * STRIDE
+                        + (1207 + (2 * x + 1) * 22 / (2 * w)) * 4;
+                    let b = (39 + y) * STRIDE + (1207 + x) * 4;
+                    frame[b..b + 4].copy_from_slice(&src[a..a + 4]);
+                }
+            }
+            let actual = detect(&frame);
+            assert!(
+                matches!(actual, Skip(1216..=1220, 47..=51)),
+                "{w}: {actual:?}"
+            );
+            assert_eq!(skip_prompt(&frame), Some(actual));
+            let mut both = frame.clone();
+            for y in 39..60 {
+                let p = y * STRIDE + 1207 * 4;
+                both[p - 240..p - 240 + 88].copy_from_slice(&src[p..p + 88]);
+            }
+            assert_eq!(detect(&both), Conflict);
+            assert_eq!(skip_prompt(&both), Some(Conflict));
+            let mut dim = frame.clone();
+            for v in &mut dim {
+                *v /= 2;
+            }
+            assert_eq!(detect(&dim), Wait);
+            for y in 39..39 + h {
+                let p = y * STRIDE + 1207 * 4;
+                frame[p + (w - 7) * 4..p + w * 4].fill(35);
+            }
+            assert_eq!(detect(&frame), Wait);
+            assert_eq!(skip_prompt(&frame), None);
+        }
     }
     #[test]
     fn masked_skip_and_pixel_guard() {
