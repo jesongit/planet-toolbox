@@ -1,6 +1,7 @@
 use super::{copy_tree, invalid, retry, valid_item, Snapshot};
+#[cfg(any(not(windows), feature = "update-test"))]
+use std::fs;
 use std::{
-    fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };

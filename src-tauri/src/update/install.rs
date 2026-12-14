@@ -207,6 +207,17 @@ fn signal(value: &str) -> io::Result<()> {
 
 pub fn ready(app: &tauri::AppHandle, failed: bool) -> (bool, Option<String>) {
     if !WAITING.swap(false, Ordering::AcqRel) {
+        #[cfg(windows)]
+        if !failed {
+            // Retry interrupted cleanups, including successful snapshots left
+            // by older releases. Never block frontend startup on hashing.
+            let id = app.config().identifier.clone();
+            let _ = thread::Builder::new()
+                .name("update-cleanup".into())
+                .spawn(move || {
+                    prune_verified(&id);
+                });
+        }
         return (!failed, None);
     }
     let restored = ROLLED_BACK.swap(false, Ordering::AcqRel);
@@ -468,10 +479,30 @@ fn run_transaction(
         return Err(error);
     }
     fs::remove_file(&note).map_err(blocked)?;
-    if let Err(e) = backup.verified(id, &expected, target) {
-        eprintln!("更新已完成，旧备份清理未完成 {e}");
+    if let Err(e) = backup.verified(id, &expected) {
+        eprintln!("更新已完成，备份校验回执写入失败 {e}");
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn prune_verified(id: &str) {
+    let Some(local) = dirs::data_local_dir() else {
+        return;
+    };
+    let base = local.join(format!("{id}.updates"));
+    if !base.is_dir() {
+        return;
+    }
+    let Ok(_lock) = os::Lock::acquire(id) else {
+        return;
+    };
+    if recovery::check_pending(id).is_err() {
+        return;
+    }
+    if let Err(e) = os::current_image().and_then(|target| retention::prune(id, &base, &target)) {
+        eprintln!("更新备份清理未完成 {e}");
+    }
 }
 
 // Never accept a deletion path from IPC or the command line. Verify the real OS
@@ -501,6 +532,9 @@ fn clean_worker(parent: os::Parent, id: &str, restored: bool) -> io::Result<()> 
     valid_item(&reference)?;
     let hash = digest(&mut exclusive(&reference)?)?.finalize();
     parent.wait(120_000)?;
+    if !restored {
+        prune_verified(id);
+    }
     let stage = os::stage(&parent.exe)?;
     valid_item(&parent.exe)?;
     if digest(&mut exclusive(&parent.exe)?)?.finalize() == hash {
@@ -816,7 +850,7 @@ mod tests {
         let success = |id: &str| {
             let backup = fixture(root);
             let fingerprint = retention::fingerprint(id, &backup.root).unwrap();
-            backup.verified(id, &fingerprint, &target).unwrap();
+            backup.verified(id, &fingerprint).unwrap();
             backup.root
         };
         let unrelated = success("other");
@@ -828,8 +862,14 @@ mod tests {
         fs::hard_link(linked.join("local/state"), &outside).unwrap();
         let old = success("app");
         let current = success("app");
-        assert!(!old.exists());
-        for dir in [unrelated, failed, changed, linked, current] {
+        let inside = success("app");
+        let base = root.join("backups");
+        retention::prune("app", &base, &inside.join("previous.exe")).unwrap();
+        assert!(!old.exists() && !current.exists());
+        assert!(inside.join("previous.exe").is_file());
+        retention::prune("app", &base, &target).unwrap();
+        assert!(!inside.exists());
+        for dir in [unrelated, failed, changed, linked] {
             assert!(dir.join("previous.exe").is_file());
         }
         assert_eq!(fs::read(outside).unwrap(), b"before");
@@ -843,7 +883,7 @@ mod tests {
         let target = root.join("original.exe");
         let old = fixture(root);
         let receipt = retention::fingerprint("app", &old.root).unwrap();
-        old.verified("app", &receipt, &target).unwrap();
+        old.verified("app", &receipt).unwrap();
         // A junction needs no symlink privilege. Its content exactly matches the
         // displaced snapshot, so digest comparison alone cannot protect it.
         fs::rename(old.root.join("local"), root.join("outside")).unwrap();
@@ -856,7 +896,9 @@ mod tests {
         assert!(retention::fingerprint("app", &old.root).is_err());
         let current = fixture(root);
         let receipt = retention::fingerprint("app", &current.root).unwrap();
-        current.verified("app", &receipt, &target).unwrap();
+        current.verified("app", &receipt).unwrap();
+        retention::prune("app", &root.join("backups"), &target).unwrap();
+        assert!(!current.root.exists());
         assert!(old.root.join("previous.exe").exists());
         assert_eq!(fs::read(root.join("outside/state")).unwrap(), b"before");
     }

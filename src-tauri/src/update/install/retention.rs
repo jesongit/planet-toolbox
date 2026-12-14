@@ -116,9 +116,8 @@ fn eligible(id: &str, root: &Path, target: &Path) -> io::Result<bool> {
 }
 
 impl Snapshot {
-    // Called only after the new frontend acknowledges journal readback. The
-    // current snapshot is always retained, independent of system clock order.
-    pub(super) fn verified(&self, id: &str, expected: &str, target: &Path) -> io::Result<()> {
+    // Publish a receipt only after the new frontend acknowledges data readback.
+    pub(super) fn verified(&self, id: &str, expected: &str) -> io::Result<()> {
         let base = self.root.parent().ok_or_else(|| invalid("无效备份路径"))?;
         valid_item(base)?;
         if fingerprint(id, &self.root)? != expected {
@@ -126,15 +125,26 @@ impl Snapshot {
         }
         let mut receipt = fs::File::create_new(self.root.join(RECEIPT))?;
         receipt.write_all(expected.as_bytes())?;
-        receipt.sync_all()?;
-        let target = target.canonicalize()?;
-        for entry in fs::read_dir(base)? {
-            let path = entry?.path();
-            if path != self.root && eligible(id, &path, &target).unwrap_or(false) {
-                // std's Windows implementation removes directories without following links.
-                fs::remove_dir_all(path)?;
+        receipt.sync_all()
+    }
+}
+
+// The new application needs previous.exe to authenticate the helper. Wait for
+// the helper to exit and release its pinned handle before removing any snapshot.
+pub(super) fn prune(id: &str, base: &Path, target: &Path) -> io::Result<()> {
+    if !valid_item(base)?.is_dir() {
+        return Err(invalid("无效备份路径"));
+    }
+    let target = target.canonicalize()?;
+    let mut first_error = None;
+    for entry in fs::read_dir(base)? {
+        let path = entry?.path();
+        if eligible(id, &path, &target).unwrap_or(false) {
+            // Windows remove_dir_all does not follow directory links.
+            if let Err(e) = fs::remove_dir_all(path) {
+                first_error.get_or_insert(e);
             }
         }
-        Ok(())
     }
+    first_error.map_or(Ok(()), Err)
 }
