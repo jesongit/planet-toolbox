@@ -332,6 +332,7 @@ async fn prepare(app: &AppHandle, requested: &str) -> Result<()> {
         .map_err(|e| e.to_string())?;
     fs::write(stage.path().join("update.json"), raw).map_err(|e| e.to_string())?;
     download(&client, app, &r, &stage.path().join("download.bin")).await?;
+    progress(app, "preparing", r.size, r.size);
     tauri::async_runtime::spawn_blocking(move || install::handoff(stage))
         .await
         .map_err(|e| e.to_string())??;
@@ -354,7 +355,14 @@ pub async fn install_update(app: AppHandle, version: String) -> Result<()> {
 
 #[tauri::command]
 pub fn update_ready(app: AppHandle, failed: Option<bool>) -> Option<String> {
-    install::ready(&app, failed.unwrap_or(false))
+    static STARTUP: std::sync::Once = std::sync::Once::new();
+    let mut recovery = None;
+    STARTUP.call_once(|| {
+        let (ready, message) = install::ready(&app, failed.unwrap_or(false));
+        recovery = message;
+        crate::tool_startup::initialize(&app, ready);
+    });
+    recovery
 }
 
 #[cfg(test)]

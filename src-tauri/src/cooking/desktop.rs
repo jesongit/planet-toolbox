@@ -45,7 +45,7 @@ fn interval(stage: Stage) -> Duration {
     Duration::from_millis(match stage {
         Stage::Menu => 200,
         Stage::Animation => 40,
-        Stage::Result | Stage::AfterFeast(_) => 80,
+        Stage::Result | Stage::AfterFeast => 80,
         Stage::Return => 125,
     })
 }
@@ -260,10 +260,11 @@ impl Game {
         &self,
         control: &Control,
         assists: &crate::experience::Control,
-        rounds: u8,
+        rounds: u16,
         confirm_quality: bool,
+        continue_on_ingredient_change: bool,
     ) -> Outcome {
-        let mut session = Session::new(rounds, confirm_quality);
+        let mut session = Session::new(rounds, confirm_quality, continue_on_ingredient_change);
         {
             let mut job = control.0.lock().unwrap();
             job.status.message = session.message().into();
@@ -339,10 +340,20 @@ impl Game {
             let now = Instant::now();
             fresh(now, frame.captured, deadline)?;
             let action = session.try_step(&frame.bgra, signal, now, |x, y| {
-                self.click(control, x, y, frame.captured, deadline, feature, || {
+                let attempt = self.click(control, x, y, frame.captured, deadline, feature, || {
                     !signal.is_skip()
                         || (skip_token.is_some() && assists.cooking_skip() == skip_token)
-                })
+                });
+                if let (true, Some(token)) = (signal.is_skip(), skip_token) {
+                    match attempt {
+                        Ok(false) => assists.skip_failed(token, "请松开按键和鼠标，并保持光标稳定"),
+                        Err(error) if error != "已手动停止" => {
+                            assists.skip_failed(token, error)
+                        }
+                        _ => (),
+                    }
+                }
+                attempt
             });
             if let Some(feature) = feature {
                 match action {
@@ -376,8 +387,9 @@ fn shortcut_held(is_down: impl Fn(u16) -> bool) -> bool {
 pub(super) fn run(
     control: &Control,
     assists: &crate::experience::Control,
-    rounds: u8,
+    rounds: u16,
     confirm_quality: bool,
+    continue_on_ingredient_change: bool,
     id: usize,
     pid: u32,
 ) -> Outcome {
@@ -398,7 +410,13 @@ pub(super) fn run(
         return Err(LOST);
     }
     let game = Game::bind(id, pid)?;
-    game.cook(control, assists, rounds, confirm_quality)
+    game.cook(
+        control,
+        assists,
+        rounds,
+        confirm_quality,
+        continue_on_ingredient_change,
+    )
 }
 
 #[cfg(test)]
@@ -463,7 +481,7 @@ mod tests {
             (Stage::Result, 80),
             (Stage::Return, 125),
         ] {
-            let mut session = Session::new(1, false);
+            let mut session = Session::new(1, false, false);
             session.stage = stage;
             schedule.advance(&session, now, now);
             assert_eq!(schedule.due, now + Duration::from_millis(ms));
@@ -478,7 +496,7 @@ mod tests {
         assert!(s.accept(1, at(1), at(10)));
         assert!(!s.accept(1, at(2), at(10)));
         assert!(!s.accept(2, at(1), at(10)));
-        let mut session = Session::new(1, false);
+        let mut session = Session::new(1, false, false);
         session.stage = Stage::Return;
         session.previous = vision::Signal::Reward(640, 680);
         s.sent(&mut session, at(20));

@@ -13,7 +13,13 @@ export const features = [
 
 type Feature = typeof features[number][0]
 type Options = Record<Feature, boolean>
-type Status = Options & { message: string }
+type Status = Options & {
+  message: string
+  skipError?: string | null
+  settingsReady?: boolean
+  restored?: boolean
+  persistenceError?: string | null
+}
 type NativeStatus = Omit<Status, 'shell' | 'skip'> & { shell?: boolean; skip?: boolean }
 type Request = (command: 'experience_status' | 'experience_configure', options?: Options) => Promise<NativeStatus>
 
@@ -37,7 +43,7 @@ export function useExperience(request: Request) {
       const result = await request('experience_status')
       if (at !== revision) return
       state.value = normalize(result)
-      ready.value = true
+      ready.value = result.settingsReady !== false
       warning.value = ''
     } catch {
       if (at !== revision) return
@@ -56,6 +62,7 @@ export function useExperience(request: Request) {
     next[key] = !next[key]
     try {
       state.value = normalize(await request('experience_configure', next))
+      ready.value = state.value.settingsReady !== false
       warning.value = ''
     } catch (reason) {
       // A failed reply does not guarantee the native configuration was unchanged.

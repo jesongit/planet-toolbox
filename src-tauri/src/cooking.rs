@@ -6,6 +6,8 @@ use crate::{
     codex::win,
     diagnostics::{self as diag, Feature, Reason},
     repeat::Repeat,
+    tool_settings::{self, Cooking},
+    tool_startup::Persistence,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -32,8 +34,11 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    #[serde(flatten)]
+    persistence: Persistence,
     confirm_quality: bool,
-    rounds: u8,
+    continue_on_ingredient_change: bool,
+    rounds: u16,
     ready: bool,
     phase: Phase,
     done: u64,
@@ -42,8 +47,10 @@ pub struct Status {
 impl Default for Status {
     fn default() -> Self {
         Self {
+            persistence: Persistence::default(),
             rounds: 1,
             confirm_quality: false,
+            continue_on_ingredient_change: false,
             ready: false,
             phase: Phase::Idle,
             done: 0,
@@ -58,18 +65,24 @@ struct Job {
     finished: Option<Instant>,
 }
 impl Job {
-    fn configure(&mut self, rounds: u8, confirm_quality: bool) -> Result<Status, &'static str> {
-        if rounds > 5 {
-            return Err("请选择 1 至 5 轮或不限");
+    fn configure(
+        &mut self,
+        rounds: u16,
+        confirm_quality: bool,
+        continue_on_ingredient_change: Option<bool>,
+    ) -> Result<Status, &'static str> {
+        if rounds > tool_settings::MAX_ROUNDS {
+            return Err("请输入 0 至 999 的整数，0 表示无限");
         }
         if self.status.phase == Phase::Running {
             return Err("烹饪中无法修改设置");
         }
         self.status.rounds = rounds;
         self.status.confirm_quality = confirm_quality;
+        self.status.continue_on_ingredient_change = continue_on_ingredient_change.unwrap_or(false);
         Ok(self.status.clone())
     }
-    fn begin(&mut self) -> Option<(u8, bool)> {
+    fn begin(&mut self) -> Option<(u16, bool, bool)> {
         if self.input_fault
             || !self.status.ready
             || self.status.phase == Phase::Running
@@ -82,7 +95,11 @@ impl Job {
         self.status.phase = Phase::Running;
         self.status.done = 0;
         self.status.message.clear();
-        Some((self.status.rounds, self.status.confirm_quality))
+        Some((
+            self.status.rounds,
+            self.status.confirm_quality,
+            self.status.continue_on_ingredient_change,
+        ))
     }
 }
 #[derive(Default)]
@@ -92,6 +109,15 @@ impl Control {
         let mut job = Job::default();
         job.status.ready = ready;
         Self(Mutex::new(job))
+    }
+    pub(crate) fn restore(&self, persistence: Persistence, settings: Option<Cooking>) {
+        let mut job = self.0.lock().unwrap();
+        if let Some(value) = settings {
+            job.status.rounds = value.rounds;
+            job.status.confirm_quality = value.confirm_quality;
+            job.status.continue_on_ingredient_change = value.continue_on_ingredient_change;
+        }
+        job.status.persistence = persistence;
     }
     fn stop_if_running(&self, stop: impl FnOnce()) -> bool {
         let job = self.0.lock().unwrap();
@@ -108,11 +134,26 @@ pub fn cooking_status(state: State<'_, Control>) -> Status {
 }
 #[tauri::command]
 pub fn cooking_configure(
+    app: AppHandle,
     state: State<'_, Control>,
-    rounds: u8,
+    rounds: u16,
     confirm_quality: bool,
+    continue_on_ingredient_change: Option<bool>,
 ) -> Result<Status, &'static str> {
-    state.0.lock().unwrap().configure(rounds, confirm_quality)
+    let mut job = state.0.lock().unwrap();
+    if !job.status.persistence.settings_ready {
+        return Err("工具设置尚未就绪");
+    }
+    let status = job.configure(rounds, confirm_quality, continue_on_ingredient_change)?;
+    let settings = Cooking {
+        rounds,
+        confirm_quality,
+        continue_on_ingredient_change: status.continue_on_ingredient_change,
+    };
+    job.status
+        .persistence
+        .saved(tool_settings::save_cooking(&app, settings));
+    Ok(job.status.clone())
 }
 pub fn stop_running(app: &AppHandle) -> bool {
     app.try_state::<Control>()
@@ -166,6 +207,9 @@ fn start(app: AppHandle, id: usize, pid: u32) {
     let state = app.state::<Control>();
     let settings = {
         let mut job = state.0.lock().unwrap();
+        if !job.status.persistence.settings_ready {
+            return;
+        }
         if job.input_fault {
             drop(job);
             win::notice("自动输入已停用\n请手动按下再松开左键并重启工具箱", 5500);
@@ -178,7 +222,7 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         }
         settings
     };
-    let Some((rounds, confirm_quality)) = settings else {
+    let Some((rounds, confirm_quality, continue_on_ingredient_change)) = settings else {
         return;
     };
     diag::enabled(Feature::Cooking, true);
@@ -209,6 +253,7 @@ fn start(app: AppHandle, id: usize, pid: u32) {
                 &handle.state::<std::sync::Arc<crate::experience::Control>>(),
                 rounds,
                 confirm_quality,
+                continue_on_ingredient_change,
                 id,
                 pid,
             )
@@ -300,18 +345,20 @@ enum Stage {
     Menu,
     Animation,
     Result,
-    AfterFeast(Option<Instant>),
+    AfterFeast,
     Return,
 }
 struct Session {
     confirm_quality: bool,
+    continue_on_ingredient_change: bool,
     confirmed: bool,
-    rounds: u8,
+    rounds: u16,
     done: u64,
     stage: Stage,
     previous: Signal,
     repeating: Option<Signal>,
     skip_token: Option<u64>,
+    skip_retry: Option<(Signal, Instant)>,
     pace: Repeat,
     ingredients: Vec<u8>,
     deadline: Instant,
@@ -323,16 +370,18 @@ enum Action {
     Complete,
 }
 impl Session {
-    fn new(rounds: u8, confirm_quality: bool) -> Self {
+    fn new(rounds: u16, confirm_quality: bool, continue_on_ingredient_change: bool) -> Self {
         Self {
             rounds,
             confirm_quality,
+            continue_on_ingredient_change,
             confirmed: false,
             done: 0,
             stage: Stage::Menu,
             previous: Signal::Wait,
             repeating: None,
             skip_token: None,
+            skip_retry: None,
             pace: Repeat::default(),
             ingredients: vec![],
             deadline: Instant::now() + STEP_TIMEOUT,
@@ -343,24 +392,33 @@ impl Session {
             Stage::Menu => "等待识别开火按钮",
             Stage::Animation => "已识别开火，等待播放结束或领奖",
             Stage::Result => "等待展示或领奖",
-            Stage::AfterFeast(_) => "已跳过奇迹盛宴，等待领奖",
+            Stage::AfterFeast => "已尝试跳过奇迹盛宴，等待领奖",
             Stage::Return => "已识别领奖，等待返回菜单",
         }
     }
     // The session progresses exactly once for a first click. Only a successfully
     // sent action can authorize a repeat, and only while every fresh frame agrees.
     fn sent(&mut self, now: Instant) {
-        // The showcase has no button. Never send it at the button repeat rate.
-        if self.previous != Signal::Feast {
+        // Both kinds of skip share one delayed retry. Unlike other buttons,
+        // never repeat at the short-press rate or move the original anchor.
+        if self.previous.is_skip() {
+            let retried = self
+                .skip_retry
+                .take()
+                .is_some_and(|(anchor, _)| Self::same_target(anchor, self.previous));
+            if !retried {
+                self.skip_retry = Some((self.previous, now + Duration::from_millis(600)));
+            }
+        } else {
             self.repeating.get_or_insert(self.previous);
-        } else if let Stage::AfterFeast(Some(_)) = self.stage {
-            self.stage = Stage::AfterFeast(Some(now + Duration::from_millis(600)));
+            self.skip_retry = None;
         }
         self.pace.sent(now);
     }
     fn same_target(anchor: Signal, current: Signal) -> bool {
         use Signal::*;
         match (anchor, current) {
+            (Feast, Feast) => true,
             (Start(x, y), Start(a, b))
             | (Confirm(x, y), Confirm(a, b))
             | (Skip(x, y), Skip(a, b))
@@ -370,24 +428,22 @@ impl Session {
     }
     // A toggle revokes all prior skip evidence, even across a rapid off/on.
     fn set_skip(&mut self, token: Option<u64>) {
-        if self.skip_token != token && self.previous.is_skip() {
+        if self.skip_token != token && (self.previous.is_skip() || self.skip_retry.is_some()) {
             self.interrupt();
         }
         self.skip_token = token;
     }
-    fn cancel_feast_retry(&mut self) {
-        if matches!(self.stage, Stage::AfterFeast(_)) {
-            self.stage = Stage::AfterFeast(None);
-        }
-    }
     fn interrupt(&mut self) {
-        self.cancel_feast_retry();
+        self.skip_retry = None;
         self.previous = Signal::Wait;
         self.repeating = None;
     }
     fn check_ingredients(&mut self, frame: &[u8]) -> Result<(), &'static str> {
         if frame.len() != 1280 * 720 * 4 {
             return Err("食材画面不完整");
+        }
+        if self.continue_on_ingredient_change {
+            return Ok(());
         }
         // Same 110 × 425 region and per-channel difference test as cooking_demo.py.
         let panel = frame
@@ -426,7 +482,7 @@ impl Session {
         if let Action::Click(x, y) = action {
             if !click(x, y)? {
                 (self.stage, self.done, self.confirmed, self.deadline) = before;
-                self.cancel_feast_retry();
+                self.skip_retry = None;
                 self.previous = Signal::Wait;
                 return Ok(Action::Wait);
             }
@@ -441,10 +497,16 @@ impl Session {
             self.interrupt();
             return Ok(Action::Wait);
         }
-        if signal != Signal::Feast {
-            self.cancel_feast_retry();
+        // A single unrecognized frame discards confirmation, not the retry
+        // budget. Conflicts, longer absences and displaced targets disarm it.
+        if self.skip_retry.is_some_and(|(anchor, _)| {
+            !Self::same_target(anchor, signal)
+                && !(signal == Signal::Wait && Self::same_target(anchor, self.previous))
+        }) {
+            self.skip_retry = None;
         }
-        let stable = self.previous == signal;
+        let stable = self.previous == signal
+            || (signal.is_skip() && Self::same_target(self.previous, signal));
         self.previous = signal;
         if self
             .repeating
@@ -463,7 +525,7 @@ impl Session {
             }
             Signal::Missing => return Err("食材不足或出现探索按钮"),
             Signal::Conflict => return Err("画面信号冲突，已停止"),
-            Signal::Start(..) if matches!(self.stage, Stage::Result | Stage::AfterFeast(_)) => {
+            Signal::Start(..) if matches!(self.stage, Stage::Result | Stage::AfterFeast) => {
                 return Err("已返回菜单，未确认领奖")
             }
             _ => (),
@@ -496,20 +558,26 @@ impl Session {
                 self.confirmed = true;
                 (x, y)
             }
-            Signal::Skip(x, y) if self.stage == Stage::Animation => {
-                self.stage = Stage::Result;
-                (x, y)
-            }
-            Signal::Feast if stable => {
-                match self.stage {
-                    Stage::Animation | Stage::Result => self.stage = Stage::AfterFeast(Some(now)),
-                    Stage::AfterFeast(Some(retry)) if now >= retry => {
-                        self.stage = Stage::AfterFeast(None);
-                        return Ok(Action::Click(vision::FEAST_X, vision::FEAST_Y));
+            Signal::Skip(..) | Signal::Feast if stable => {
+                let (x, y) = match signal {
+                    Signal::Skip(x, y) => (x, y),
+                    _ => (vision::FEAST_X, vision::FEAST_Y),
+                };
+                match (signal, self.stage) {
+                    (Signal::Skip(..), Stage::Animation) => self.stage = Stage::Result,
+                    (Signal::Feast, Stage::Animation | Stage::Result) => {
+                        self.stage = Stage::AfterFeast
+                    }
+                    (Signal::Skip(..), Stage::Result) | (Signal::Feast, Stage::AfterFeast)
+                        if self.skip_retry.is_some_and(|(anchor, due)| {
+                            now >= due && Self::same_target(anchor, signal)
+                        }) =>
+                    {
+                        return Ok(Action::Click(x, y))
                     }
                     _ => return Ok(Action::Wait),
                 }
-                (vision::FEAST_X, vision::FEAST_Y)
+                (x, y)
             }
             Signal::Start(x, y) if stable && matches!(self.stage, Stage::Menu | Stage::Return) => {
                 if self.stage == Stage::Return {
@@ -527,7 +595,7 @@ impl Session {
                 if stable
                     && matches!(
                         self.stage,
-                        Stage::Animation | Stage::Result | Stage::AfterFeast(_)
+                        Stage::Animation | Stage::Result | Stage::AfterFeast
                     ) =>
             {
                 self.stage = Stage::Return;
@@ -556,7 +624,7 @@ mod tests {
             (Stage::Animation, SKIP),
             (Stage::Result, REWARD),
         ] {
-            let mut session = Session::new(2, true);
+            let mut session = Session::new(2, true, false);
             session.set_skip(Some(1));
             session.stage = stage;
             session.previous = signal;
@@ -575,7 +643,7 @@ mod tests {
                 ),
                 (stage, 0, false, deadline)
             );
-            if signal != SKIP {
+            {
                 assert_eq!(
                     session.try_step(&frame, signal, now, |_, _| panic!()),
                     Ok(Action::Wait)
@@ -594,11 +662,11 @@ mod tests {
         ms: u64,
     }
     impl Script {
-        fn new(rounds: u8, confirm: bool) -> Self {
+        fn new(rounds: u16, confirm: bool) -> Self {
             let start = Instant::now();
             Self {
                 session: {
-                    let mut s = Session::new(rounds, confirm);
+                    let mut s = Session::new(rounds, confirm, false);
                     s.set_skip(Some(1));
                     s
                 },
@@ -622,7 +690,7 @@ mod tests {
     const PROMPT: Signal = Confirm(753, 588);
     fn burst(frame: &[u8], target: Signal) -> Script {
         let mut script = Script::new(1, true);
-        for signal in [START, START, PROMPT, PROMPT, SKIP, REWARD, REWARD] {
+        for signal in [START, START, PROMPT, PROMPT, SKIP, SKIP, REWARD, REWARD] {
             let action = script.step(frame, signal).unwrap();
             if target == signal && matches!(action, Action::Click(..)) {
                 return script;
@@ -700,7 +768,7 @@ mod tests {
         }
     }
     #[test]
-    fn feast_interruption_disarms_retry_and_deferred_click_consumes_nothing() {
+    fn feast_interruption_disarms_retry_but_one_miss_allows_reconfirmation() {
         let frame = vec![0; 1280 * 720 * 4];
         for stop in [START, Quality, PROMPT, Conflict, Missing] {
             let mut s = burst(&frame, SKIP);
@@ -721,15 +789,46 @@ mod tests {
                 assert_eq!(s.step(&frame, Wait), Ok(Action::Wait));
             }
             assert_eq!(s.at(&frame, Feast, s.ms + 700), Ok(Action::Wait));
-            assert_eq!(s.step(&frame, Feast), Ok(Action::Wait));
+            assert_eq!(
+                s.step(&frame, Feast),
+                if stop == START {
+                    Ok(Action::Wait)
+                } else {
+                    Ok(Action::Click(600, 660))
+                }
+            );
             assert!(s.step(&frame, stop).is_err());
             assert_eq!(s.session.done, 0);
         }
     }
     #[test]
+    fn skip_rechecks_after_one_miss_without_repeating_or_extending_deadline() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for pause in [Wait, Skip(1221, 49), SKIP] {
+            let mut s = burst(&frame, START);
+            assert_eq!(s.step(&frame, SKIP), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, Skip(1219, 49)), Ok(Action::Click(1219, 49)));
+            let t = s.ms;
+            let deadline = s.session.deadline;
+            assert_eq!(s.at(&frame, pause, t + 570), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, SKIP, t + 599), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, SKIP, t + 600), Ok(Action::Click(1218, 49)));
+            for i in 1..=50 {
+                assert_eq!(s.at(&frame, SKIP, t + 600 + i * 80), Ok(Action::Wait));
+            }
+            assert_eq!(s.session.deadline, deadline);
+        }
+        for signal in [Wait, Skip(1221, 49)] {
+            let mut s = burst(&frame, SKIP);
+            for v in [signal, signal, SKIP, SKIP, SKIP] {
+                assert_eq!(s.at(&frame, v, s.ms + 650), Ok(Action::Wait));
+            }
+        }
+    }
+    #[test]
     fn cadence_never_extends_the_step_deadline_or_advances_a_round() {
         let frame = vec![0; 1280 * 720 * 4];
-        for target in [START, PROMPT, SKIP, REWARD] {
+        for target in [START, PROMPT, REWARD] {
             let mut s = burst(&frame, target);
             let first = s.ms;
             let phase = s.session.stage;
@@ -757,11 +856,10 @@ mod tests {
     #[test]
     fn repeats_follow_fresh_centres_but_never_walk_the_anchor() {
         let frame = vec![0; 1280 * 720 * 4];
-        let buttons: [fn(i32, i32) -> Signal; 4] = [Start, Confirm, Skip, Reward];
-        for (button, (x, y)) in
-            buttons
-                .into_iter()
-                .zip([(1150, 660), (753, 588), (1218, 49), (640, 680)])
+        let buttons: [fn(i32, i32) -> Signal; 3] = [Start, Confirm, Reward];
+        for (button, (x, y)) in buttons
+            .into_iter()
+            .zip([(1150, 660), (753, 588), (640, 680)])
         {
             let target = button(x, y);
             for other in buttons {
@@ -824,6 +922,7 @@ mod tests {
         assert_eq!(s.session.stage, Stage::Animation);
         assert_eq!(s.at(&frame, Wait, t + 50), Ok(Action::Wait));
         assert_eq!(s.at(&frame, START, t + 100), Ok(Action::Wait));
+        assert_eq!(s.at(&frame, SKIP, t + 105), Ok(Action::Wait));
         assert_eq!(s.at(&frame, SKIP, t + 110), Ok(Action::Click(1218, 49)));
         assert_eq!(s.at(&frame, REWARD, t + 120), Ok(Action::Wait));
         assert_eq!(s.at(&frame, REWARD, t + 140), Ok(Action::Wait));
@@ -853,7 +952,6 @@ mod tests {
                 Action::Click(1150, 660),
                 Action::Click(1150, 660),
                 Action::Click(1218, 49),
-                Action::Click(1218, 49),
                 Action::Click(640, 680),
                 Action::Click(640, 680),
                 Action::Click(1150, 660),
@@ -882,6 +980,81 @@ mod tests {
         assert!(session.step(&frame, START).is_err());
     }
     #[test]
+    fn restored_preferences_never_start_a_job_or_change_hotkey_availability() {
+        for available in [true, false] {
+            let control = Control::new(available);
+            let mut ready = Persistence::default();
+            ready.settings_ready = true;
+            control.restore(
+                ready,
+                Some(Cooking {
+                    rounds: 0,
+                    confirm_quality: true,
+                    continue_on_ingredient_change: true,
+                }),
+            );
+            let job = control.0.lock().unwrap();
+            let json = serde_json::to_value(&job.status).unwrap();
+            assert_eq!(json["rounds"], 0);
+            assert_eq!(json["confirmQuality"], true);
+            assert_eq!(json["continueOnIngredientChange"], true);
+            assert_eq!(json["settingsReady"], true);
+            assert_eq!(json["ready"], available);
+            assert_eq!(json["phase"], "idle");
+            assert_eq!(json["done"], 0);
+            assert!(job.finished.is_none());
+        }
+    }
+    #[test]
+    fn ingredient_change_only_bypasses_panel_differences() {
+        let frame = vec![0; 1280 * 720 * 4];
+        let mut changed = frame.clone();
+        changed[155 * 1280 * 4..210 * 1280 * 4].fill(255);
+        for confirm in [false, true] {
+            let mut s = Script::new(2, confirm);
+            s.session = Session::new(2, confirm, true);
+            assert_eq!(s.step(&frame, START), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, START), Ok(Action::Click(1150, 660)));
+            assert_eq!(s.step(&changed, START), Ok(Action::Click(1150, 660)));
+            for signal in [REWARD, REWARD, START] {
+                s.step(&changed, signal).unwrap();
+            }
+            assert_eq!(s.step(&changed, START), Ok(Action::Click(1150, 660)));
+            assert_eq!(s.session.done, 1);
+            if confirm {
+                assert_eq!(s.step(&changed, PROMPT), Ok(Action::Wait));
+                assert_eq!(s.step(&changed, PROMPT), Ok(Action::Click(753, 588)));
+            } else {
+                assert!(s.step(&changed, PROMPT).unwrap_err().contains("高品质"));
+            }
+        }
+        for signal in [Missing, Conflict, Quality] {
+            let mut s = Session::new(1, false, true);
+            assert!(s.step(&frame, signal, Instant::now()).is_err());
+        }
+        let mut s = Session::new(1, false, true);
+        s.previous = START;
+        assert_eq!(s.step(&[], START, Instant::now()), Err("食材画面不完整"));
+        s.repeating = Some(START);
+        assert_eq!(s.step(&[], START, Instant::now()), Err("食材画面不完整"));
+    }
+    #[test]
+    fn ingredient_setting_is_opt_in_and_locked_while_running() {
+        let mut job = Job::default();
+        job.status.ready = true;
+        assert!(!job.status.continue_on_ingredient_change);
+        let status = job.configure(2, false, Some(true)).unwrap();
+        assert!(status.continue_on_ingredient_change && !status.confirm_quality);
+        assert_eq!(job.begin(), Some((2, false, true)));
+        assert!(job.configure(1, true, Some(false)).is_err());
+        job.status.phase = Phase::Finished;
+        assert_eq!(job.begin(), Some((2, false, true)));
+        job.status.phase = Phase::Finished;
+        let legacy = job.configure(3, true, None).unwrap();
+        assert!(!legacy.continue_on_ingredient_change && legacy.confirm_quality);
+        assert_eq!(job.begin(), Some((3, true, false)));
+    }
+    #[test]
     fn second_alt_e_cancels_only_the_active_job_without_exiting() {
         let control = Control::new(true);
         assert!(!control.stop_if_running(|| panic!()));
@@ -898,7 +1071,7 @@ mod tests {
         for ready in [false, true] {
             let control = Control::new(ready);
             let mut job = control.0.lock().unwrap();
-            assert_eq!(job.configure(2, false).unwrap().ready, ready);
+            assert_eq!(job.configure(2, false, None).unwrap().ready, ready);
             assert_eq!(job.begin().is_some(), ready);
             assert!(job.begin().is_none());
         }
@@ -910,14 +1083,16 @@ mod tests {
         job.status.ready = true;
         assert_eq!(job.status.rounds, 1);
         assert!(!job.status.confirm_quality);
-        assert!(job.configure(0, true).unwrap().confirm_quality);
-        for rounds in [6, 255] {
-            assert!(job.configure(rounds, false).is_err())
+        assert!(job.configure(0, true, None).unwrap().confirm_quality);
+        for rounds in [1000, u16::MAX] {
+            assert!(job.configure(rounds, false, None).is_err())
         }
-        assert!(job.configure(5, false).is_ok());
-        assert_eq!(job.begin(), Some((5, false)));
+        for rounds in [1, 5, 6, 255, 256, 999] {
+            assert_eq!(job.configure(rounds, false, None).unwrap().rounds, rounds);
+        }
+        assert_eq!(job.begin(), Some((999, false, false)));
         assert!(job.begin().is_none());
-        assert!(job.configure(1, true).is_err());
+        assert!(job.configure(1, true, None).is_err());
         job.status.phase = Phase::Finished;
         job.finished = Some(Instant::now());
         assert!(job.begin().is_none());

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watchEffect } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { digits, duration, readReminder, startReminder, type Reminder } from '../fertilizer'
@@ -7,9 +7,40 @@ import { reminderRecord } from '../records'
 import TimeWheel from './TimeWheel.vue'
 import AutoCooking from './AutoCooking.vue'
 import Experience from './Experience.vue'
+import { features, useExperience } from '../experience'
+import { update } from '../updates'
+import { useCookingStatus } from '../cooking-status'
 
 const props = defineProps<{ visible: boolean }>()
 const emit = defineEmits<{ notify: [text: string] }>()
+const experience = useExperience(invoke)
+const cooking = useCookingStatus(invoke)
+// Native settings are restored during update_ready. Never race that handoff with a stale default read.
+watch([() => update.startupFinished, () => props.visible], ([started, visible], [wasStarted], cleanup) => {
+  if (!started || !isTauri()) return
+  if (!wasStarted) {
+    void experience.refresh()
+    void cooking.refresh()
+  }
+  if (!visible) return
+  function sync() {
+    if (document.hidden) return
+    void experience.refresh()
+    void cooking.refresh()
+  }
+  if (wasStarted) sync()
+  document.addEventListener('visibilitychange', sync)
+  const timer = window.setInterval(() => {
+    if (document.hidden) return
+    if (!experience.ready.value || features.some(([key]) => experience.state.value[key])) void experience.refresh()
+    void cooking.refresh()
+  }, 1500)
+  cleanup(() => {
+    clearInterval(timer)
+    document.removeEventListener('visibilitychange', sync)
+  })
+}, { immediate: true })
+
 const state = ref(readReminder(null))
 const warning = ref('')
 const busy = ref(true)
@@ -104,8 +135,8 @@ async function change(n: number | null) {
       <p v-if="warning" role="alert">{{ warning }}</p>
       <small>收起后仍会计时。发酵完成时会在图鉴录入提示的位置提醒，点击即可关闭。</small>
     </div>
-    <AutoCooking v-if="visible" />
-    <Experience :visible="visible" />
+    <AutoCooking v-if="visible" :cooking="cooking" />
+    <Experience :experience="experience" @notify="emit('notify', $event)" />
   </section>
 </template>
 <style scoped>

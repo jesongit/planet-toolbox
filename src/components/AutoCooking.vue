@@ -1,36 +1,18 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { invoke, isTauri } from '@tauri-apps/api/core'
+import { ref, watch } from 'vue'
+import type { useCookingStatus } from '../cooking-status'
 import { cookingWarning } from '../startup'
 
-type CookingState = { ready: boolean; rounds: number; confirmQuality: boolean }
-const rounds = ref(1)
-const confirmQuality = ref(false)
-const busy = ref(true)
-const warning = ref('')
-
-async function sync(next?: number, quality = confirmQuality.value) {
-  busy.value = true
-  try {
-    const state = next === undefined
-      ? await invoke<CookingState>('cooking_status')
-      : await invoke<CookingState>('cooking_configure', { rounds: next, confirmQuality: quality })
-    rounds.value = state.rounds
-    confirmQuality.value = state.confirmQuality
-    warning.value = state.ready ? '' : cookingWarning
-  } catch (reason) {
-    warning.value = typeof reason === 'string' ? reason : '无法同步烹饪设置，请重试。'
-  } finally {
-    busy.value = false
-  }
+const props = defineProps<{ cooking: ReturnType<typeof useCookingStatus> }>()
+const { state, warning, busy, configure } = props.cooking
+const draft = ref<string>()
+watch(busy, locked => { if (locked) draft.value = undefined })
+function commit() {
+  const value = draft.value
+  draft.value = undefined
+  if (!value || !/^\d{1,3}$/.test(value) || Number(value) === state.value?.rounds) return
+  void configure({ rounds: Number(value) })
 }
-function change(event: Event) {
-  const select = event.target as HTMLSelectElement
-  const next = Number(select.value)
-  select.value = String(rounds.value)
-  void sync(next)
-}
-onMounted(() => { if (isTauri()) void sync() })
 </script>
 
 <template>
@@ -38,34 +20,40 @@ onMounted(() => { if (isTauri()) void sync() })
     <h2>自动烹饪</h2>
     <div class="panel">
       <div class="row">
-        <select :value="rounds" :disabled="busy" aria-label="烹饪轮数" @change="change">
-          <option v-for="n in 5" :key="n" :value="n">{{ n }} 轮</option>
-          <option :value="0">不限</option>
-        </select>
-        <label>自动确认高品质食材
-          <button role="switch" aria-label="自动确认高品质食材" :aria-checked="confirmQuality" :disabled="busy" @click="sync(rounds, !confirmQuality)" />
+        <label>次数设置：<input :value="draft ?? state?.rounds ?? 1" :disabled="busy" inputmode="numeric"
+          pattern="[0-9]{1,3}" aria-label="烹饪次数" title="0 至 999 次，0 表示无限"
+          @input="draft = ($event.target as HTMLInputElement).value" @blur="commit"
+          @keydown.enter="($event.target as HTMLInputElement).blur()" @keydown.esc="draft = undefined" /></label>
+        <span>0 表示无限</span>
+        <span><kbd>Alt + E</kbd> 开始/停止</span>
+      </div>
+      <div class="row options">
+        <label title="开启后自动确认使用高品质食材">是否使用高品质
+          <button role="switch" aria-label="是否使用高品质" :aria-checked="state?.confirmQuality ?? false" :disabled="busy" @click="state && configure({ confirmQuality: !state.confirmQuality })" />
+        </label>
+        <label title="开启后可能消耗不同食材。缺料仍停止，高品质确认单独设置。">食材变化是否继续
+          <button role="switch" aria-label="食材变化是否继续" aria-description="开启后可能消耗不同食材，缺料仍停止。"
+            :aria-checked="state?.continueOnIngredientChange ?? false" :disabled="busy"
+            @click="state && configure({ continueOnIngredientChange: !state.continueOnIngredientChange })" />
         </label>
       </div>
-      <div class="row">
-        <span>游戏中按 <kbd>Alt + E</kbd> 开始，再按停止</span>
-      </div>
-      <small v-if="warning" class="warning" role="alert">{{ warning }}</small>
     </div>
+    <small v-if="state?.persistenceError || warning || (state && !state.ready)" class="warning" role="alert">{{ state?.persistenceError || warning || cookingWarning }}</small>
   </section>
 </template>
 
 <style scoped>
 h2 { font-size: 13px; margin: 8px 5px 4px; color: var(--ink-2); }
 .panel { padding: 9px 12px; font-size: 12px; color: var(--ink-2); background: color-mix(in srgb, var(--paper-card) 90%, transparent); border: 1px solid var(--line-strong); border-radius: 16px; }
-.row { display: flex; align-items: center; gap: 5px; justify-content: space-between; flex-wrap: wrap; }
-.row + .row { margin-top: 7px; }
-label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.row, label { display: flex; align-items: center; justify-content: space-between; white-space: nowrap; }
+.options { margin-top: 7px; gap: 8px; }
+.options label { gap: 5px; cursor: pointer; }
 button[role=switch] { min-height: 20px; width: 36px; padding: 3px; background: var(--line-strong); }
 button[aria-checked=true] { background: var(--blue-book); }
 button[role=switch]::after { content: ''; display: block; background: white; border-radius: 50%; width: 14px; height: 14px; }
 button[aria-checked=true]::after { transform: translateX(16px); }
-select { padding: 0 4px; height: 30px; border: 1px solid var(--line-strong); font-size: 13px; }
-span { white-space: nowrap; }
+input { width: 42px; text-align: center; padding: 0 3px; height: 26px; border: 1px solid var(--line-strong); border-radius: 7px; font-size: 13px; }
+input:invalid { border-color: var(--gold); }
 kbd { font-size: 12px; }
-.warning { display: block; margin-top: 5px; font-size: 12px; }
+small { display: block; margin-top: 5px; font-size: 12px; overflow-wrap: anywhere; }
 </style>
