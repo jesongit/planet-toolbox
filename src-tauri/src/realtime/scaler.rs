@@ -71,14 +71,26 @@ impl Scaler {
     }
     #[cfg(test)]
     pub(crate) fn experience(w: usize, h: usize) -> Self {
-        Self::assists(w, h, true, true)
+        Self::assists(w, h, true, true, false)
     }
-    pub(crate) fn assists(w: usize, h: usize, feed: bool, dialogue: bool) -> Self {
+    pub(crate) fn assists(w: usize, h: usize, feed: bool, dialogue: bool, skip: bool) -> Self {
         let mut areas = vec![PINS, OBSTACLE];
         if feed {
             areas.push(FOOD);
         }
-        if dialogue {
+        if skip {
+            // Existing PINS includes the reward/quality headings. Only scale
+            // additional controls and conflict regions when skip is enabled.
+            areas.extend([
+                Area(1060, 4, W, 95),       // masked skip icon
+                Area(40, 28, 391, 152),     // showcase heading
+                Area(40, 601, 255, 679),    // profession and badge
+                Area(370, 530, 850, 645),   // quality dialog
+                Area(495, 600, 785, 705),   // continue and showcase landing
+                Area(1020, 620, 1270, 715), // start, missing, explore
+            ]);
+        }
+        if dialogue || skip {
             areas.push(DIALOGUE);
         }
         Self::plan(w, h, areas)

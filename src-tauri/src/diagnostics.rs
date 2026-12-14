@@ -41,7 +41,7 @@ macro_rules! labels {
         impl $name { const LABELS:&'static [&'static str]=&[$($label),+]; }
     }
 }
-labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback");
+labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip");
 const _: () = assert!(Feature::LABELS.len() <= u64::BITS as usize);
 labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed");
 

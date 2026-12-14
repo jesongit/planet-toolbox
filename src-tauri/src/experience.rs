@@ -4,6 +4,7 @@ mod dialog_click;
 mod dialogue;
 mod feed;
 mod input;
+mod skip;
 pub(crate) mod unlock;
 mod vision;
 
@@ -34,8 +35,9 @@ const VAULT: u64 = 4;
 const FEEDING: u64 = 8;
 const DIALOGUE: u64 = 1024;
 const SHELL: u64 = 2048;
+const SKIP: u64 = 4096;
 const ICONS: u64 = REEL | CATCHING | VAULT | SHELL;
-const ACTIONS: u64 = ICONS | FEEDING | DIALOGUE;
+const ACTIONS: u64 = ICONS | FEEDING | DIALOGUE | SKIP;
 const UNLOCK: u64 = 512;
 const ENABLED: u64 = ACTIONS | UNLOCK;
 const COOKING: u64 = 16;
@@ -43,7 +45,7 @@ const CLOSED: u64 = 32;
 const BUSY: u64 = 64;
 const FAULT: u64 = 128;
 const UNAVAILABLE: u64 = 256;
-const EPOCH: u64 = SHELL << 1;
+const EPOCH: u64 = SKIP << 1;
 const _: () = assert!((ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE) == EPOCH - 1);
 const EMPTY: &str = "食物不足，补充后将自动喂食";
 const ABSENCE: Duration = Duration::from_millis(120);
@@ -61,6 +63,7 @@ pub struct Status {
     feeding: bool,
     unlock: bool,
     dialogue: bool,
+    skip: bool,
     message: String,
 }
 
@@ -106,6 +109,11 @@ impl Control {
         self.wake();
         old
     }
+    pub(crate) fn cooking_skip(&self) -> Option<u64> {
+        let token = self.gate.load(SeqCst);
+        (token & (SKIP | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE) == SKIP | COOKING)
+            .then_some(token)
+    }
     fn pause(&self) -> bool {
         // Invalidate an outstanding lease without ever arming cooking over it.
         if self.reserved.swap(true, SeqCst) {
@@ -139,7 +147,11 @@ impl Control {
         } else if token & ENABLED == 0 {
             ""
         } else if token & COOKING != 0 {
-            "自动烹饪期间暂停"
+            if token & SKIP != 0 {
+                "自动烹饪中，仅自动跳过生效"
+            } else {
+                "自动烹饪期间暂停"
+            }
         } else if epoch == token {
             text
         } else {
@@ -153,6 +165,7 @@ impl Control {
             feeding: token & FEEDING != 0,
             unlock: token & UNLOCK != 0,
             dialogue: token & DIALOGUE != 0,
+            skip: token & SKIP != 0,
             message: message.into(),
         }
     }
@@ -210,6 +223,7 @@ pub fn experience_configure(
     unlock: bool,
     dialogue: bool,
     shell: Option<bool>,
+    skip: Option<bool>,
 ) -> Status {
     let bits = if unlock && state.scanner.available() {
         UNLOCK
@@ -222,7 +236,8 @@ pub fn experience_configure(
         | (catching as u64) * CATCHING
         | (vault as u64) * VAULT
         | (feeding as u64) * FEEDING
-        | (shell.unwrap_or(false) as u64) * SHELL;
+        | (shell.unwrap_or(false) as u64) * SHELL
+        | (skip.unwrap_or(false) as u64) * SKIP;
     state.update(|v| {
         if v & (CLOSED | UNAVAILABLE) == 0 {
             (v & !ENABLED) | bits
@@ -485,6 +500,7 @@ enum Prompt {
 #[derive(Default)]
 struct Edges {
     arrow: Arrow,
+    skip: skip::Tracker,
     reel_previous: bool,
     reel_latched: bool,
     reel_absent: Option<Instant>,
@@ -502,6 +518,7 @@ impl Edges {
     }
     fn interrupt_prompts(&mut self) {
         self.arrow.interrupt();
+        self.skip.interrupt();
         self.reel_previous = false;
         self.reel_absent = None;
     }
@@ -576,13 +593,14 @@ fn can_feed(token: u64, icons: [bool; 4]) -> bool {
         && icons.iter().filter(|&&present| present).count() <= 1
         && hit_mask(token, icons, false, false) == 0
 }
-const ASSISTS: [(u64, Feature); 6] = [
+const ASSISTS: [(u64, Feature); 7] = [
     (REEL, Feature::Reel),
     Pulse::Catch.action(),
     Pulse::Shell.action(),
     (VAULT, Feature::Vault),
     (FEEDING, Feature::Feed),
     (DIALOGUE, Feature::Dialogue),
+    (SKIP, Feature::Skip),
 ];
 
 // Count only enabled hits. A disabled icon can still prevent a different assist.
@@ -664,7 +682,13 @@ fn monitor(
         None
     };
     let game = Game::bind(region)?;
-    let mut source = Source::with_region(game.hwnd, game.rect, region, token & DIALOGUE != 0)?;
+    let mut source = Source::with_region(
+        game.hwnd,
+        game.rect,
+        region,
+        token & DIALOGUE != 0,
+        token & SKIP != 0,
+    )?;
     let mut seq = 0;
     let mut after = Instant::now();
     state.report(token, "");
@@ -676,7 +700,7 @@ fn monitor(
             return Err(BLOCKED);
         }
         let full_before = region.is_none() || game.valid();
-        let before = if token & (REEL | DIALOGUE) != 0 {
+        let before = if token & (REEL | DIALOGUE | SKIP) != 0 {
             input::last_input()
         } else {
             None
@@ -712,17 +736,28 @@ fn monitor(
         };
         // A Z hint alone is part of the normal HUD. It must never participate in
         // mouse conflict detection or suppress another action.
-        let target = if !feed_only && token & DIALOGUE != 0 {
+        let arrow = if !feed_only && token & (DIALOGUE | SKIP) != 0 {
             dialogue::detect(frame.bgra)
         } else {
             None
         };
-        let check_feed = target.is_none() && can_feed(token, icons);
+        let target = arrow.filter(|_| token & DIALOGUE != 0);
         let detected = token & FEEDING != 0 && feed::detect(frame.bgra);
+        let skip_prompt = if !feed_only && token & SKIP != 0 {
+            skip::Prompt::detect(
+                frame.bgra,
+                icons.contains(&true) || arrow.is_some() || detected,
+            )
+        } else {
+            skip::Prompt::Absent
+        };
+        let skipping = skip_prompt != skip::Prompt::Absent;
+        let check_feed = !skipping && target.is_none() && can_feed(token, icons);
         let empty = detected && feed::no_food(frame.bgra);
         let hits = if let Some(start) = started {
             diag::timing(Feature::Experience, start.elapsed());
-            let hits = hit_mask(token, icons, detected, target.is_some());
+            let hits =
+                hit_mask(token, icons, detected, target.is_some()) | (skipping as u64) * SKIP;
             record_hits(hits, None);
             hits
         } else {
@@ -788,8 +823,14 @@ fn monitor(
             // candidate to survive. Only the independent food evidence is valid.
             edges.interrupt_prompts();
         }
-        let conflict = target.is_some() && (mouse_icon || detected);
-        if conflict || ((target.is_some() || mouse_icon) && !game.valid()) {
+        let conflict =
+            skip_prompt == skip::Prompt::Conflict || target.is_some() && (mouse_icon || detected);
+        let skip_target = if !feed_only {
+            edges.skip.observe(skip_prompt, now)
+        } else {
+            None
+        };
+        if conflict || ((skipping || target.is_some() || mouse_icon) && !game.valid()) {
             let pending = if action == FeedAction::Press {
                 hits
             } else {
@@ -808,6 +849,33 @@ fn monitor(
             // An automatic notification may allow keyboard detection, but it
             // cannot authorize a mouse click or consume the waiting mouse prompt.
             edges.interrupt();
+        } else if skipping {
+            edges.arrow.interrupt();
+            edges.reel_previous = false;
+            edges.reel_absent = None;
+            if let Some(button) = skip_target {
+                let Some(lease) = state.reserve(token) else {
+                    diag::blocked(Feature::Skip, Reason::Busy);
+                    break;
+                };
+                let result = dialog_click::perform(
+                    &lease,
+                    &game,
+                    frame.captured,
+                    dialog_click::Target::Skip(button),
+                    before,
+                );
+                drop(lease);
+                match result {
+                    Ok(()) => diag::sent(Feature::Skip),
+                    Err(error) => mouse_error(Feature::Skip, error, &game, frame.captured),
+                }
+                after = Instant::now();
+                edges.skip.finish(button, result, after);
+                state.report(token, result.err().unwrap_or(""));
+            } else {
+                diag::blocked(Feature::Skip, Reason::Confirm);
+            }
         } else if let Some(point) = if feed_only {
             None
         } else {
@@ -817,7 +885,13 @@ fn monitor(
                 diag::blocked(Feature::Dialogue, Reason::Busy);
                 break;
             };
-            let result = dialog_click::perform(&lease, &game, frame.captured, point, before);
+            let result = dialog_click::perform(
+                &lease,
+                &game,
+                frame.captured,
+                dialog_click::Target::Dialogue(point),
+                before,
+            );
             drop(lease);
             match result {
                 Ok(()) => diag::sent(Feature::Dialogue),
@@ -999,6 +1073,36 @@ fn run(state: &Control, app: &AppHandle) {
 mod tests {
     use super::*;
     #[test]
+    fn skip_defaults_off_and_only_one_worker_can_use_the_current_token() {
+        let state = Control::default();
+        assert!(!state.status().skip);
+        assert_eq!(state.cooking_skip(), None);
+        state.update(|_| SKIP);
+        let token = state.gate.load(SeqCst);
+        assert!(state.status().skip);
+        assert!(state.cooking_skip().is_none());
+        let lease = state.reserve(token).unwrap();
+        assert!(!state.pause());
+        assert!(!lease.valid());
+        drop(lease);
+        assert!(state.pause());
+        let cooking = state.cooking_skip().unwrap();
+        assert!(state.reserve(cooking).is_none());
+        assert!(state.status().message.contains("仅自动跳过生效"));
+        state.update(|v| v & !SKIP);
+        assert!(state.cooking_skip().is_none());
+        state.update(|v| v | SKIP);
+        assert_ne!(state.cooking_skip(), Some(cooking));
+        state.update(|v| v & !COOKING);
+        assert!(state.cooking_skip().is_none());
+        assert!(state.reserve(token).is_none());
+        assert!(state.reserve(state.gate.load(SeqCst)).is_some());
+        for flag in [BUSY, CLOSED, FAULT, UNAVAILABLE] {
+            state.gate.store(SKIP | COOKING | flag, SeqCst);
+            assert!(state.cooking_skip().is_none());
+        }
+    }
+    #[test]
     fn only_fresh_complete_frames_and_visible_pixels_can_confirm_a_prompt() {
         let start = Instant::now();
         let captured = start + Duration::from_millis(10);
@@ -1093,7 +1197,7 @@ mod tests {
     #[test]
     fn diagnostic_hits_exclude_disabled_assists_and_separate_waits() {
         let all = [true; 4];
-        assert_eq!(hit_mask(ENABLED, all, true, true), ACTIONS);
+        assert_eq!(hit_mask(ENABLED, all, true, true), ACTIONS & !SKIP);
         assert_eq!(hit_mask(CATCHING | UNLOCK, all, true, true), CATCHING);
         assert_eq!(hit_mask(ENABLED, [false; 4], false, false), 0);
         let now = Instant::now();
@@ -1116,6 +1220,7 @@ mod tests {
                 && !status.feeding
                 && !status.unlock
                 && !status.dialogue
+                && !status.skip
         );
         assert!(state.reserve(0).is_none());
         for (i, bit) in [REEL, CATCHING, VAULT, SHELL].into_iter().enumerate() {

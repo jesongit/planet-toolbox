@@ -669,8 +669,13 @@ mod tests {
             }
             let other = (SHELL | CATCHING) ^ bit;
             for enabled in [bit, bit | UNLOCK, ENABLED, ENABLED ^ bit, other] {
-                let scale =
-                    Scaler::assists(2560, 1440, enabled & FEEDING != 0, enabled & DIALOGUE != 0);
+                let scale = Scaler::assists(
+                    2560,
+                    1440,
+                    enabled & FEEDING != 0,
+                    enabled & DIALOGUE != 0,
+                    enabled & super::super::SKIP != 0,
+                );
                 let Area(left, top, right, bottom) = scale.crop;
                 let mut raw = Vec::new();
                 for y in top..bottom {

@@ -1,7 +1,7 @@
 //! Fixed-recipe cooking. Only the foreground game hotkey can start a session.
 mod desktop;
 mod input;
-mod vision;
+pub(crate) mod vision;
 use crate::{
     codex::win,
     diagnostics::{self as diag, Feature, Reason},
@@ -203,8 +203,16 @@ fn start(app: AppHandle, id: usize, pid: u32) {
     let handle = app.clone();
     match thread::Builder::new()
         .name("cooking".into())
-        .spawn(move || desktop::run(&handle.state::<Control>(), rounds, confirm_quality, id, pid))
-    {
+        .spawn(move || {
+            desktop::run(
+                &handle.state::<Control>(),
+                &handle.state::<std::sync::Arc<crate::experience::Control>>(),
+                rounds,
+                confirm_quality,
+                id,
+                pid,
+            )
+        }) {
         Ok(task) => {
             ACTIVE.replace(Some(Worker {
                 app,
@@ -292,6 +300,7 @@ enum Stage {
     Menu,
     Animation,
     Result,
+    AfterFeast(Option<Instant>),
     Return,
 }
 struct Session {
@@ -302,6 +311,7 @@ struct Session {
     stage: Stage,
     previous: Signal,
     repeating: Option<Signal>,
+    skip_token: Option<u64>,
     pace: Repeat,
     ingredients: Vec<u8>,
     deadline: Instant,
@@ -322,6 +332,7 @@ impl Session {
             stage: Stage::Menu,
             previous: Signal::Wait,
             repeating: None,
+            skip_token: None,
             pace: Repeat::default(),
             ingredients: vec![],
             deadline: Instant::now() + STEP_TIMEOUT,
@@ -330,15 +341,21 @@ impl Session {
     fn message(&self) -> &'static str {
         match self.stage {
             Stage::Menu => "等待识别开火按钮",
-            Stage::Animation => "已识别开火，等待跳过或领奖",
-            Stage::Result => "等待领奖",
+            Stage::Animation => "已识别开火，等待播放结束或领奖",
+            Stage::Result => "等待展示或领奖",
+            Stage::AfterFeast(_) => "已跳过奇迹盛宴，等待领奖",
             Stage::Return => "已识别领奖，等待返回菜单",
         }
     }
     // The session progresses exactly once for a first click. Only a successfully
     // sent action can authorize a repeat, and only while every fresh frame agrees.
     fn sent(&mut self, now: Instant) {
-        self.repeating.get_or_insert(self.previous);
+        // The showcase has no button. Never send it at the button repeat rate.
+        if self.previous != Signal::Feast {
+            self.repeating.get_or_insert(self.previous);
+        } else if let Stage::AfterFeast(Some(_)) = self.stage {
+            self.stage = Stage::AfterFeast(Some(now + Duration::from_millis(600)));
+        }
         self.pace.sent(now);
     }
     fn same_target(anchor: Signal, current: Signal) -> bool {
@@ -351,7 +368,20 @@ impl Session {
             _ => false,
         }
     }
+    // A toggle revokes all prior skip evidence, even across a rapid off/on.
+    fn set_skip(&mut self, token: Option<u64>) {
+        if self.skip_token != token && self.previous.is_skip() {
+            self.interrupt();
+        }
+        self.skip_token = token;
+    }
+    fn cancel_feast_retry(&mut self) {
+        if matches!(self.stage, Stage::AfterFeast(_)) {
+            self.stage = Stage::AfterFeast(None);
+        }
+    }
     fn interrupt(&mut self) {
+        self.cancel_feast_retry();
         self.previous = Signal::Wait;
         self.repeating = None;
     }
@@ -396,6 +426,7 @@ impl Session {
         if let Action::Click(x, y) = action {
             if !click(x, y)? {
                 (self.stage, self.done, self.confirmed, self.deadline) = before;
+                self.cancel_feast_retry();
                 self.previous = Signal::Wait;
                 return Ok(Action::Wait);
             }
@@ -405,6 +436,13 @@ impl Session {
     fn step(&mut self, frame: &[u8], signal: Signal, now: Instant) -> Result<Action, &'static str> {
         if now >= self.deadline {
             return Err("单步等待超时，请检查游戏画面");
+        }
+        if signal.is_skip() && self.skip_token.is_none() {
+            self.interrupt();
+            return Ok(Action::Wait);
+        }
+        if signal != Signal::Feast {
+            self.cancel_feast_retry();
         }
         let stable = self.previous == signal;
         self.previous = signal;
@@ -425,7 +463,7 @@ impl Session {
             }
             Signal::Missing => return Err("食材不足或出现探索按钮"),
             Signal::Conflict => return Err("画面信号冲突，已停止"),
-            Signal::Start(..) if self.stage == Stage::Result => {
+            Signal::Start(..) if matches!(self.stage, Stage::Result | Stage::AfterFeast(_)) => {
                 return Err("已返回菜单，未确认领奖")
             }
             _ => (),
@@ -462,6 +500,17 @@ impl Session {
                 self.stage = Stage::Result;
                 (x, y)
             }
+            Signal::Feast if stable => {
+                match self.stage {
+                    Stage::Animation | Stage::Result => self.stage = Stage::AfterFeast(Some(now)),
+                    Stage::AfterFeast(Some(retry)) if now >= retry => {
+                        self.stage = Stage::AfterFeast(None);
+                        return Ok(Action::Click(vision::FEAST_X, vision::FEAST_Y));
+                    }
+                    _ => return Ok(Action::Wait),
+                }
+                (vision::FEAST_X, vision::FEAST_Y)
+            }
             Signal::Start(x, y) if stable && matches!(self.stage, Stage::Menu | Stage::Return) => {
                 if self.stage == Stage::Return {
                     self.done = self.done.saturating_add(1);
@@ -475,7 +524,11 @@ impl Session {
                 (x, y)
             }
             Signal::Reward(x, y)
-                if stable && matches!(self.stage, Stage::Animation | Stage::Result) =>
+                if stable
+                    && matches!(
+                        self.stage,
+                        Stage::Animation | Stage::Result | Stage::AfterFeast(_)
+                    ) =>
             {
                 self.stage = Stage::Return;
                 (x, y)
@@ -504,6 +557,7 @@ mod tests {
             (Stage::Result, REWARD),
         ] {
             let mut session = Session::new(2, true);
+            session.set_skip(Some(1));
             session.stage = stage;
             session.previous = signal;
             let deadline = session.deadline;
@@ -543,7 +597,11 @@ mod tests {
         fn new(rounds: u8, confirm: bool) -> Self {
             let start = Instant::now();
             Self {
-                session: Session::new(rounds, confirm),
+                session: {
+                    let mut s = Session::new(rounds, confirm);
+                    s.set_skip(Some(1));
+                    s
+                },
                 start,
                 ms: 0,
             }
@@ -571,6 +629,102 @@ mod tests {
             }
         }
         panic!("no first click for {target:?}")
+    }
+    #[test]
+    fn cooking_without_skip_waits_for_playback_and_still_claims_rewards() {
+        let frame = vec![0; 1280 * 720 * 4];
+        let mut s = Script::new(1, true);
+        s.session.set_skip(None);
+        for signal in [START, START, PROMPT, PROMPT] {
+            s.step(&frame, signal).unwrap();
+        }
+        let deadline = s.session.deadline;
+        for signal in [SKIP, SKIP, Wait, Feast, Feast, Feast] {
+            assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+        }
+        assert_eq!(s.session.stage, Stage::Animation);
+        assert_eq!(s.session.deadline, deadline);
+        assert_eq!(s.step(&frame, REWARD), Ok(Action::Wait));
+        assert_eq!(s.step(&frame, REWARD), Ok(Action::Click(640, 680)));
+        assert_eq!(s.step(&frame, START), Ok(Action::Wait));
+        assert_eq!(s.step(&frame, START), Ok(Action::Complete));
+    }
+    #[test]
+    fn changing_skip_cancels_repeats_and_pending_feast_evidence() {
+        let frame = vec![0; 1280 * 720 * 4];
+        let mut s = burst(&frame, SKIP);
+        s.session.set_skip(None);
+        for signal in [SKIP, Feast, Feast] {
+            assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+        }
+        s.session.set_skip(Some(2));
+        assert_eq!(s.step(&frame, Feast), Ok(Action::Wait));
+        s.session.set_skip(Some(3));
+        assert_eq!(s.step(&frame, Feast), Ok(Action::Wait));
+        assert_eq!(s.step(&frame, Feast), Ok(Action::Click(600, 660)));
+        s.session.set_skip(None);
+        assert_eq!(s.at(&frame, Feast, s.ms + 650), Ok(Action::Wait));
+        s.session.set_skip(Some(4));
+        for _ in 0..3 {
+            assert_eq!(s.step(&frame, Feast), Ok(Action::Wait));
+        }
+    }
+    #[test]
+    fn feast_requires_our_start_and_two_frames_then_real_reward_and_menu() {
+        let frame = vec![0; 1280 * 720 * 4];
+        let mut menu = Script::new(1, false);
+        for _ in 0..3 {
+            assert_eq!(menu.step(&frame, Feast), Ok(Action::Wait));
+        }
+        for target in [START, SKIP] {
+            let mut s = burst(&frame, target);
+            for signal in [Feast, Wait, Feast] {
+                assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+            }
+            assert_eq!(s.step(&frame, Feast), Ok(Action::Click(600, 660)));
+            let t = s.ms;
+            let deadline = s.session.deadline;
+            assert_eq!(s.at(&frame, Feast, t + 599), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, Feast, t + 600), Ok(Action::Click(600, 660)));
+            for signal in [Feast, SKIP, Wait, Feast, Feast, REWARD] {
+                assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+            }
+            assert_eq!(s.session.deadline, deadline);
+            assert_eq!(s.step(&frame, REWARD), Ok(Action::Click(640, 680)));
+            for signal in [Feast, Feast, START] {
+                assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+            }
+            assert_eq!(s.session.done, 0);
+            assert_eq!(s.step(&frame, START), Ok(Action::Complete));
+            assert_eq!(s.session.done, 1);
+        }
+    }
+    #[test]
+    fn feast_interruption_disarms_retry_and_deferred_click_consumes_nothing() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for stop in [START, Quality, PROMPT, Conflict, Missing] {
+            let mut s = burst(&frame, SKIP);
+            let deadline = s.session.deadline;
+            assert_eq!(s.step(&frame, Feast), Ok(Action::Wait));
+            let now = s.start + Duration::from_millis(s.ms + 1);
+            assert_eq!(
+                s.session.try_step(&frame, Feast, now, |_, _| Ok(false)),
+                Ok(Action::Wait)
+            );
+            assert_eq!(s.session.stage, Stage::Result);
+            assert_eq!(s.session.deadline, deadline);
+            assert_eq!(s.step(&frame, Feast), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, Feast), Ok(Action::Click(600, 660)));
+            if stop == START {
+                s.session.interrupt();
+            } else {
+                assert_eq!(s.step(&frame, Wait), Ok(Action::Wait));
+            }
+            assert_eq!(s.at(&frame, Feast, s.ms + 700), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, Feast), Ok(Action::Wait));
+            assert!(s.step(&frame, stop).is_err());
+            assert_eq!(s.session.done, 0);
+        }
     }
     #[test]
     fn cadence_never_extends_the_step_deadline_or_advances_a_round() {

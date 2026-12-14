@@ -20,7 +20,7 @@ fn stage_feature(signal: vision::Signal) -> Option<Feature> {
     use vision::Signal::*;
     match signal {
         Start(..) => Some(Feature::CookStart),
-        Skip(..) => Some(Feature::CookSkip),
+        Skip(..) | Feast => Some(Feature::CookSkip),
         Reward(..) => Some(Feature::CookReward),
         Quality | Confirm(..) => Some(Feature::CookQuality),
         Wait | Conflict | Missing => None,
@@ -45,7 +45,7 @@ fn interval(stage: Stage) -> Duration {
     Duration::from_millis(match stage {
         Stage::Menu => 200,
         Stage::Animation => 40,
-        Stage::Result => 80,
+        Stage::Result | Stage::AfterFeast(_) => 80,
         Stage::Return => 125,
     })
 }
@@ -180,6 +180,7 @@ impl Game {
         captured: Instant,
         deadline: Instant,
         feature: Option<Feature>,
+        authorized: impl Fn() -> bool,
     ) -> Outcome<bool> {
         let defer = |reason| {
             if let Some(feature) = feature {
@@ -199,7 +200,7 @@ impl Game {
             if unsafe { WindowFromPoint(point) } != self.hwnd {
                 return Err(LOST);
             }
-            Ok(!occupied(held))
+            Ok(authorized() && !occupied(held))
         };
         if !guard()? {
             return defer(Reason::Input);
@@ -238,6 +239,9 @@ impl Game {
             }
             fresh(Instant::now(), captured, deadline)?;
             input::check()?;
+            if !authorized() {
+                return defer(Reason::Cancelled);
+            }
             let sent = SendInput(2, pair.as_ptr(), size_of::<INPUT>() as i32);
             if sent != 2 {
                 if sent == 1 {
@@ -252,7 +256,13 @@ impl Game {
         }
         Ok(true)
     }
-    fn cook(&self, control: &Control, rounds: u8, confirm_quality: bool) -> Outcome {
+    fn cook(
+        &self,
+        control: &Control,
+        assists: &crate::experience::Control,
+        rounds: u8,
+        confirm_quality: bool,
+    ) -> Outcome {
         let mut session = Session::new(rounds, confirm_quality);
         {
             let mut job = control.0.lock().unwrap();
@@ -282,6 +292,7 @@ impl Game {
             }
             self.check()?;
             let started = Instant::now();
+            let skip_token = assists.cooking_skip();
             let frame = source.next()?;
             self.check()?;
             let arrived = Instant::now();
@@ -315,6 +326,7 @@ impl Game {
             black_since = None;
             let detect_start = diag::is_enabled().then(Instant::now);
             let signal = vision::detect(&frame.bgra);
+            session.set_skip(skip_token.filter(|_| assists.cooking_skip() == skip_token));
             let feature = detect_start.and_then(|start| {
                 diag::timing(Feature::Cooking, start.elapsed());
                 stage_feature(signal)
@@ -327,7 +339,10 @@ impl Game {
             let now = Instant::now();
             fresh(now, frame.captured, deadline)?;
             let action = session.try_step(&frame.bgra, signal, now, |x, y| {
-                self.click(control, x, y, frame.captured, deadline, feature)
+                self.click(control, x, y, frame.captured, deadline, feature, || {
+                    !signal.is_skip()
+                        || (skip_token.is_some() && assists.cooking_skip() == skip_token)
+                })
             });
             if let Some(feature) = feature {
                 match action {
@@ -360,6 +375,7 @@ fn shortcut_held(is_down: impl Fn(u16) -> bool) -> bool {
 
 pub(super) fn run(
     control: &Control,
+    assists: &crate::experience::Control,
     rounds: u8,
     confirm_quality: bool,
     id: usize,
@@ -382,7 +398,7 @@ pub(super) fn run(
         return Err(LOST);
     }
     let game = Game::bind(id, pid)?;
-    game.cook(control, rounds, confirm_quality)
+    game.cook(control, assists, rounds, confirm_quality)
 }
 
 #[cfg(test)]
@@ -393,6 +409,7 @@ mod tests {
         use vision::Signal::*;
         assert_eq!(stage_feature(Start(10, 5)), Some(Feature::CookStart));
         assert_eq!(stage_feature(Skip(0, 0)), Some(Feature::CookSkip));
+        assert_eq!(stage_feature(Feast), Some(Feature::CookSkip));
         assert_eq!(stage_feature(Confirm(1, 2)), Some(Feature::CookQuality));
         assert_eq!(stage_feature(Reward(4, 7)), Some(Feature::CookReward));
         assert_eq!(stage_feature(Wait), None);
@@ -430,6 +447,7 @@ mod tests {
         assert!(!size_ok(1920, 1200));
         for (w, h) in [
             (1280, 720),
+            (1461, 820),
             (1920, 1080),
             (2244, 1264),
             (2560, 1440),

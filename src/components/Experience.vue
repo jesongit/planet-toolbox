@@ -9,7 +9,8 @@ const hints: Partial<Record<typeof features[number][0], string>> = {
   catching: '在光标位置连点鼠标左键，直到捕抓图标消失',
   vault: '连按空格键，直到越障图标消失',
   unlock: '录入右侧「图鉴解锁」和「破纪录！星级提升」弹窗',
-  dialogue: '连点底部黄色继续箭头，直到箭头消失，不选择对话分支',
+  dialogue: '连点底部黄色继续箭头，直到箭头消失，不选择对话分支。光标留在点击处，不移回原位',
+  skip: '可独立于自动烹饪使用，支持普通跳过按钮和奇迹盛宴展示页',
   shell: '出现金色贝壳图标时，在光标当前位置连点鼠标左键，直到图标消失',
 }
 const props = defineProps<{ visible: boolean }>()
@@ -44,6 +45,8 @@ watch(() => props.visible, (visible, _, cleanup) => {
           <span aria-hidden="true"></span>
         </button>
       </div>
+      <p>自动跳过可单独使用，支持普通跳过按钮和奇迹盛宴展示页。自动烹饪仅在此开关开启时跳过。</p>
+      <p v-if="state.dialogue">自动对话会将光标留在点击处，不移回原位。</p>
       <p>收起工具箱，光标留在游戏内。</p>
       <p v-if="warning || state.message" role="status">{{ warning || state.message }}</p>
     </div>

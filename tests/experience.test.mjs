@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { useExperience, features } from '../src/experience.ts'
 
-const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false }
+const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false }
 const initial = { ...off, message: '' }
 
 test('体验优化默认全关，读取时不发送配置，切换各项仅更新对应开关', async () => {
@@ -12,7 +12,7 @@ test('体验优化默认全关，读取时不发送配置，切换各项仅更�
     return { ...initial, ...options }
   })
   assert.deepEqual(ui.state.value, initial)
-  assert.deepEqual(features.map(([, label]) => label), ['自动收杆', '自动捕抓', '自动越障', '自动喂食', '自动录入图鉴', '自动对话', '自动赶海'])
+  assert.deepEqual(features.map(([, label]) => label), ['自动收杆', '自动捕抓', '自动越障', '自动喂食', '自动录入图鉴', '自动对话', '自动赶海', '自动跳过'])
   await ui.toggle('vault')
   await ui.refresh()
   await ui.toggle('reel')
@@ -45,9 +45,9 @@ test('旧版六项状态默认关闭赶海，切换捕抓和赶海时互不影�
   assert.equal(ui.state.value.message, '自动烹饪期间暂停')
   await ui.toggle('shell')
   assert.deepEqual(calls, [
-    { ...legacy, shell: true },
-    { ...legacy, catching: false, shell: true },
-    { ...legacy, catching: false, shell: false },
+    { ...legacy, shell: true, skip: false },
+    { ...legacy, catching: false, shell: true, skip: false },
+    { ...legacy, catching: false, shell: false, skip: false },
   ])
 })
 
@@ -184,4 +184,30 @@ test('喂食可单独启停，切换其他功能不丢失喂食状态，提交�
     off,
   ])
   assert.deepEqual(ui.state.value, initial)
+})
+
+test('自动跳过默认关闭，可独立启停，与对话、赶海和烹饪互不改写设置', async () => {
+  const { skip: _, ...legacy } = initial
+  const calls = []
+  const ui = useExperience(async (name, options) => {
+    if (name === 'experience_status') return legacy
+    assert.equal(name, 'experience_configure')
+    calls.push(options)
+    return { ...options, message: options.skip ? '自动烹饪中，仅自动跳过生效' : '' }
+  })
+  await ui.refresh()
+  assert.equal(ui.state.value.skip, false)
+  await ui.toggle('skip')
+  assert.equal(ui.state.value.skip, true)
+  assert.match(ui.state.value.message, /自动跳过生效/)
+  await ui.toggle('dialogue')
+  await ui.toggle('shell')
+  await ui.toggle('skip')
+  assert.deepEqual(calls, [
+    { ...off, skip: true },
+    { ...off, skip: true, dialogue: true },
+    { ...off, skip: true, dialogue: true, shell: true },
+    { ...off, dialogue: true, shell: true },
+  ])
+  assert.equal(ui.state.value.skip, false)
 })

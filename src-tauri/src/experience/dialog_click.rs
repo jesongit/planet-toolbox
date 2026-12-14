@@ -1,5 +1,6 @@
-//! Only the native dialogue detector can supply a target. Coordinates are physical pixels.
-use super::{input, Game, Reservation, DIALOGUE, MAX_AGE};
+//! Only native dialogue and skip detectors can supply a target. Coordinates are physical pixels.
+use super::{input, skip, Game, Reservation, DIALOGUE, MAX_AGE, SKIP};
+use crate::diagnostics::Feature;
 use std::{mem::size_of, time::Instant};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
@@ -13,11 +14,33 @@ fn inside(r: RECT, (x, y): Pos) -> bool {
     r.left <= x && x < r.right && r.top <= y && y < r.bottom
 }
 
-fn mapped(r: RECT, (x, y): Pos) -> Option<Pos> {
-    // Match dialogue::detect's search bounds. No clamp or fallback to screen centre.
-    if !(632..=648).contains(&x) || !(688..=711).contains(&y) {
-        return None;
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Dialogue(Pos),
+    Skip(skip::Target),
+}
+impl Target {
+    fn feature(self) -> Feature {
+        match self {
+            Self::Dialogue(_) => Feature::Dialogue,
+            Self::Skip(_) => Feature::Skip,
+        }
     }
+    fn mask(self) -> u64 {
+        match self {
+            Self::Dialogue(_) => DIALOGUE,
+            Self::Skip(_) => SKIP,
+        }
+    }
+}
+fn mapped(r: RECT, target: Target) -> Option<Pos> {
+    let (x, y) = match target {
+        Target::Dialogue((x @ 632..=648, y @ 688..=711)) => (x, y),
+        Target::Skip(t @ skip::Target::Button(1071..=1269, 14..=84) | t @ skip::Target::Feast) => {
+            t.point()
+        }
+        _ => return None,
+    };
     let w = r.right.checked_sub(r.left)?;
     let h = r.bottom.checked_sub(r.top)?;
     if w < 1280 || h < 720 {
@@ -78,8 +101,8 @@ fn unchanged(expected: Pos, actual: Option<Pos>, before: Option<u32>, now: Optio
     actual == Some(expected) && before.is_some() && before == now
 }
 
-fn ready(lease: &Reservation<'_>, captured: Instant, now: Instant) -> bool {
-    lease.1 & DIALOGUE != 0
+fn ready(mask: u64, lease: &Reservation<'_>, captured: Instant, now: Instant) -> bool {
+    lease.1 & mask != 0
         && lease.valid()
         && now
             .checked_duration_since(captured)
@@ -109,13 +132,18 @@ pub(super) fn perform(
     lease: &Reservation<'_>,
     game: &Game,
     captured: Instant,
-    target: Pos,
+    target: Target,
     before: Option<u32>,
 ) -> Result<(), &'static str> {
     let point = mapped(game.rect, target).ok_or(CANCEL)?;
     let origin = cursor().ok_or(input::OUTSIDE)?;
     let absolute = destination(point).ok_or(input::OUTSIDE)?;
-    let occupied = || input::occupied() || unsafe { GetAsyncKeyState(VK_SHIFT.into()) < 0 };
+    let occupied = || match target {
+        Target::Dialogue(_) => {
+            input::occupied() || unsafe { GetAsyncKeyState(VK_SHIFT.into()) < 0 }
+        }
+        Target::Skip(_) => (1..=254).any(|key| unsafe { GetAsyncKeyState(key) < 0 }),
+    };
     if !game.valid() || !on_game(game, point) || !on_game(game, origin) {
         return Err(input::OUTSIDE);
     }
@@ -123,64 +151,69 @@ pub(super) fn perform(
         return Err(input::OCCUPIED);
     }
     if !unchanged(origin, cursor(), before, input::last_input())
-        || !ready(lease, captured, Instant::now())
+        || !ready(target.mask(), lease, captured, Instant::now())
     {
         return Err(CANCEL);
     }
-    if origin != point && unsafe { SetCursorPos(point.0, point.1) } == 0 {
-        return Err("无法移动到对话箭头");
+    click_at(
+        lease.0,
+        target.feature(),
+        origin,
+        point,
+        |(x, y)| unsafe { SetCursorPos(x, y) != 0 },
+        || {
+            // SetCursorPos may change GetLastInputInfo. Recheck from the new stamp.
+            let moved = input::last_input();
+            game.valid()
+                && destination(point) == Some(absolute)
+                && on_game(game, point)
+                && !occupied()
+                && unchanged(point, cursor(), moved, input::last_input())
+                && ready(target.mask(), lease, captured, Instant::now())
+        },
+        |flags| {
+            let events = [
+                mouse(flags[0], absolute),
+                mouse(MOUSEEVENTF_LEFTUP, absolute),
+            ];
+            unsafe {
+                SendInput(
+                    flags.len() as u32,
+                    events.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                )
+            }
+        },
+    )
+}
+
+fn click_at(
+    state: &super::Control,
+    feature: Feature,
+    origin: Pos,
+    point: Pos,
+    move_to: impl FnOnce(Pos) -> bool,
+    validate: impl FnOnce() -> bool,
+    send: impl FnMut(&[u32]) -> u32,
+) -> Result<(), &'static str> {
+    // A targeted click owns only the button. Never restore the pointer on exit.
+    if origin != point && !move_to(point) {
+        return Err("无法移动到目标位置");
     }
-    // SetCursorPos can change GetLastInputInfo. Compare a new stamp across
-    // the post-move window, DPI, clip and physical-button checks.
-    let moved = input::last_input();
-    let mut restore_stamp = moved;
-    let result = if game.valid()
-        && destination(point) == Some(absolute)
-        && on_game(game, point)
-        && !occupied()
-        && unchanged(point, cursor(), moved, input::last_input())
-        && ready(lease, captured, Instant::now())
-    {
-        let mut button = input::Button {
-            state: lease.0,
-            down: false,
-            send: |flags: &[u32]| {
-                let events = [
-                    mouse(flags[0], absolute),
-                    mouse(MOUSEEVENTF_LEFTUP, absolute),
-                ];
-                unsafe {
-                    SendInput(
-                        flags.len() as u32,
-                        events.as_ptr(),
-                        size_of::<INPUT>() as i32,
-                    )
-                }
-            },
-        };
-        let result = button.press(false);
-        let partial = button.down;
-        restore_stamp = input::last_input();
-        drop(button);
-        if partial {
-            use crate::diagnostics::{blocked, Feature, Reason};
-            blocked(Feature::Dialogue, Reason::Partial);
-        }
-        result
-    } else {
-        Err(CANCEL)
+    if !validate() {
+        return Err(CANCEL);
+    }
+    let mut button = input::Button {
+        state,
+        down: false,
+        send,
     };
-    if origin != point
-        && lease.valid()
-        && game.valid()
-        && on_game(game, origin)
-        && destination(origin).is_some()
-        && !occupied()
-        && unchanged(point, cursor(), restore_stamp, input::last_input())
-    {
-        unsafe {
-            SetCursorPos(origin.0, origin.1);
-        }
+    let result = button.press(false);
+    let partial = button.down;
+    drop(button);
+    if partial {
+        use crate::diagnostics::{blocked, Reason};
+        blocked(feature, Reason::Partial);
     }
     result
 }
@@ -192,6 +225,39 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn skip_requires_its_own_lease_and_bounded_native_coordinates() {
+        let r = RECT {
+            left: 0,
+            top: 0,
+            right: 1461,
+            bottom: 820,
+        };
+        let button = |x, y| Target::Skip(skip::Target::Button(x, y));
+        assert_eq!(mapped(r, button(1218, 49)), Some((1390, 56)));
+        assert_eq!(
+            mapped(r, Target::Skip(skip::Target::Feast)),
+            Some((685, 752))
+        );
+        assert_eq!(mapped(r, button(600, 660)), None);
+        assert_eq!(mapped(r, button(640, 702)), None);
+        assert_eq!(mapped(r, button(1270, 49)), None);
+        assert_eq!(mapped(r, button(1218, 85)), None);
+        let state = Control::default();
+        state.gate.store(SKIP, SeqCst);
+        let lease = state.reserve(SKIP).unwrap();
+        let t = Instant::now();
+        assert!(ready(SKIP, &lease, t, t));
+        assert!(!ready(DIALOGUE, &lease, t, t));
+        assert!(!ready(
+            SKIP,
+            &lease,
+            t,
+            t + MAX_AGE + Duration::from_millis(1)
+        ));
+        state.update(|v| v & !SKIP);
+        assert!(!ready(SKIP, &lease, t, t));
+    }
+    #[test]
     fn maps_arrow_on_negative_and_high_dpi_displays() {
         let r = RECT {
             left: -2560,
@@ -199,14 +265,14 @@ mod tests {
             right: 0,
             bottom: 0,
         };
-        assert_eq!(mapped(r, (640, 702)), Some((-1280, -36)));
+        assert_eq!(mapped(r, Target::Dialogue((640, 702))), Some((-1280, -36)));
         let r = RECT {
             left: 105,
             top: 39,
             right: 2025,
             bottom: 1119,
         };
-        assert_eq!(mapped(r, (640, 702)), Some((1065, 1092)));
+        assert_eq!(mapped(r, Target::Dialogue((640, 702))), Some((1065, 1092)));
         for target in [
             (631, 702),
             (649, 702),
@@ -214,9 +280,9 @@ mod tests {
             (640, 712),
             (i32::MAX, 0),
         ] {
-            assert_eq!(mapped(r, target), None);
+            assert_eq!(mapped(r, Target::Dialogue(target)), None);
         }
-        assert_eq!(mapped(RECT::default(), (640, 702)), None);
+        assert_eq!(mapped(RECT::default(), Target::Dialogue((640, 702))), None);
         assert!(!inside(r, (r.right, r.bottom - 1)));
     }
 
@@ -245,6 +311,51 @@ mod tests {
     }
 
     #[test]
+    fn targeted_click_never_returns_to_origin_even_on_cancel_or_partial_send() {
+        let point = (640, 702);
+        let origin = (50, 60);
+        let pair = vec![MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP];
+        for (valid, accepted, expected, events) in [
+            (false, 0, Err(CANCEL), vec![]),
+            (true, 0, Err(input::FAILED), vec![pair.clone()]),
+            (
+                true,
+                1,
+                Err(input::FAILED),
+                vec![pair.clone(), vec![MOUSEEVENTF_LEFTUP]],
+            ),
+            (true, 2, Ok(()), vec![pair]),
+        ] {
+            let state = Control::default();
+            let mut moves = Vec::new();
+            let mut sent = Vec::new();
+            let result = click_at(
+                &state,
+                Feature::Dialogue,
+                origin,
+                point,
+                |pos| {
+                    moves.push(pos);
+                    true
+                },
+                || valid,
+                |flags| {
+                    sent.push(flags.to_vec());
+                    if flags.len() == 2 {
+                        accepted
+                    } else {
+                        1
+                    }
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(moves, [point]);
+            assert_eq!(sent, events);
+            assert!(!state.down.load(SeqCst));
+        }
+    }
+
+    #[test]
     fn rejects_movement_expiry_and_revoked_lease() {
         let p = (640, 702);
         assert!(unchanged(p, Some(p), Some(2), Some(2)));
@@ -255,10 +366,15 @@ mod tests {
         state.gate.store(DIALOGUE, SeqCst);
         let lease = state.reserve(DIALOGUE).unwrap();
         let t = Instant::now();
-        assert!(ready(&lease, t, t));
-        assert!(!ready(&lease, t, t + MAX_AGE + Duration::from_millis(1)));
-        assert!(!ready(&lease, t + Duration::from_millis(1), t));
+        assert!(ready(DIALOGUE, &lease, t, t));
+        assert!(!ready(
+            DIALOGUE,
+            &lease,
+            t,
+            t + MAX_AGE + Duration::from_millis(1)
+        ));
+        assert!(!ready(DIALOGUE, &lease, t + Duration::from_millis(1), t));
         state.gate.store(0, SeqCst);
-        assert!(!ready(&lease, t, t));
+        assert!(!ready(DIALOGUE, &lease, t, t));
     }
 }

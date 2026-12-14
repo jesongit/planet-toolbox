@@ -8,20 +8,21 @@ export const features = [
   ['unlock', '自动录入图鉴'],
   ['dialogue', '自动对话'],
   ['shell', '自动赶海'],
+  ['skip', '自动跳过'],
 ] as const
 
 type Feature = typeof features[number][0]
 type Options = Record<Feature, boolean>
 type Status = Options & { message: string }
-type NativeStatus = Omit<Status, 'shell'> & { shell?: boolean }
+type NativeStatus = Omit<Status, 'shell' | 'skip'> & { shell?: boolean; skip?: boolean }
 type Request = (command: 'experience_status' | 'experience_configure', options?: Options) => Promise<NativeStatus>
 
-function normalize({ shell = false, ...rest }: NativeStatus): Status {
-  return { ...rest, shell }
+function normalize({ shell = false, skip = false, ...rest }: NativeStatus): Status {
+  return { ...rest, shell, skip }
 }
 
 export function useExperience(request: Request) {
-  const state = ref<Status>({ reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, message: '' })
+  const state = ref<Status>({ reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false, message: '' })
   const ready = ref(false)
   const saving = ref(false)
   const warning = ref('')
@@ -50,8 +51,8 @@ export function useExperience(request: Request) {
     // A status request started before this write must never overwrite its response.
     revision++
     saving.value = true
-    const { reel, catching, vault, feeding, unlock, dialogue, shell } = state.value
-    const next = { reel, catching, vault, feeding, unlock, dialogue, shell }
+    const { reel, catching, vault, feeding, unlock, dialogue, shell, skip } = state.value
+    const next = { reel, catching, vault, feeding, unlock, dialogue, shell, skip }
     next[key] = !next[key]
     try {
       state.value = normalize(await request('experience_configure', next))

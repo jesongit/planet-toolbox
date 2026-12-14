@@ -1,4 +1,8 @@
 //! Normalized BGRA frames only. See scripts/cooking_demo.py and scripts/cooking_templates.py.
+mod feast;
+// Empty lower part of a verified showcase, as in cooking_demo.py.
+pub(crate) const FEAST_X: i32 = 600;
+pub(crate) const FEAST_Y: i32 = 660;
 use std::sync::OnceLock;
 
 const STRIDE: usize = 1280 * 4;
@@ -10,6 +14,7 @@ const MATCH: f64 = 0.88;
 pub enum Signal {
     Start(i32, i32),
     Skip(i32, i32),
+    Feast,
     Reward(i32, i32),
     Quality,
     Confirm(i32, i32),
@@ -411,11 +416,53 @@ impl Templates {
     }
 }
 
+impl Signal {
+    pub(crate) fn is_skip(self) -> bool {
+        matches!(self, Self::Skip(..) | Self::Feast)
+    }
+}
+// Reject idle frames before evaluating the modal/menu templates. A candidate
+// must still pass the same conflict checks used by cooking.
+pub(crate) fn skip_prompt(frame: &[u8]) -> Option<Signal> {
+    if frame.len() != FRAME {
+        return None;
+    }
+    let t = templates();
+    // The triangular head and the separated vertical bar both have a bright
+    // core. Check their geometry cheaply before scanning every masked pixel.
+    // This filter can only veto a frame, never authorize a click.
+    let potential = (t.prompt.y..=t.prompt.y + t.prompt.h - t.h).any(|y| {
+        (t.prompt.x..=t.prompt.x + t.prompt.w - t.w).any(|x| {
+            let green = |dx: usize, dy: usize| frame[(y + dy) * STRIDE + (x + dx) * 4 + 1];
+            green(6, 10) >= 180
+                && green(17, 10) >= 180
+                && [6, 10, 14].into_iter().all(|dy| {
+                    let bar = green(17, dy);
+                    bar >= 160
+                        && bar.saturating_sub(green(15, dy).max(green(20, dy))) >= 12
+                        && green(6, dy).saturating_sub(green(2, dy)) >= 12
+                })
+        })
+    });
+    let feast = feast::visible(frame);
+    if !potential && !feast {
+        return None;
+    }
+    let skip = t.skip(frame);
+    if skip.is_none() && !feast {
+        return None;
+    }
+    Some(detect_with_skip(frame, skip))
+}
+
 /// Input is tightly packed 1280×720 BGRA. No alpha, resizing, session state or input handling.
 pub fn detect(frame: &[u8]) -> Signal {
     if frame.len() != FRAME {
         return Signal::Wait;
     }
+    detect_with_skip(frame, templates().skip(frame))
+}
+fn detect_with_skip(frame: &[u8], skip: Option<Signal>) -> Signal {
     let t = templates();
     let [title, cancel, missing, explore, reward, proceed, start, hq] = &t.plain;
     let mut table = Vec::new();
@@ -484,7 +531,8 @@ pub fn detect(frame: &[u8]) -> Signal {
                 b.peak(frame, &table, MATCH)
                     .is_some_and(|at| b.bright(frame, at))
             })
-            || t.skip(frame).is_some()
+            || skip.is_some()
+            || feast::visible(frame)
         {
             return Signal::Conflict;
         }
@@ -509,11 +557,23 @@ pub fn detect(frame: &[u8]) -> Signal {
             }
         }
     }
-    if let Some(skip) = t.skip(frame) {
+    if let Some(skip) = skip {
         if result != Signal::Wait {
             return Signal::Conflict;
         }
         result = skip;
+    }
+    if feast::visible(frame) {
+        if result != Signal::Wait {
+            return Signal::Conflict;
+        }
+        result = Signal::Feast;
+    }
+    if result.is_skip() {
+        integral(frame, proceed.roi, &mut table);
+        if proceed.peak(frame, &table, MATCH).is_some() {
+            return Signal::Conflict;
+        }
     }
     integral(frame, reward.roi, &mut table);
     if reward.peak(frame, &table, MATCH).is_some() {
@@ -554,6 +614,91 @@ mod tests {
             }
         }
         frame
+    }
+    // Synthetic shapes only. The same checkered strokes are rendered at two
+    // sizes so no reference screenshot or dish-specific template is needed.
+    fn showcase(keys: &[usize], matching: bool) -> Vec<u8> {
+        let mut frame = scene(keys, 35);
+        let mut paint = |x: usize, y: usize, w: usize, h: usize, bgr: [u8; 3]| {
+            for row in y..y + h {
+                for col in x..x + w {
+                    let i = row * STRIDE + col * 4;
+                    frame[i..i + 3].copy_from_slice(&bgr);
+                }
+            }
+        };
+        let white = [210, 245, 255];
+        let yellow = [60, 195, 245];
+        for (x, y, w, h) in [
+            (48, 34, 15, 12),
+            (58, 48, 8, 18),
+            (274, 34, 12, 13),
+            (267, 49, 7, 18),
+            (239, 37, 4, 14),
+            (239, 57, 4, 4),
+            (43, 84, 345, 5),
+        ] {
+            paint(x, y, w, h, white);
+        }
+        for i in 0..3 {
+            paint(93 + 29 * i, 37, 10, 22, white);
+            paint(177 + 25 * i, 605, 9, 18, white);
+        }
+        for (x, y, w, h) in [(176, 35, 57, 27), (123, 603, 49, 23)] {
+            for row in 0..8 {
+                for col in 0..16 {
+                    if (row + col) % 2 == 0 && (matching || y == 35)
+                        || (!matching && y == 603 && row < 4)
+                    {
+                        paint(
+                            x + col * w / 16,
+                            y + row * h / 8,
+                            (col + 1) * w / 16 - col * w / 16,
+                            (row + 1) * h / 8 - row * h / 8,
+                            white,
+                        );
+                    }
+                }
+            }
+        }
+        paint(44, 124, 173, 8, yellow);
+        paint(50, 619, 50, 50, yellow);
+        paint(590, 655, 16, 8, [50; 3]);
+        frame
+    }
+    #[test]
+    fn showcase_needs_matching_titles_clear_landing_and_no_other_controls() {
+        assert_eq!(detect(&showcase(&[], true)), Feast);
+        assert_eq!(detect(&showcase(&[], false)), Wait);
+        for (x, y, w, h) in [
+            (40, 26, 32, 44),
+            (260, 26, 32, 44),
+            (90, 35, 30, 27),
+            (43, 80, 300, 25),
+            (43, 120, 200, 32),
+            (40, 609, 72, 70),
+            (124, 602, 120, 25),
+            (580, 650, 40, 20),
+        ] {
+            let mut frame = showcase(&[], true);
+            for row in y..y + h {
+                frame[row * STRIDE + x * 4..row * STRIDE + (x + w) * 4].fill(35);
+            }
+            assert_eq!(detect(&frame), Wait, "{x},{y}");
+        }
+        for (key, expected) in [
+            (0, Quality),
+            (1, Quality),
+            (2, Missing),
+            (3, Missing),
+            (4, Conflict),
+            (5, Wait), // Continue alone obscures the showcase landing.
+            (6, Conflict),
+            (7, Conflict),
+            (8, Conflict),
+        ] {
+            assert_eq!(detect(&showcase(&[key], true)), expected, "{key}");
+        }
     }
     #[test]
     fn confirm_requires_both_anchors_and_visible_label() {
@@ -616,6 +761,31 @@ mod tests {
         assert_eq!(detect(&scene(&[4, 5], 35)), Reward(640, 652));
     }
     #[test]
+    fn standalone_skip_requires_a_real_target_and_all_conflict_regions() {
+        use crate::realtime::scaler::{Area, Scaler};
+        let mut sampled = vec![0; FRAME];
+        let plan = Scaler::assists(1280, 720, false, false, true);
+        for (keys, expected) in [
+            (&[8][..], Some(Skip(1218, 49))),
+            (&[8, 6], Some(Conflict)),
+            (&[8, 0], Some(Quality)),
+            (&[8, 2], Some(Missing)),
+            (&[8, 4], Some(Conflict)),
+            (&[8, 5], Some(Conflict)),
+            (&[6], None),
+            (&[4, 5], None),
+            (&[], None),
+        ] {
+            plan.render(&scene(keys, 35), Area(0, 0, 1280, 720), &mut sampled);
+            assert_eq!(skip_prompt(&sampled), expected, "{keys:?}");
+        }
+        plan.render(&showcase(&[], true), Area(0, 0, 1280, 720), &mut sampled);
+        assert_eq!(skip_prompt(&sampled), Some(Feast));
+        assert_eq!(skip_prompt(&[]), None);
+        let disabled = Scaler::assists(1280, 720, false, false, false);
+        assert_eq!(disabled.crop, Area(269, 78, 1280, 592));
+    }
+    #[test]
     fn masked_skip_and_pixel_guard() {
         for bg in [30, 100, 180] {
             let mut frame = scene(&[8], bg);
@@ -640,6 +810,7 @@ mod tests {
         }
         assert!(templates().icons[0].score(&frame, 39 * STRIDE + 1208 * 4) < MATCH);
         assert_eq!(detect(&frame), Skip(1219, 49));
+        assert_eq!(skip_prompt(&frame), Some(Skip(1219, 49)));
     }
     #[test]
     #[ignore = "local BGRA stream only: pipe normalized frames, never store them"]
