@@ -13,15 +13,15 @@ use std::{
     process, ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
         },
         Threading::{
-            CreateMutexW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW,
+            WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         },
     },
 };
@@ -50,6 +50,23 @@ impl Lock {
             Ok(guard)
         }
     }
+}
+
+// GetModuleFileNameW (std::env::current_exe) can retain the launch name
+// after a live rename. Both ends of handoff must use the same OS image query.
+fn image_path(process: HANDLE) -> io::Result<PathBuf> {
+    let mut path = vec![0u16; 32768];
+    let mut n = path.len() as u32;
+    // SAFETY: the caller keeps the process handle alive and n bounds the UTF-16 buffer.
+    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut n) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OsString::from_wide(&path[..n as usize]).into())
+}
+
+pub(super) fn current_image() -> io::Result<PathBuf> {
+    // SAFETY: GetCurrentProcess returns the process pseudo-handle, never closed by the caller.
+    image_path(unsafe { GetCurrentProcess() })
 }
 
 pub(super) struct Parent {
@@ -84,14 +101,9 @@ impl Parent {
                 return Err(io::Error::last_os_error());
             }
             let process = File::from_raw_handle(h);
-            let mut path = vec![0u16; 32768];
-            let mut n = path.len() as u32;
-            if QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut n) == 0 {
-                return Err(io::Error::last_os_error());
-            }
             Ok(Self {
                 process,
-                exe: OsString::from_wide(&path[..n as usize]).into(),
+                exe: image_path(h)?,
             })
         }
     }

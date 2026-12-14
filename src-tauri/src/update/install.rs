@@ -149,7 +149,12 @@ impl Snapshot {
 
 // Same-volume temporary file + atomic rename. The signed digest is checked on
 // the final staged bytes, so changing download.bin cannot change what we run.
-fn replace(source: &Path, target: &Path, release: Option<&Release>) -> io::Result<()> {
+fn replace(
+    source: &Path,
+    target: &Path,
+    release: Option<&Release>,
+    expected_target: &str,
+) -> io::Result<()> {
     use std::io::{Seek, SeekFrom};
     let mut temp = NamedTempFile::new_in(target.parent().ok_or_else(|| invalid("无效路径"))?)?;
     let count = io::copy(&mut exclusive(source)?, &mut temp)?;
@@ -157,6 +162,13 @@ fn replace(source: &Path, target: &Path, release: Option<&Release>) -> io::Resul
     if let Some(r) = release {
         temp.seek(SeekFrom::Start(0))?;
         check_hash(r, count, digest(temp.as_file_mut())?).map_err(invalid)?;
+    }
+    // A user can move the program again after its process exits. Do not
+    // overwrite an unrelated file that has since taken the same name.
+    if !valid_item(target)?.is_file()
+        || format!("{:x}", digest(&mut exclusive(target)?)?.finalize()) != expected_target
+    {
+        return Err(invalid("程序文件已改变，已停止替换"));
     }
     temp.persist(target).map_err(|e| e.error)?;
     Ok(())
@@ -193,9 +205,9 @@ fn signal(value: &str) -> io::Result<()> {
     out.flush()
 }
 
-pub fn ready(app: &tauri::AppHandle, failed: bool) -> Option<String> {
+pub fn ready(app: &tauri::AppHandle, failed: bool) -> (bool, Option<String>) {
     if !WAITING.swap(false, Ordering::AcqRel) {
-        return None;
+        return (!failed, None);
     }
     let restored = ROLLED_BACK.swap(false, Ordering::AcqRel);
     #[cfg(feature = "update-test")]
@@ -204,22 +216,60 @@ pub fn ready(app: &tauri::AppHandle, failed: bool) -> Option<String> {
         if !restored {
             app.exit(42);
         }
-        return Some("已恢复原版本，但无法确认手账，请保留备份并检查数据。".into());
+        return (
+            false,
+            Some("已恢复原版本，但无法确认手账，请保留备份并检查数据。".into()),
+        );
     }
     if let Err(e) = signal(&app.package_info().version.to_string()) {
-        return Some(format!("无法确认更新结果，请保留备份。{e}"));
+        return (false, Some(format!("无法确认更新结果，请保留备份。{e}")));
     }
-    restored.then(|| "更新未完成，已恢复原版本和用户数据。".into())
+    (
+        true,
+        restored.then(|| "更新未完成，已恢复原版本和用户数据。".into()),
+    )
+}
+
+#[cfg(windows)]
+fn running_image() -> io::Result<File> {
+    let path = os::current_image()?;
+    if !valid_item(&path)?.is_file()
+        || path
+            .extension()
+            .is_none_or(|x| !x.eq_ignore_ascii_case("exe"))
+    {
+        return Err(invalid("当前程序不是有效的 EXE 文件"));
+    }
+    // Pin against writes and further renames until the worker verifies its parent.
+    // Never fall back to the launch path, which may now hold an unrelated file.
+    let image = exclusive(&path)?;
+    if os::current_image()? != path {
+        return Err(invalid("程序路径在准备更新时发生变化"));
+    }
+    Ok(image)
 }
 
 #[cfg(windows)]
 pub fn handoff(stage: TempDir) -> super::Result<()> {
+    let mut image = running_image().map_err(|e| {
+        format!("无法读取正在运行的程序。请从托盘退出工具箱，从当前文件位置重新打开后再更新。{e}")
+    })?;
     let run = || -> io::Result<()> {
         let runner = stage.path().join(RUNNER);
         let mut file = File::create_new(&runner)?;
-        io::copy(&mut File::open(env::current_exe()?)?, &mut file)?;
+        io::copy(&mut image, &mut file)?;
         file.sync_all()?;
         drop(file);
+        // Reopen and verify the staged bytes under a read-only share before
+        // CreateProcess. Keep both files pinned through the worker handshake.
+        if !valid_item(&runner)?.is_file() {
+            return Err(invalid("更新助手路径异常"));
+        }
+        let mut staged = exclusive(&runner)?;
+        std::io::Seek::rewind(&mut image)?;
+        if digest(&mut staged)?.finalize() != digest(&mut image)?.finalize() {
+            return Err(invalid("更新助手副本校验失败"));
+        }
         let mut child = Command::new(&runner)
             .arg(HELPER)
             .stdin(Stdio::piped())
@@ -240,7 +290,7 @@ pub fn handoff(stage: TempDir) -> super::Result<()> {
 
 #[cfg(windows)]
 fn worker(id: &str, current: &str) -> io::Result<()> {
-    let this = env::current_exe()?;
+    let this = os::current_image()?;
     let stage = os::stage(&this)?;
     let parent = os::Parent::open()?;
     let target = &parent.exe;
@@ -340,10 +390,11 @@ fn run_transaction(
     };
     let previous = backup.root.join("previous.exe");
     let mut pinned = exclusive(&previous)?;
-    if digest(&mut pinned)?.finalize() != digest(&mut exclusive(&env::current_exe()?)?)?.finalize()
-    {
+    let old_hash = digest(&mut pinned)?.finalize();
+    if old_hash != digest(&mut running_image()?)?.finalize() {
         return Err(invalid("旧版本备份校验失败"));
     }
+    let old_hash = format!("{old_hash:x}");
     let expected = retention::fingerprint(id, &backup.root)?;
     let note = backup.begin(target)?;
     *safe_to_restart = false;
@@ -354,7 +405,7 @@ fn run_transaction(
             backup.root.display()
         ))
     };
-    if let Err(e) = retry(|| replace(source, target, Some(r))) {
+    if let Err(e) = retry(|| replace(source, target, Some(r), &old_hash)) {
         fs::remove_file(&note).map_err(blocked)?;
         *safe_to_restart = true;
         return Err(e);
@@ -362,6 +413,11 @@ fn run_transaction(
     #[cfg(feature = "update-test")]
     let fault = env::var("PLANET_UPDATE_TEST_FAIL").unwrap_or_default();
     let launch = || -> io::Result<Child> {
+        if !valid_item(target)?.is_file() {
+            return Err(invalid("更新程序路径异常"));
+        }
+        let mut candidate = exclusive(target)?;
+        check_hash(r, candidate.metadata()?.len(), digest(&mut candidate)?).map_err(invalid)?;
         #[cfg(feature = "update-test")]
         if matches!(fault.as_str(), "journal" | "roaming") {
             fs::write(backup.data[0].join("offline-check.bin"), b"changed")?;
@@ -403,7 +459,7 @@ fn run_transaction(
                     }
                     Ok(())
                 },
-                || retry(|| replace(&previous, target, None)),
+                || retry(|| replace(&previous, target, None, &r.sha256)),
             )
         };
         restore().map_err(|e| blocked(invalid(format!("{error}\n回滚未完成 {e}"))))?;
@@ -423,7 +479,7 @@ fn run_transaction(
 #[cfg(windows)]
 fn clean_worker(parent: os::Parent, id: &str, restored: bool) -> io::Result<()> {
     let reference = if restored {
-        env::current_exe()?
+        os::current_image()?
     } else {
         let name = env::args_os()
             .nth(2)
@@ -554,6 +610,46 @@ mod tests {
         assert!(child.wait().unwrap().success());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn worker_source_tracks_live_rename_and_ignores_reused_launch_name() {
+        const TEST_CHILD: &str = "PLANET_TEST_RENAME_CHILD";
+        if env::var_os(TEST_CHILD).is_some() {
+            writeln!(io::stdout()).unwrap();
+            signal("loaded").unwrap();
+            {
+                io::stdin().read_exact(&mut [0; 2]).unwrap();
+                let current = os::current_image().unwrap();
+                assert!(current.ends_with("运行中改名.exe"));
+                let mut pinned = running_image().unwrap();
+                // The worker must be able to validate the same image concurrently.
+                let mut worker = exclusive(&current).unwrap();
+                assert_eq!(
+                    digest(&mut pinned).unwrap().finalize(),
+                    digest(&mut worker).unwrap().finalize()
+                );
+            }
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("toolbox.exe");
+        let renamed = temp.path().join("运行中改名.exe");
+        fs::copy(env::current_exe().unwrap(), &original).unwrap();
+        let mut child = Command::new(&original)
+            .args(["--exact", "update::install::tests::worker_source_tracks_live_rename_and_ignores_reused_launch_name", "--nocapture"])
+            .env(TEST_CHILD, "1")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        wait_line(&mut child, format!("{OK}loaded"), 10).unwrap();
+        fs::rename(&original, &renamed).unwrap();
+        File::create_new(&original)
+            .unwrap()
+            .write_all(b"unrelated")
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"go").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read(original).unwrap(), b"unrelated");
+    }
+
     #[test]
     fn restores_exe_empty_dirs_nested_webview_and_missing_roaming() {
         let temp = tempfile::tempdir().unwrap();
@@ -576,7 +672,13 @@ mod tests {
         fs::write(local.join("added"), b"new").unwrap();
         fs::create_dir(&roaming).unwrap();
         fs::write(&target, b"new").unwrap();
-        replace(&snapshot.root.join("previous.exe"), &target, None).unwrap();
+        replace(
+            &snapshot.root.join("previous.exe"),
+            &target,
+            None,
+            &format!("{:x}", Sha256::digest(b"new")),
+        )
+        .unwrap();
         snapshot.restore(|_| Ok(()), || Ok(())).unwrap();
         assert_eq!(fs::read(target).unwrap(), b"binary");
         assert_eq!(fs::read(database.join("0001.ldb")).unwrap(), b"journal");
@@ -762,10 +864,15 @@ mod tests {
             url: String::new(),
             notes: String::new(),
         };
-        assert!(replace(&source, &target, Some(&release)).is_err());
+        let old_hash = format!("{:x}", Sha256::digest(b"old"));
+        assert!(replace(&source, &target, Some(&release), &old_hash).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"old");
         fs::write(&source, b"new").unwrap();
-        replace(&source, &target, Some(&release)).unwrap();
+        fs::write(&target, b"unrelated").unwrap();
+        assert!(replace(&source, &target, Some(&release), &old_hash).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+        fs::write(&target, b"old").unwrap();
+        replace(&source, &target, Some(&release), &old_hash).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
     }
 }

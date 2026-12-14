@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import BackupPanel from '../BackupPanel.vue'
 import DiagnosticsSettings from './DiagnosticsSettings.vue'
-import { update, available, checkUpdate, installUpdate, toggleAutomatic } from '../updates'
+import { update, checkUpdate, installUpdate, toggleAutomatic } from '../updates'
 import changelog from '../../CHANGELOG.md?raw'
 import cookingLicense from '../../offline/maapetit/v0.2.6-beta.3/LICENSE?raw'
 const mib = (bytes: number) => (bytes / 1048576).toFixed(1) + ' MiB'
@@ -51,26 +51,29 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
     <template v-if="native">
       <h2>版本与更新</h2>
       <div class="group updates">
-        <div class="pref">
+        <div class="pref update-header">
           <span>星笺工具箱 <button class="version" title="更新记录与第三方许可" :aria-label="`v${update.version} 更新记录与第三方许可`" :aria-expanded="showVersion" @click="showVersion = !showVersion">v{{ update.version }}</button></span>
-          <button class="refresh" :disabled="update.checking || update.installing" @click="checkUpdate()">{{ update.checking ? '检查中…' : '检查更新' }}</button>
+          <div class="update-actions">
+            <button v-if="update.release?.available" class="refresh install" :disabled="update.checking || update.installing" @click="installUpdate">{{ update.installing ? '更新中…' : '更新并重启' }}</button>
+            <button class="refresh" :disabled="update.checking || update.installing" @click="checkUpdate()">{{ update.checking ? '检查中…' : '检查更新' }}</button>
+          </div>
         </div>
-        <div v-if="showVersion" class="version-info">
-          <p class="capture-result" tabindex="0" aria-label="更新记录">{{ changelog }}</p>
-          <small>烹饪模板来自 MaaPetit v0.2.6-beta.3，采用 AGPL-3.0 许可。</small>
-          <pre tabindex="0" aria-label="识别模板许可全文">{{ cookingLicense }}</pre>
-        </div>
-        <div class="pref">后台自动检查<button role="switch" aria-label="后台自动检查更新" :aria-checked="update.automatic" @click="toggleAutomatic" /></div>
+        <small v-if="update.installError" class="warning" role="alert" @vue:mounted="$event.el?.scrollIntoView({ block: 'nearest' })">更新未完成。{{ update.installError }}</small>
         <small v-if="update.recovery" class="warning" role="alert">{{ update.recovery }}</small>
         <small v-if="update.status" role="status">{{ update.status }}</small>
         <template v-if="update.progress?.phase === 'downloading'">
           <progress aria-label="更新下载进度" :value="update.progress.downloaded" :max="update.progress.total || 1" />
           <small>{{ mib(update.progress.downloaded) }} / {{ mib(update.progress.total) }}</small>
         </template>
+        <div v-if="showVersion" class="version-info">
+          <p class="capture-result" tabindex="0" aria-label="更新记录">{{ changelog }}</p>
+          <small>烹饪模板来自 MaaPetit v0.2.6-beta.3，采用 AGPL-3.0 许可。</small>
+          <pre tabindex="0" aria-label="识别模板许可全文">{{ cookingLicense }}</pre>
+        </div>
+        <div class="pref">后台自动检查<button role="switch" aria-label="后台自动检查更新" :aria-checked="update.automatic" @click="toggleAutomatic" /></div>
         <template v-if="update.release?.available">
+          <small>更新包 {{ mib(update.release.size) }}。更新前会备份本机数据，重启后点击托盘图标打开。</small>
           <p class="capture-result">{{ update.release.notes }}</p>
-          <small>更新前会备份本机数据，重启后点击托盘图标打开。</small>
-          <button v-if="available" class="refresh install" :disabled="update.checking" @click="installUpdate">更新并重启 · {{ mib(update.release.size) }}</button>
         </template>
         <small v-if="update.checked">上次检查 {{ update.checked }}</small>
       </div>
@@ -128,5 +131,10 @@ p { text-align: center; }
 .last-capture summary { color: var(--blue-ink); font-size: 12px; padding: 6px 0; cursor: pointer; }
 .updates pre { max-height: 160px; margin: 5px 0; overflow: auto; white-space: pre-wrap; font-size: 12px; }
 .updates progress { width: 100%; height: 7px; accent-color: var(--blue-book); }
-.updates .install { width: 100%; margin: 6px 0; min-height: 30px; }
+.update-header { flex-wrap: wrap; padding: 6px 0; }
+.update-header > span { white-space: nowrap; }
+.update-actions { display: flex; margin-left: auto; gap: 4px; }
+.update-actions button { padding: 0 6px; }
+.updates .install { background: var(--yellow-soft); color: var(--ink); }
+.updates .warning { text-align: left; white-space: pre-wrap; }
 </style>
