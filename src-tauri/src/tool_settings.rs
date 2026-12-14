@@ -61,7 +61,7 @@ impl Default for Settings {
         Self {
             experience: Experience {
                 reel: true,
-                vault: true,
+                feeding: true,
                 dialogue: true,
                 skip: true,
                 unlock: true,

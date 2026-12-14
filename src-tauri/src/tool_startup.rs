@@ -66,8 +66,14 @@ mod tests {
         assert!(new.settings_ready && !new.restored);
         let defaults = saved.unwrap();
         let e = defaults.experience;
-        assert!(e.vault && e.reel && e.dialogue && e.skip && e.unlock);
-        assert!(!e.catching && !e.shell && !e.feeding);
+        assert!(e.feeding && e.reel && e.dialogue && e.skip && e.unlock);
+        assert!(!e.catching && !e.shell && !e.vault);
+        let mut previous = defaults;
+        previous.experience.feeding = false;
+        previous.experience.vault = true;
+        let (existing, saved) = preferences(true, || Ok(Some(previous)));
+        assert!(existing.restored);
+        assert_eq!(saved, Some(previous));
         assert_eq!(defaults.cooking, tool_settings::Cooking::default());
         let off = tool_settings::Settings {
             experience: tool_settings::Experience::default(),
