@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { setImmediate as settle } from 'node:timers/promises'
+import { createRenderer, ref } from 'vue'
+import { useMarket } from '../src/market.ts'
+import { startMarket } from '../src/market-refresh.ts'
+import { useWindowVisible } from '../src/window-visible.ts'
+
+function mount(t, load, browse) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-13T12:01:00+08:00') })
+  const query = Promise.withResolvers(), calls = [], demand = ref(false)
+  let changed, market
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false })
+  globalThis.window = Object.assign(new EventTarget(), {
+    __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    __TAURI_INTERNALS__: {
+      transformCallback(cb) { changed = value => cb({ payload: value }); return 1 },
+      async invoke(name, args) {
+        if (name === 'toolbox_visible') return query.promise
+        if (name === 'read_market') { calls.push(args); throw Error('模拟断网') }
+        return 1
+      },
+    },
+  })
+  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
+  const app = renderer.createApp({ setup() {
+    const visible = useWindowVisible(true)
+    market = browse ? browse(visible) : useMarket({ minutes: 5 }, demand, visible, load)
+    return () => null
+  } })
+  app.mount({})
+  t.after(() => { app.unmount(); delete globalThis.window; delete globalThis.document })
+  return { calls, demand, query, market, show: value => changed(value) }
+}
+
+const directory = { startMarket, marketItem: () => undefined }
+
+test('每日启动不加载市场，隐藏事件优先于迟到查询，恢复后按需刷新，离开市场暂停', async t => {
+  let loads = 0
+  const s = mount(t, async () => { loads++; return directory })
+  await settle()
+  s.show(false)
+  s.query.resolve(true)
+  s.demand.value = true
+  await settle()
+  assert.equal(loads, 0)
+  s.demand.value = false
+  s.show(true)
+  await settle()
+  t.mock.timers.tick(30 * 60000)
+  assert.equal(loads, 0)
+  s.demand.value = true
+  await settle()
+  assert.equal(s.calls.length, 3)
+  s.show(false)
+  await settle()
+  t.mock.timers.tick(30 * 60000)
+  assert.equal(s.calls.length, 3)
+  s.show(true)
+  await settle()
+  assert.equal(s.calls.length, 6)
+  s.demand.value = false
+  await settle()
+  t.mock.timers.tick(30 * 60000)
+  assert.equal(s.calls.length, 6)
+  assert.equal(loads, 1)
+})
+
+test('设置页首次手动刷新只请求一次，文档隐藏时不请求，恢复不启动定时轮询', async t => {
+  const s = mount(t, async () => directory)
+  s.query.resolve(true)
+  await settle()
+  s.market.refresh()
+  s.market.refresh()
+  await settle()
+  assert.equal(s.calls.length, 3)
+  assert.ok(s.calls.every(call => call.fresh))
+  document.hidden = true
+  document.dispatchEvent(new Event('visibilitychange'))
+  s.market.refresh()
+  document.hidden = false
+  document.dispatchEvent(new Event('visibilitychange'))
+  await settle()
+  t.mock.timers.tick(30 * 60000)
+  assert.equal(s.calls.length, 3)
+})
+
+test('首次异步加载市场期间收起到托盘，目录返回后不发请求', async t => {
+  const pending = Promise.withResolvers()
+  const s = mount(t, () => pending.promise)
+  s.demand.value = true
+  s.query.resolve(true)
+  await settle()
+  assert.equal(s.market.busy.value, true)
+  s.show(false)
+  pending.resolve(directory)
+  await settle()
+  assert.equal(s.market.busy.value, false)
+  assert.equal(s.calls.length, 0)
+})
+
+test('真实速查中本地范围不触发行情，全局搜索、市场范围及市场固定项恢复按需刷新', async t => {
+  const { useBrowse } = await import('../src/components/useBrowse.ts')
+  const fixed = ref([]), recent = ref(['market:crops:7'])
+  const s = mount(t, null, visible => useBrowse({ fixed, recent }, () => 0,
+    { startup: 'life', showRecent: false, minutes: 5 }, visible))
+  const { query, changeScope, navigate } = s.market
+  s.query.resolve(true)
+  query.value = '小麦'
+  await settle()
+  assert.equal(s.calls.length, 0)
+  changeScope('all')
+  await settle()
+  assert.equal(s.calls.length, 3)
+  query.value = ''
+  await settle()
+  t.mock.timers.tick(600000)
+  assert.equal(s.calls.length, 3)
+  fixed.value = ['market:crops:7']
+  await settle()
+  assert.equal(s.calls.length, 6)
+  navigate('daily')
+  await settle()
+  t.mock.timers.tick(600000)
+  assert.equal(s.calls.length, 6)
+  changeScope('market')
+  await settle()
+  assert.equal(s.calls.length, 9)
+})

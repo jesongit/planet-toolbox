@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { decodeTemplates, recognize, recognizeUnlock, mergeScan } from './capture'
@@ -7,24 +7,27 @@ import { createAutoUnlock } from './autoUnlock'
 import { decodeCooking } from './proficiency'
 import cookingUrl from './proficiency.bin?url'
 import templateUrl from './capture-templates.bin?url'
-import { items, scopes, type Item, type Scope } from './model'
+import { items } from './recognition-items'
+import { scopes, type Item, type Scope } from './catalog-core'
+import { useWindowVisible } from './window-visible'
 import { useBrowse, pages as tabs, channels, books, filters, labelOf } from './components/useBrowse'
 import Tools from './components/Tools.vue'
-import Islands from './Islands.vue'
 import Daily from './components/Daily.vue'
-import Achievement from './components/Achievement.vue'
-import FriendInfo from './components/FriendInfo.vue'
 import StartupNotice from './components/StartupNotice.vue'
-import Settings from './components/Settings.vue'
 import { available, update, useUpdates } from './updates'
 import { parsePreferences, preferencesKey } from './preferences'
-import Offers from './components/Offers.vue'
 import PinButton from './components/PinButton.vue'
-import RecipeSlots from './components/RecipeSlots.vue'
 import ItemIcon from './components/ItemIcon.vue'
 import MarkButtons from './components/MarkButtons.vue'
 import { useJournal } from './components/useJournal'
 import { createNotice } from './notice'
+
+const Islands = defineAsyncComponent(() => import('./Islands.vue'))
+const Achievement = defineAsyncComponent(() => import('./components/Achievement.vue'))
+const FriendInfo = defineAsyncComponent(() => import('./components/FriendInfo.vue'))
+const Settings = defineAsyncComponent(() => import('./components/Settings.vue'))
+const RecipeSlots = defineAsyncComponent(() => import('./components/RecipeSlots.vue'))
+const Offers = defineAsyncComponent(() => import('./components/Offers.vue'))
 
 const themeKey = 'xingjian.toolbox.theme'
 const night = ref(false)
@@ -51,6 +54,7 @@ const input = ref<HTMLInputElement>()
 const results = ref<HTMLElement>()
 const daily = ref<InstanceType<typeof Daily>>()
 const native = isTauri()
+const windowVisible = useWindowVisible(native)
 const message = ref('')
 let timer: number
 const notify = createNotice(native ? invoke : undefined, text => {
@@ -67,8 +71,10 @@ watch(prefs, value => {
 const { marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
 const { navigate, islandView, query, scope, tab, book, channel, filter, rows, shortcuts, quick, changeScope, cycle,
-  canFilter, refreshing, marketVisible, status, refresh } = useBrowse({ fixed, recent }, valueOf, prefs.value)
+  canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
+const settingsLoaded = ref(false)
 watch(tab, (next, previous) => {
+  if (next === 'settings') settingsLoaded.value = true
   if (previous === 'settings' && next !== previous) document.querySelector<HTMLDialogElement>('.backup-panel dialog[open]')?.close()
 })
 const scopeHint = computed(() => ({ all: '名称、拼音、材料、玩家号…', market: '商品、作物或玩家号…', life: '动植物、天气、栖息地…', cooking: '菜名、食材或厨具…', furniture: '家具名、套装或材料…' })[scope.value])
@@ -172,7 +178,7 @@ function keys(event: KeyboardEvent) {
     }
     return
   }
-  if (key === 'tab' && !event.ctrlKey && !event.altKey && (event.target === input.value || event.target === document.body)) {
+  if (key === 'tab' && !event.ctrlKey && !event.altKey && event.target === input.value) {
     event.preventDefault()
     cycle(event.shiftKey ? -1 : 1)
     focusSearch()
@@ -312,9 +318,9 @@ onUnmounted(() => {
       <nav aria-label="主菜单">
         <button v-for="(label, id) in tabs" :key="id" :aria-pressed="tab === id" @click="navigate(id); focusSearch()">{{ label }}<span v-if="id === 'settings' && available" aria-label="有新版本" style="color:var(--blue-ink)"> •</span></button>
       </nav>
-      <Tools v-show="tab === 'tools'" :visible="tab === 'tools'" @notify="notify" />
+      <Tools v-show="tab === 'tools'" :visible="windowVisible && tab === 'tools'" @notify="notify" />
       <Daily v-if="tab === 'daily'" ref="daily" />
-      <Settings :visible="tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
+      <Settings v-if="settingsLoaded" :visible="windowVisible && tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
         :native="native" :pinned="pinned" :busy="busy" @pin="pin" :status="status" :refreshing="refreshing" @theme="switchTheme" @save-opacity="saveOpacity" @refresh="refresh" />
       <template v-if="tab !== 'settings' && tab !== 'daily' && tab !== 'tools'">
         <div v-if="tab === 'atlas'" class="subnav atlas" role="group" aria-label="图鉴分类">
@@ -367,7 +373,11 @@ onUnmounted(() => {
             </template>
           </article>
           <div v-if="!rows.length" class="empty">
-            <template v-if="quick && scope === 'all' && !shortcuts.length && filter === 'all'">
+            <template v-if="catalogStatus">
+              <p>{{ catalogStatus }}</p>
+              <button v-if="catalogStatus.includes('失败')" class="soft" @click="retryCatalog">重试</button>
+            </template>
+            <template v-else-if="quick && scope === 'all' && !shortcuts.length && filter === 'all'">
               <img src="/brand/hyg-favicon-48.webp" width="48" height="48" alt="" />
               <strong>把常查的图鉴放在这里</strong>
               <p>搜索名称或选择分类，点图钉固定。<br>{{ prefs.showRecent ? '最近查看和标记的条目会排在下方。' : '可在设置中开启最近查看。' }}</p>

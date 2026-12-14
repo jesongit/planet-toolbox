@@ -7,11 +7,11 @@ type Publish = (rows: Item[], busy: boolean, status: string) => void
 const names = { crops: '菜市', consignments: '寄售', shop: '商店' }
 
 // Each board owns its retry and expiry. A slow shop must not delay the crop reset.
-export function startMarket(read: Read, lookup: Lookup, publish: Publish, minutes = 5) {
+export function startMarket(read: Read, lookup: Lookup, publish: Publish, minutes = 5, active = true) {
   let interval = minutes * 60_000
   const nextReset = (section: Section, now: number) => Date.parse((section === 'crops' ? cropPeriod : shopPeriod)(now).resetAt)
   const boards = sections.map(section => ({ section, snapshot: cachedBoard(section, lookup, Date.now()),
-    reset: nextReset(section, Date.now()), generation: 0, failed: false, retry: false, pending: false, next: 0 }))
+    reset: nextReset(section, Date.now()), generation: 0, failed: false, retry: false, pending: false, fresh: false, next: 0 }))
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadlines = new Set<ReturnType<typeof setTimeout>>()
@@ -26,7 +26,7 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       previous = snapshots
       rows = snapshots.flatMap(s => s.rows)
     }
-    let status = rows.length ? '正在更新' : '读取中'
+    let status = busy ? (rows.length ? '正在更新' : '读取中') : '等待更新'
     if (failed.length) status = `${failed.join('、')}刷新失败${rows.length ? ' · 保留当期数据' : ''}`
     else if (!busy && snapshots.length) {
       const updated = new Date(Math.min(...snapshots.map(s => s.received)))
@@ -81,6 +81,8 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       // 未拿到过报价也要准点刷新。换期请求接管该板块，旧请求不再写缓存。
       const reset = now >= (hit?.expires ?? board.reset) || !!hit && now < hit.received
       if (reset) {
+        board.generation++
+        board.fresh = board.section === 'crops'
         board.reset = nextReset(board.section, now)
         board.pending = false
         board.failed = false
@@ -88,9 +90,13 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
         saveBoard(board.section)
         board.next = 0
       }
-      if (!board.pending && (manual || now >= board.next)) void load(board, manual || (reset && board.section === 'crops'))
-      if (!board.pending) wake = Math.min(wake, board.next)
-      wake = Math.min(wake, board.snapshot?.expires ?? board.reset)
+      // 暂停轮询后仅保留当期缓存的失效计时，不从超时、重试或换期路径发起请求。
+      if (!board.pending && (manual || (active && now >= board.next))) {
+        void load(board, manual || board.fresh)
+        board.fresh = false
+      }
+      if (active && !board.pending) wake = Math.min(wake, board.next)
+      if (active || board.snapshot) wake = Math.min(wake, board.snapshot?.expires ?? board.reset)
     }
     if (Number.isFinite(wake)) timer = setTimeout(tick, Math.max(0, wake - Date.now()))
     render()
@@ -108,7 +114,8 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       tick()
     },
     refresh() { if (!boards.some(b => b.pending)) tick(true) },
-    resume() { tick() },
+    pause() { active = false; tick() },
+    resume() { active = true; tick() },
     stop() {
       stopped = true
       clearTimeout(timer)

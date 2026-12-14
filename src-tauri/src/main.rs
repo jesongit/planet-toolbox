@@ -89,7 +89,21 @@ fn hotkey_ready(state: tauri::State<'_, HotkeyReady>) -> bool {
 
 #[tauri::command]
 fn hide_window(window: WebviewWindow) -> tauri::Result<()> {
-    window.hide()
+    window.hide()?;
+    report_visibility(&window, false);
+    Ok(())
+}
+
+#[tauri::command]
+fn toolbox_visible(window: WebviewWindow) -> tauri::Result<bool> {
+    Ok(window.is_visible()? && !window.is_minimized()?)
+}
+
+static PANEL_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn report_visibility(window: &impl Emitter<tauri::Wry>, visible: bool) {
+    PANEL_VISIBLE.store(visible, std::sync::atomic::Ordering::Relaxed);
+    let _ = window.emit("toolbox-visibility", visible);
 }
 
 #[tauri::command]
@@ -107,6 +121,7 @@ fn show_main(window: &WebviewWindow) -> tauri::Result<()> {
         window.unminimize()?;
     }
     window.show()?;
+    report_visibility(window, true);
     window.set_focus()
 }
 
@@ -140,7 +155,7 @@ fn toggle_panel(app: &AppHandle) {
         )
     });
     if hide {
-        if let Err(error) = window.hide() {
+        if let Err(error) = hide_window(window) {
             eprintln!("无法隐藏工具箱: {error}");
         }
     } else {
@@ -164,6 +179,7 @@ fn main() {
             update::check_update,
             update::install_update,
             update::update_ready,
+            toolbox_visible,
             open_website,
             hide_window,
             set_pinned,
@@ -253,6 +269,7 @@ fn main() {
                 .build(app)?;
 
             // CSP governs resource loads. Also restrict top-level navigation and popups.
+            PANEL_VISIBLE.store(!hidden, std::sync::atomic::Ordering::Relaxed);
             for config in &app.config().app.windows {
                 WebviewWindowBuilder::from_config(app, config)?
                     .visible(!hidden)
@@ -283,6 +300,15 @@ fn main() {
                 api.prevent_close();
                 if let Err(error) = window.hide() {
                     eprintln!("无法隐藏工具箱: {error}");
+                } else {
+                    report_visibility(window, false);
+                }
+            } else if matches!(event, WindowEvent::Resized(_)) && window.label() == "main" {
+                if let (Ok(shown), Ok(minimized)) = (window.is_visible(), window.is_minimized()) {
+                    let visible = shown && !minimized;
+                    if PANEL_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) != visible {
+                        report_visibility(window, visible);
+                    }
                 }
             }
         })

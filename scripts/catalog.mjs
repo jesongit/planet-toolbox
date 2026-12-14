@@ -132,6 +132,19 @@ for (const name of ['paper-texture-0.svg', 'paper-texture-1.svg']) {
   copyFileSync(join(root, 'public/brand', name), join(publicDir, 'brand', name))
 }
 copyFileSync(join(root, 'theme.css'), join(output, 'theme.css'))
+// 手账启动校验只需星级上限与别名。按分类组织，省去重复的键前缀。
+const limits = {}
+const categoryAliases = []
+for (const { kind, id, key, max, info } of rows) {
+  ;(limits[kind] ??= {})[id] = max
+  if (kind === 'furniture' && furnitureAliases[key] && furnitureAliases[key] !== key &&
+    info.every(line => ['家具与装饰', '家具与装饰 · 家具', '家具'].includes(line))) categoryAliases.push(key)
+}
+writeFileSync(join(output, 'journal.json'), JSON.stringify({ limits, furnitureAliases, categoryAliases }))
+// 识别按原顺序保留所有候选，不能按名称去重。
+// 「竹子」等材料和植物同名，保留分区以便按截图所属图鉴区分。
+writeFileSync(join(output, 'recognition.json'), JSON.stringify(rows.map(({ key, name, section }) =>
+  section === 'plants' ? [key, name, section] : [key, name])))
 writeFileSync(join(output,'market.json'),JSON.stringify(market))
 writeFileSync(join(output,'items.json'),JSON.stringify({ rows, rules, furnitureAliases, cookingBonuses: prices.bonuses }))
 console.log(`离线索引 ${rows.length} 条，含图标 ${rows.filter(x=>x.icon).length} 条，市场 ${marketItems.length} 条，去重图标 ${icons.size} 张`)
