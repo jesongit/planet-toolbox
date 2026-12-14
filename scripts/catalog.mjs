@@ -82,7 +82,15 @@ function describe(kind, x) {
   }
 }
 const extras = extraGroups(read, materials)
-const miscIds = new Set(read('codex').filter(x => x.category === 'materials').map(x => x.id))
+const codex = read('codex')
+const miscIds = new Set(codex.filter(x => x.category === 'materials').map(x => x.id))
+const plantIds = new Set(codex.filter(x => x.category === 'plants' && !x.homepageExclusion).map(x => x.id))
+function markLimit(kind, x) {
+  // 作物和花卉的手账沿用植株键，正式图鉴按果实和花材编号收录。
+  if (kind === 'crops' || kind === 'flowers') return Number(plantIds.has(x.codexId))
+  if (kind === 'other') return Number(miscIds.has(x.id) || (x.section === 'plants' && plantIds.has(x.id)))
+  return x.targets?.length ?? ({ creatures: 4, cooking: 4, furniture: 1, appearance: 1 })[kind] ?? 0
+}
 for (const [kind, label] of Object.entries(groups)) {
   const data = extras[kind] ?? read(kind)
   for (const x of data.items ?? data) {
@@ -101,7 +109,7 @@ for (const [kind, label] of Object.entries(groups)) {
     if (friend) aliases.push(friend.birthday, '偏爱', ...friend.like.map(g => g.name), ...friend.likeTags)
     rows.push({ kind, friend, targets: x.targets, section, id, key: `${kind}:${id}`, name: x.name, icon, slots, info: info.length ? info : ['暂无来源'], extra: extra || undefined,
       stamina: kind === 'cooking' ? prices.stamina[id] : undefined,
-      max: kind === 'other' && miscIds.has(x.id) ? 1 : x.targets?.length ?? ({creatures:3, cooking:4, furniture:1, appearance:1})[kind] ?? 0,
+      max: markLimit(kind, x),
       initials: syllables.map(s => s[0]).join(''), spelling: syllables.join(''), words: aliases.join(' ').toLowerCase() })
   }
 }

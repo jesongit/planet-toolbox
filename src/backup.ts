@@ -3,10 +3,12 @@ import {
   encodeBackup, decodeBackup, type JournalBackup, type CreatureStar, type CookingStar,
 } from '../offline/lib/journal-backup.ts'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { items, journalKey, normalizeFurnitureMarks } from './model.ts'
+import { journalEntries, journalKey, normalizeFurnitureMarks } from './catalog-core.ts'
 
 export type Marks = Record<string, number>
-const recordable = items.filter(item => item.max > 0 && item.kind !== 'achievements' && item.kind !== 'other')
+// Only the four collections supported by both the toolbox and the v5 website.
+const sharedKinds = new Set(['creatures', 'cooking', 'furniture', 'appearance'])
+const recordable = journalEntries().filter(item => item.max > 0 && sharedKinds.has(item.kind))
 
 export function shareCount(marks: Marks) {
   return recordable.filter(({ key }) => marks[key] > 0).length
@@ -27,7 +29,8 @@ export async function exportCode(marks: Marks, send = request) {
   const backup: JournalBackup = { version: JOURNAL_VERSION, collected: {}, creatureStars: {}, cookingStars: {} }
   const normalized = normalizeFurnitureMarks(marks)
   for (const { key, id, kind, max } of recordable) {
-    const level = normalized[key]
+    // A creature level of 4 would make the entire v5 backup unreadable on the website.
+    const level = kind === 'creatures' && normalized[key] === 4 ? 3 : normalized[key]
     if (!Number.isInteger(level) || level < 1 || level > max) continue
     ;(backup.collected[kind] ??= []).push(id)
     if (kind === 'creatures') backup.creatureStars[id] = level as CreatureStar
@@ -56,13 +59,21 @@ export async function readMarks(input: string, send = request) {
   return { incoming, skipped: keys.size - Object.keys(incoming).length }
 }
 
-// 仅覆盖可分享的图鉴标记，保留成就、杂物和当前版本无法识别的本机数据。
+function checkSharedLevels(incoming: Marks) {
+  for (const [key, level] of Object.entries(incoming)) {
+    if (key.startsWith('creatures:') && level > 3) throw Error('分享码不支持生物焕彩')
+  }
+}
+
+// Neither omission nor a lower shared star level can clear a local radiant creature.
 export function importMarks(marks: Marks, incoming: Marks) {
+  checkSharedLevels(incoming)
   const next = { ...marks }
   let removed = 0, lowered = 0, matched = 0
-  for (const { key } of recordable) {
+  for (const { key, kind } of recordable) {
+    if (incoming[key] > 0) matched++
+    if (kind === 'creatures' && marks[key] === 4) continue
     if (incoming[key] > 0) {
-      matched++
       if (marks[key] > incoming[key]) lowered++
       next[key] = incoming[key]
     } else if (marks[key] > 0) {
@@ -75,6 +86,7 @@ export function importMarks(marks: Marks, incoming: Marks) {
 }
 
 export function mergeMarks(marks: Marks, incoming: Marks) {
+  checkSharedLevels(incoming)
   const merged = { ...marks }
   for (const [key, value] of Object.entries(incoming)) merged[key] = Math.max(merged[key] ?? 0, value)
   return merged

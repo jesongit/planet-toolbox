@@ -105,12 +105,12 @@ async function apply() {
       <button :disabled="busy || !count" @click="run('导出')">导出</button>
     </div>
     <p v-if="message" role="status" :class="{ error }">{{ message }}</p>
-    <p>导入覆盖可分享标记，合并保留较高星级。<br>导出会上传至 xbgd.pid.im，持码人可读取。</p>
+    <p>导入覆盖可分享标记，合并保留较高星级。<br>本机保留生物焕彩，网页分享按三星。<br>导出会上传至 xbgd.pid.im，持码人可读取。</p>
     <dialog ref="dialog" @close="preview = undefined" @keydown.esc.stop>
       <template v-if="preview">
         <strong>确认{{ preview.mode }} {{ Object.keys(preview.incoming).length }} 项？</strong>
         <p v-if="preview.skipped">已跳过 {{ preview.skipped }} 项不支持的记录。</p>
-        <p v-if="replacement" class="error">将替换可分享的图鉴标记，清除 {{ replacement.removed }} 项，降低 {{ replacement.lowered }} 项星级。</p>
+        <p v-if="replacement" class="error">保留本机生物焕彩，替换其余可分享标记。将清除 {{ replacement.removed }} 项，降低 {{ replacement.lowered }} 项星级。</p>
         <p v-else>保留本机记录，重复项取较高星级。</p>
         <div class="actions"><button autofocus @click="dialog?.close()">取消</button><button @click="apply">确认{{ preview.mode }}</button></div>
       </template>

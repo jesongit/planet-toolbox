@@ -9,9 +9,9 @@ const garden = data('gardening')
 const byKey = new Map(items.map(x => [x.key, x]))
 const ofKind = kind => items.filter(x => x.kind === kind)
 
-test('原有五类保留名称、主键和进度上限，服饰与外观只按 section 分栏', () => {
+test('原有五类保留名称和主键，生物允许保存焕彩，服饰与外观只按 section 分栏', () => {
   assert.equal(byKey.size, items.length)
-  for (const [kind, max] of Object.entries({ creatures: 3, cooking: 4, neighbors: 0, furniture: 1, appearance: 1 })) {
+  for (const [kind, max] of Object.entries({ creatures: 4, cooking: 4, neighbors: 0, furniture: 1, appearance: 1 })) {
     const raw = data(kind)
     const originals = raw.items ?? raw
     assert.equal(ofKind(kind).length, originals.length)
@@ -41,13 +41,29 @@ test('同名家具只允许标记正式图鉴项，历史勾选合并到正式�
   assert.deepEqual(normalizeFurnitureMarks({ 'furniture:152027': 1, 'cooking:1': 3 }), { 'furniture:2284': 1, 'cooking:1': 3 })
 })
 
-test('成就可按档标记，保留各档目标和奖励原值，可用拼音及分类查找', () => {
-  for (const kind of ['crops', 'flowers', 'other']) {
-    const group = ofKind(kind)
-    assert.ok(group.length)
-    const misc = new Set(data('codex').filter(x => x.category === 'materials').map(x => String(x.id)))
-    assert.ok(group.every(x => x.max === Number(kind === 'other' && misc.has(x.id)) && x.info[0] && !x.info[0].includes('\n')))
+test('正式植物沿用原植株键，额外园艺变体不可标记，同名材料单独记录', () => {
+  const codex = data('codex')
+  const plants = codex.filter(x => x.category === 'plants' && !x.homepageExclusion)
+  const misc = new Set(codex.filter(x => x.category === 'materials').map(x => `other:${x.id}`))
+  const keys = new Map(garden.crops.flatMap(crop => crop.variants.map(v => [v.fruitId, `crops:${v.plantId}`])))
+  for (const f of garden.flowers) keys.set(f.materialId, `flowers:${f.plantId}`)
+  const expected = new Set(plants.map(({ id, name }) => {
+    const key = keys.get(id) ?? `other:${id}`
+    assert.equal(byKey.get(key)?.name, name, key)
+    return key
+  }))
+  assert.equal(expected.size, 202)
+  for (const [kind, count] of Object.entries({ crops: 85, flowers: 93, other: 24 })) {
+    assert.equal(ofKind(kind).filter(x => expected.has(x.key)).length, count)
+    for (const x of ofKind(kind)) {
+      assert.equal(x.max, Number(expected.has(x.key) || misc.has(x.key)), x.key)
+      assert.ok(x.info[0] && !x.info[0].includes('\n'))
+    }
   }
+  assert.ok(expected.has('other:50270') && misc.has('other:30109'))
+})
+
+test('成就可按档标记，保留各档目标和奖励原值，可用拼音及分类查找', () => {
   const achievements = data('achievements')
   assert.equal(ofKind('achievements').length, achievements.length)
   for (const a of achievements) {

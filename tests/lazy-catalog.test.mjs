@@ -14,6 +14,7 @@ test('轻量手账与识别词表覆盖全部条目，识别保留顺序和重�
   assert.equal(byKey.size, items.length)
   assert.deepEqual(recognition, items.map(({ key, kind, max, name, section }) =>
     ({ key, kind, max, name, section: section === 'plants' ? section : undefined })))
+  assert.equal(recognition.filter(x => x.max === 1 && x.section === 'plants').length, 24)
   for (const { key, kind, max, id, info } of items) {
     assert.equal(journalMax(key), max)
     assert.deepEqual(byKey.get(key), { key, kind, max, id })
@@ -21,6 +22,19 @@ test('轻量手账与识别词表覆盖全部条目，识别保留顺序和重�
     assert.equal(displayKey(key), category ? journalKey(key) : key)
   }
   for (const missing of ['__proto__:123', 'furniture:toString', 'unknown:1', '']) assert.equal(journalMax(missing), undefined)
+})
+
+test('生物三星已满星，焕彩按四星保留，菜肴仍须四星', async () => {
+  const { isPartial } = await import('../src/components/useBrowse.ts')
+  const creatures = items.filter(item => item.kind === 'creatures')
+  assert.equal(creatures.length, 322)
+  for (const item of creatures) {
+    assert.equal(journalMax(item.key), 4)
+    assert.deepEqual([0, 1, 2, 3, 4].map(value => isPartial(item, value)), [true, true, true, false, false])
+  }
+  const dish = items.find(item => item.kind === 'cooking')
+  assert.ok(isPartial(dish, 3) && !isPartial(dish, 4))
+  assert.ok(!isPartial(items.find(item => item.kind === 'crops' && item.max), 0))
 })
 
 test('独立市场目录保留每项图标和价格，专搜与完整搜索结果相同', () => {

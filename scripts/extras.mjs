@@ -21,7 +21,7 @@ function cropVariant(crop, v) {
   const growth = crop.codexGrowth
   const extra = growth && `${growth.maturityDays}天成熟 · 收获 ${growth.harvestRounds} 茬`
   return {
-    id: v.plantId, name: v.fruitName || v.plantName, icon: v.icon, en: crop.en,
+    id: v.plantId, codexId: v.fruitId, name: v.fruitName || v.plantName, icon: v.icon, en: crop.en,
     aliases: [v.fruitId, crop.seedId, v.rankCode === 'normal' && '常规'], extra,
     info: [joined(crop.seedName, v.form, v.rank), extra, line('种子来源', crop.source),
       joined(...v.mutation.split(',')), v.plantName],
@@ -47,7 +47,7 @@ function flowerEntries(flowers, materials) {
     const offspring = line('配对参考', children.get(f.plantId)?.join('；'))
     const extra = route || line('配对参考', children.get(f.plantId)?.[0]) || f.budName
     return {
-      id: f.plantId, name: f.materialName, icon: materials[f.materialId]?.icon || f.icon,
+      id: f.plantId, codexId: f.materialId, name: f.materialName, icon: materials[f.materialId]?.icon || f.icon,
       aliases: [f.materialId, f.budId, f.plantName, f.source], extra,
       info: [joined(line('品质', quality(f.flowerQualityRank)), source || (f.harvestNote && '靠近花朵按 F 采集')),
         route, offspring, (route || offspring) && '杂交路线来自玩家资料，待同版实测', f.budName],

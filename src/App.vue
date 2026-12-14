@@ -131,10 +131,11 @@ watch([query, tab, scope], () => {
     if (hit && recent.value[0] !== hit.key) remember(hit)
   }, 650)
 })
-function mark(item: Item, value: number) {
+function mark(item: Item, value: number, fromIcon = false) {
   if (!item.max || value > item.max || value === valueOf(item)) return
+  if (item.kind === 'creatures' && value === 4 && !fromIcon) return
   record(item, value)
-  focusSearch()
+  if (!fromIcon) focusSearch()
 }
 
 async function openWebsite() {
@@ -356,7 +357,7 @@ onUnmounted(() => {
               </div>
               <div v-else class="row-head" :class="{ secondary: part }">
                 <div class="entry">
-                  <ItemIcon v-if="!part" :item="item" />
+                  <ItemIcon v-if="!part || item.kind === 'creatures'" :item="item" :value="valueOf(item)" @mark="index = page * pageSize + i; mark(item, $event, true)" />
                   <span class="copy" :class="{ creature: item.kind === 'creatures' }">
                     <strong><em v-if="tab === 'quick'">{{ labelOf(item) }}</em>{{ part ? '' : item.name }}<span v-if="item.friend?.birthday" class="birthday">生日 {{ item.friend.birthday }}</span></strong>
                     <small v-if="!item.friend">{{ item.kind === 'cooking' ? item.info[0].split(' · ')[0] : item.info[0] }}</small>

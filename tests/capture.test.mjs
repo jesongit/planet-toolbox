@@ -67,13 +67,85 @@ test('未显示图鉴标题的画面不允许导入', () => {
   assert.throws(() => recognize(frame.slice(0, 64), templates, items), /窗口/)
 })
 
-test('杂物只标记正式图鉴对应的竹子，名称模板和问号可读取', () => {
-  assert.deepEqual(items.filter(x => x.name === '竹子' && x.max).map(x => x.key), ['other:30109'])
+test('同名竹子在植物和杂物图鉴独立保存，全部正式植物均有名称模板', () => {
+  assert.deepEqual(items.filter(x => x.name === '竹子' && x.max).map(x => x.key).sort(), ['other:30109', 'other:50270'])
+  const plants = items.filter(x => x.max && (x.kind === 'crops' || x.kind === 'flowers' || x.section === 'plants'))
+  assert.equal(plants.length, 202)
+  for (const { name } of plants) assert.ok(templates.words.get(Array.from(name).length)?.some(x => x.name === name), name)
   assert.equal(templates.question.length, 33 * 51)
   assert.ok(templates.words.get(4).some(x => x.name === '雪丽旗鳉'))
 })
 
-function banner(recordName) {
+function grid(title, name, x) {
+  const frame = new ArrayBuffer(8 + 2560*1440*4)
+  new Uint32Array(frame, 0, 2).set([2560, 1440])
+  const rgba = new Uint8Array(frame, 8)
+  rgba.fill(245)
+  const paint = (u, v, rgb) => rgba.set(rgb, ((v+500)*2560+x+u)*4)
+  function label(text, left, top) {
+    const n = text.length, w = Math.round(n*34.7)-3
+    const pixels = templates.words.get(n).find(p => p.name === text).pixels
+    for (let j=0;j<32;j++) for (let i=0;i<w;i++) {
+      if (pixels[Math.floor((j+.5)*24/32)*24*n+Math.floor((i+.5)*24*n/w)] > 0) paint(left+i,top+j,[85,70,52])
+    }
+  }
+  label(title,190-x,-455)
+  label(name,-Math.floor((Math.round(name.length*34.7)-3)/2),-16)
+  function lock() {
+    templates.question.forEach((v,i) => {
+      const shade = Math.min(255, Math.max(0,Math.round(235+500*v)))
+      paint(104+i%33, -106+Math.floor(i/33), [shade,shade,shade])
+    })
+  }
+  return { frame, paint, lock, scan: () => recognize(frame, templates, items) }
+}
+
+test('植物区分两种网格、同名材料、非正式名称和可见名称旁的问号', () => {
+  for (const [name, x, kind] of [['番茄',334,'crops'],['白百合',334,'flowers'],['香菇',306,'other'],['竹子',306,'other']]) {
+    const card = grid('植物', name, x)
+    const item = items.find(i => i.name === name && i.kind === kind && (kind !== 'other' || i.section === 'plants'))
+    assert.deepEqual(card.scan(), { kind: 'plants', hits: [{ key: item.key, name, value: 1 }] })
+    card.lock()
+    assert.deepEqual(card.scan().hits, [])
+  }
+  assert.equal(grid('杂物', '竹子', 306).scan().hits[0].key, 'other:30109')
+  assert.deepEqual(grid('植物', '竹子', 334).scan().hits, [])
+  assert.deepEqual(grid('植物', '粉红工具箱', 306).scan().hits, [])
+})
+
+test('仅手动完整 MAX 记焕彩，缺字、问号、纯色横条跳过，普通星不覆盖焕彩', () => {
+  const card = grid('生物','红衫鱼',334)
+  const gold = [255,225,110], dark = [91,70,48]
+  function badge(letters) {
+    for (let j=-17;j<=15;j++) for (let i=-50;i<=46;i++) {
+      const m = Math.abs(i+27), a = Math.abs(i), cross = Math.abs(i-24)
+      const ink = (letters.includes('M') && (Math.abs(m-10-j/5)<4 || Math.abs(m-3+j/3)<3)) ||
+        (letters.includes('A') && (Math.abs(a-5-j/3)<4 || (j>=3 && j<=6 && a<7))) ||
+        (letters.includes('X') && Math.abs(cross-Math.abs(j)*.7)<4)
+      card.paint(i,j-51,Math.abs(j)<=10 && (ink || letters==='solid') ? gold : dark)
+    }
+  }
+  for (const text of ['MA','AX','MX','solid','']) {
+    badge(text)
+    assert.deepEqual(card.scan().hits, [], text)
+  }
+  badge('MAX')
+  const scan = card.scan(), item = items.find(i => i.name === '红衫鱼')
+  assert.deepEqual(scan.hits, [{ name: item.name, key: item.key, value: 4 }])
+  const result = mergeScan(scan, { [item.key]: 3 })
+  assert.match(result.message, /红衫鱼 焕彩/)
+  assert.equal(result.marks[item.key], 4)
+  card.lock()
+  assert.deepEqual(card.scan().hits, [])
+  for (const [value, offsets] of [[1,[0]],[2,[-16,16]],[3,[-32,0,32]]]) {
+    const regular = grid('生物','红衫鱼',334)
+    for (const dx of offsets) for (let y=-6;y<=6;y++) for (let x=-5;x<=5;x++) regular.paint(dx+x,y-49,gold)
+    assert.equal(regular.scan().hits[0].value, value)
+    assert.equal(mergeScan(regular.scan(), result.marks).marks[item.key], 4)
+  }
+})
+
+function banner(recordName, unlockName = '美丽月蝶鱼') {
   const frame = new ArrayBuffer(8 + 2560 * 1440 * 4)
   new Uint32Array(frame, 0, 2).set([2560, 1440])
   const rgba = new Uint8Array(frame, 8)

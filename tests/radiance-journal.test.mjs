@@ -1,0 +1,77 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { decodeBackup, encodeBackup } from '../offline/lib/journal-backup.ts'
+import { exportCode, importMarks, mergeMarks, readMarks, shareCount } from '../src/backup.ts'
+import { journalEntries } from '../src/catalog-core.ts'
+
+const storage = new Map()
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  getItem: key => storage.get(key) ?? null,
+  setItem: (key, value) => storage.set(key, value),
+} })
+const { readJournal, useJournal } = await import('../src/components/useJournal.ts')
+const fish = { key: 'creatures:41001', name: '三色锦鲤', kind: 'creatures', max: 4 }
+const radiant = { [fish.key]: 4, 'creatures:41002': 4 }
+const local = { ...radiant, 'creatures:41003': 2, 'cooking:2110024': 4 }
+
+test('本机焕彩按 4 保存，重开保留其他进度、固定和最近，非法等级仍拒绝', async () => {
+  const original = { marks: { ...local, [fish.key]: 3 }, fixed: [fish.key], recent: ['cooking:2110024'] }
+  storage.set(['xingjian', 'toolbox', 'journal', 'v1'].join('.'), JSON.stringify(original))
+  const messages = []
+  const state = useJournal(text => messages.push(text))
+  assert.equal(await state.ready, true)
+  const longPress = state.record(fish, 4)
+  const staleClick = state.record(fish, 1)
+  assert.equal(await longPress, true)
+  assert.equal(await staleClick, false)
+  assert.deepEqual(messages, ['三色锦鲤 · 焕彩'])
+  const reopened = useJournal(() => {})
+  assert.equal(await reopened.ready, true)
+  assert.deepEqual(reopened.marks.value, local)
+  assert.deepEqual(reopened.fixed.value, original.fixed)
+  assert.deepEqual(reopened.recent.value, [fish.key, ...original.recent])
+  const scan = { ...local, [fish.key]: 1, 'creatures:41003': 4 }
+  assert.equal(await reopened.restore(scan, true), false)
+  assert.deepEqual(reopened.marks.value, local)
+  assert.equal(await reopened.restore(scan, true, () => true, 'manual-capture'), true)
+  assert.deepEqual(reopened.marks.value, { ...local, 'creatures:41003': 4 })
+  for (const level of [5, 3.5, '4', -1]) {
+    assert.throws(() => readJournal(JSON.stringify({ ...original, marks: { [fish.key]: level } })))
+  }
+})
+
+test('v5 分享码按三星导出生物焕彩，菜肴四星独立，导回不授予焕彩', async () => {
+  let token
+  await exportCode(local, async (_, payload) => { token = payload.token; return 'ABC123' })
+  const web = await decodeBackup(token)
+  assert.equal(web.version, 5)
+  assert.deepEqual(web.creatureStars, { 41001: 3, 41002: 3, 41003: 2 })
+  assert.equal(web.cookingStars['2110024'], 4)
+  const { incoming } = await readMarks('ABC123', async () => token)
+  assert.deepEqual(incoming, { ...local, [fish.key]: 3, 'creatures:41002': 3 })
+  assert.deepEqual(importMarks(local, incoming), { next: local, removed: 0, lowered: 0 })
+  assert.deepEqual(mergeMarks(local, incoming), local)
+  assert.equal(local[fish.key], 4)
+  const forged = await encodeBackup({ ...web, creatureStars: { 41001: 4 } })
+  await assert.rejects(readMarks('ABC123', async () => forged), /无效/)
+  assert.throws(() => importMarks({}, radiant))
+  assert.throws(() => mergeMarks({}, radiant))
+})
+
+test('替换预览排除已有焕彩，缺项、低星、仅包含焕彩对应的三星时均保留本机焕彩', () => {
+  const incoming = { [fish.key]: 1, 'creatures:41003': 1 }
+  assert.deepEqual(importMarks(local, incoming), { next: { ...radiant, 'creatures:41003': 1 }, removed: 1, lowered: 1 })
+  assert.deepEqual(importMarks(radiant, { [fish.key]: 3 }), { next: radiant, removed: 0, lowered: 0 })
+  assert.deepEqual(mergeMarks(local, incoming), local)
+})
+
+test('作物、花卉和其他植物仅保存在本机，网页导入替换保留原标记', async () => {
+  const plants = Object.fromEntries(journalEntries().filter(x => ['crops', 'flowers', 'other'].includes(x.kind) && x.max === 1).map(x => [x.key, 1]))
+  assert.ok(Object.keys(plants).length > 0)
+  assert.equal(shareCount(plants), 0)
+  await exportCode({ ...plants, ...radiant }, async (_, { token }) => {
+    assert.deepEqual(Object.keys((await decodeBackup(token)).collected), ['creatures'])
+    return 'ABC123'
+  })
+  assert.deepEqual(importMarks(plants, { [fish.key]: 3 }).next, { ...plants, [fish.key]: 3 })
+})

@@ -1,9 +1,15 @@
 import { cookingScan, type decodeCooking } from './proficiency.ts'
 import { recordTitle, starTitle } from './starTitle.ts'
 // All geometry is in 2560 × 1440 game client pixels, excluding window chrome.
-export const categories = { creatures: '生物', cooking: '菜肴', furniture: '家具', appearance: '服饰', other: '杂物' }
+export const categories = { creatures: '生物', cooking: '菜肴', furniture: '家具', appearance: '服饰', other: '杂物', plants: '植物' }
 type Kind = keyof typeof categories
-type Entry = { name: string; key: string; max: number; kind: string }
+type Entry = { name: string; key: string; max: number; kind: string; section?: string }
+
+// Plant entries retain their original journal keys. In particular the plant and
+// material named 竹子 are two different entries on different codex pages.
+function category(item: Entry) {
+  return item.kind === 'crops' || item.kind === 'flowers' || item.section === 'plants' ? 'plants' : item.kind
+}
 type Hit = { name: string; key: string; value: number }
 export type Scan = { kind: Kind; proficiency?: boolean; record?: true; hits: Hit[] }
 type Pattern = { name: string; pixels: Float32Array }
@@ -158,11 +164,17 @@ function page(gray: Uint8Array, templates: Templates) {
     for (const box of heads) {
       if (box.h < 26 || box.h > 46 || box.w < 58 || box.w > 180) continue
       const n = winter ? 5 : 2, pixels = sample(gray, box, n, winter)
+      // 植物 and 生物 have the same second character. Compare both before deciding.
+      let best = 0, runner = 0, selected: Kind | undefined
       for (const kind of Object.keys(categories) as Kind[]) {
         if (winter && kind !== 'creatures') continue
         const pattern = templates.words.get(n)?.find(t => t.name === (winter ? '沐雪季万象' : categories[kind]))
-        if (pattern && dot(pixels, pattern.pixels) > .62) return { kind, winter }
+        if (!pattern) continue
+        const score = dot(pixels, pattern.pixels)
+        if (score > best) { runner = best; best = score; selected = kind }
+        else runner = Math.max(runner, score)
       }
+      if (selected && best > .62 && best - runner >= .045) return { kind: selected, winter }
     }
   }
   throw Error('请打开图鉴或烹饪列表，或在「图鉴解锁」「破纪录！星级提升」提示出现时按 Alt+W')
@@ -183,6 +195,29 @@ function unlocked(gray: Uint8Array, x: number, y: number, question: Float32Array
     if (cross > .60 * Math.sqrt(Math.max(1, square - sum * sum / k))) return false
   }
   return true
+}
+
+// Manual grid only. Probe the strokes and counters of M, A and X separately on
+// their dark backing. Neither three gold stars nor a solid gold strip qualifies.
+const maxLetters = [
+  { ink: [[-34,-7],[-20,-7],[-36,0],[-18,0],[-38,6],[-27,5],[-16,6]], gaps: [[-27,-7],[-33,7],[-21,7]] },
+  { ink: [[0,-7],[-4,0],[4,0],[0,5],[-7,7],[7,7]], gaps: [[-9,-6],[9,-6],[0,10]] },
+  { ink: [[19,-7],[29,-7],[24,0],[19,7],[29,7]], gaps: [[16,0],[32,0],[24,9]] },
+]
+function maxBadge(gray: Uint8Array, gold: Int16Array, x: number, y: number) {
+  let backing = false
+  for (let dy = -3; dy <= 3; dy++) for (let dx = -4; dx <= 4; dx++) {
+    const center = (y-51+dy)*W + x+dx
+    if (gray[center-45] > 145 || gray[center+40] > 145 || gray[center-15*W] > 145) continue
+    if (gray[center-25*W] > 165 && gray[center+23*W] > 165) backing = true
+    if (maxLetters.every(({ ink, gaps }) =>
+      ink.every(([u,v]) => gray[center+v*W+u] > 165 && gold[center+v*W+u] > 55) &&
+      gaps.every(([u,v]) => gray[center+v*W+u] < 155))) return 4
+  }
+  // Partial lettering on an identifiable badge must not count as ordinary stars.
+  const top = (y-66)*W+x
+  if (gray[top-8] < 145 && gray[top] < 145 && gray[top+8] < 145 && gray[top+38*W] > 165) backing = true
+  return backing ? 0 : undefined
 }
 
 // Test the three possible symmetric star arrangements. White outlines separate stars on gold badges.
@@ -244,9 +279,10 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
       if (score > best) { second = best; best = score; name = word.name }
       else second = Math.max(second, score)
     }
-    const matches = items.filter(i => i.name === name && i.max && Object.hasOwn(categories, i.kind))
+    const matches = items.filter(i => i.name === name && i.max && Object.hasOwn(categories, category(i)))
     if (best < .78 || best-second < .06 || matches.length !== 1) continue
-    const { key, kind } = matches[0]
+    const { key } = matches[0], kind = category(matches[0])
+    if (kind === 'plants') continue // Only the manual grid confirms the plant category.
     if (promotion && kind !== 'creatures') continue
     let value = 1
     if (kind === 'creatures') {
@@ -345,15 +381,15 @@ export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entr
   if (cooking) return cooking
   const { kind, winter } = page(gray, templates)
   const entries = new Map<string, Entry | null>()
-  for (const item of items) if (item.kind === kind && item.max) entries.set(item.name, entries.has(item.name) ? null : item)
+  for (const item of items) if (category(item) === kind && item.max) entries.set(item.name, entries.has(item.name) ? null : item)
   const hits = new Map<string, Hit>()
   for (const box of boxes(gray, { x: 60, y: 156, w: 2360, h: 1270 })) {
     const { w, h } = box, x = box.x + (w >> 1), y = box.y + (h >> 1)
     if (h < 26 || h > 39 || w < 25 || w > 347 || y < 265) continue
-    if (!winter) {
-      const first = kind === 'creatures' || kind === 'cooking' ? 334 : 306
-      if (Math.abs(x - first - 368.7 * Math.round((x - first) / 368.7)) > 14) continue
-    }
+    // Crops and flowers have group headings and a wider left margin than trees and materials.
+    const aligned = (first: number) => Math.abs(x - first - 368.7 * Math.round((x - first) / 368.7)) <= 14
+    if (!winter && (kind === 'plants' ? !aligned(334) && !aligned(306) :
+      !aligned(kind === 'creatures' || kind === 'cooking' ? 334 : 306))) continue
     const n = Math.round(w / 34.7), pixels = sample(gray, box, n)
     let best = 0, runner = 0, name = ''
     for (const pattern of templates.words.get(n) ?? []) {
@@ -375,8 +411,10 @@ export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entr
     // Animal labels have an independent star check. Keep stricter thresholds for other categories.
     const minScore = kind === 'creatures' && new DataView(buffer).getUint32(0, true) <= 1440 ? .70 : .76
     if (!item || best < minScore || best - runner < .045) continue
+    if (kind === 'plants' && !aligned(item.section === 'plants' ? 306 : 334)) continue
     if (!winter && !unlocked(gray, x, y, templates.question)) continue
-    const value = kind === 'creatures' ? stars(gold, x, y, winter) : 1
+    const value = kind === 'creatures' ? maxBadge(gray, gold, x, y) ?? stars(gold, x, y, winter) : 1
+    if (value > item.max) continue
     if (value > (hits.get(item.key)?.value ?? 0)) hits.set(item.key, { name, key: item.key, value })
   }
   return { kind, hits: [...hits.values()] }
@@ -387,7 +425,7 @@ export function mergeScan({ kind, hits, proficiency }: Scan, current: Record<str
   let added = 0, upgraded = 0
   for (const { name, key, value } of hits) {
     const previous = marks[key] ?? 0
-    const label = kind === 'creatures' ? `${name} ${value}星` : name
+    const label = kind === 'creatures' ? `${name} ${value === 4 ? '焕彩' : `${value}星`}` : name
     if (value <= previous) { existing.push(label); continue }
     if (previous) upgraded++
     else added++
