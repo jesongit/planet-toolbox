@@ -1,4 +1,4 @@
-//! Alt+R owns the normal experience input worker. A separate read-only HUD
+//! Alt+F owns the normal experience input worker. A separate read-only HUD
 //! sampler cannot delay key release, even when desktop capture stalls.
 use super::*;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -7,7 +7,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 const STOP: &str = "自动砍树已停止";
 const LOST: &str = "自动砍树已停止，请检查游戏窗口和鼠标位置";
 const NO_FRAME: &str = "自动砍树已停止，无法获取有效游戏画面";
-const POLL: Duration = Duration::from_millis(8);
+use crate::timing::{
+    assist::{TREE_NO_FRAME, TREE_POLL as POLL},
+    SHORTCUT_POLL, SHORTCUT_TIMEOUT,
+};
 
 pub(crate) fn stop_tree(app: &AppHandle) -> bool {
     let Some(state) = app.try_state::<Arc<Control>>() else {
@@ -41,7 +44,7 @@ pub(crate) fn start_tree(app: &AppHandle, hwnd: usize, pid: u32) {
         "自动砍树暂不可用"
     } else {
         *target = Some((hwnd, pid));
-        "自动砍树已开始，再按 Alt+R 停止"
+        "自动砍树已开始，再按 Alt+F 停止"
     };
     drop(target);
     let _ = app.run_on_main_thread(move || win::notice(message, 1000));
@@ -166,18 +169,40 @@ fn begin<'a>(
 struct Reading {
     captured: Instant,
     low: Option<bool>,
-    empty: bool,
+    food: Option<Food>,
+}
+#[derive(Debug, PartialEq)]
+enum Food {
+    Empty,
+    Eating,
+    Available,
+}
+// Only the controller can end recovery. A low frame queued while the sampler
+// skipped the slot check cannot authorize input, even just after recovery.
+fn check_slot(feeding: &mut Feeding, hungry: bool, food: Option<Food>) -> Option<bool> {
+    if feeding.waiting(hungry, food == Some(Food::Eating)) || (hungry && food.is_none()) {
+        return None;
+    }
+    Some(food == Some(Food::Empty))
 }
 impl Reading {
     // Stamina is transient. A usable frame without the low-stamina glyph
     // is sufficient, even if neither the number nor the Z keycap is visible.
-    fn from_pixels(captured: Instant, pixels: &[u8]) -> Self {
+    fn from_pixels(captured: Instant, pixels: &[u8], waiting: bool) -> Self {
         let low = (pixels.len() == 1280 * 720 * 4 && !black_frame(&pixels[HUD_ROW * 1280 * 4..]))
             .then(|| feed::detect(pixels));
         Self {
             captured,
             low,
-            empty: low == Some(true) && feed::no_food(pixels),
+            food: (low == Some(true) && !waiting).then(|| {
+                if feed::eating(pixels) {
+                    Food::Eating
+                } else if feed::no_food(pixels) {
+                    Food::Empty
+                } else {
+                    Food::Available
+                }
+            }),
         }
     }
 }
@@ -187,18 +212,25 @@ fn sample(
     rect: RECT,
     tx: &mpsc::SyncSender<Sample>,
     done: &AtomicBool,
+    waiting: &AtomicBool,
 ) -> Result<(), &'static str> {
     let mut source = Source::with_region(hwnd as HWND, rect, Some(hud), false, false)?;
     while !done.load(SeqCst) {
         let start = Instant::now();
         let reading = match source.next()? {
-            Some(frame) => Reading::from_pixels(frame.captured, frame.bgra),
-            None => Reading::from_pixels(start, &[]),
+            Some(frame) => Reading::from_pixels(frame.captured, frame.bgra, waiting.load(SeqCst)),
+            None => Reading::from_pixels(start, &[], false),
         };
+        let low = reading.low == Some(true);
         if tx.send(Ok(reading)).is_err() {
             break;
         }
-        thread::sleep(idle_wait(start.elapsed()));
+        let interval = if low {
+            Duration::from_millis(FEED_INTERVAL_MS)
+        } else {
+            IDLE_INTERVAL
+        };
+        thread::sleep(interval.saturating_sub(start.elapsed()));
     }
     Ok(())
 }
@@ -209,6 +241,7 @@ fn drive(
     feeding: &mut Feeding,
     app: &AppHandle,
     rx: Receiver<Sample>,
+    waiting: &AtomicBool,
 ) -> Result<(), &'static str> {
     let mut progress = Progress::default();
     let mut held = None;
@@ -226,13 +259,14 @@ fn drive(
                 if reading.captured > after && reading.captured.elapsed() <= MAX_AGE {
                     if reading.captured.saturating_duration_since(last) > MAX_AGE {
                         progress.observe(None);
+                        feeding.clear_seen = false;
                     }
                     last = reading.captured;
                     if reading.low.is_some() {
                         seen = last;
                     }
                     progress.observe(reading.low);
-                    low = reading.low.map(|value| (value, reading.empty));
+                    low = reading.low.map(|value| (value, reading.food));
                 } else {
                     progress.observe(None);
                 }
@@ -245,8 +279,9 @@ fn drive(
         }
         if progress.clear == 0 && low.is_none() {
             feeding.restock_seen = false;
+            feeding.clear_seen = false;
         }
-        if seen.elapsed() > Duration::from_secs(5) {
+        if seen.elapsed() > TREE_NO_FRAME {
             return Err(NO_FRAME);
         }
         let now = Instant::now();
@@ -257,7 +292,10 @@ fn drive(
                 break;
             }
         }
-        if let Some((hungry, empty)) = low {
+        if let Some((hungry, food)) = low {
+            let slot = check_slot(feeding, hungry, food);
+            waiting.store(feeding.eating, SeqCst);
+            let Some(empty) = slot else { continue };
             if hungry {
                 diag::hit(Feature::Feed);
             }
@@ -311,16 +349,17 @@ fn session(
         return Err(LOST);
     }
     let start = Instant::now();
-    while input::pressed(VK_MENU) || input::pressed(VK_R) {
+    while input::pressed(VK_MENU) || input::pressed(VK_F) {
         if !lease.valid() {
             return Ok(());
         }
-        if !game.valid_for_feed() || start.elapsed() > Duration::from_secs(3) {
-            return Err("请松开 Alt+R 后重试");
+        if !game.valid_for_feed() || start.elapsed() > SHORTCUT_TIMEOUT {
+            return Err("请松开 Alt+F 后重试");
         }
-        thread::park_timeout(POLL);
+        thread::park_timeout(SHORTCUT_POLL);
     }
     let done = AtomicBool::new(false);
+    let waiting = &AtomicBool::new(feeding.eating);
     let rect = game.rect;
     let (tx, rx) = mpsc::sync_channel(1);
     thread::scope(|scope| {
@@ -328,12 +367,12 @@ fn session(
         thread::Builder::new()
             .name("tree-hud".into())
             .spawn_scoped(scope, move || {
-                if let Err(reason) = sample(target.0, rect, &tx, stop) {
+                if let Err(reason) = sample(target.0, rect, &tx, stop, waiting) {
                     let _ = tx.send(Err(reason));
                 }
             })
             .map_err(|_| "无法启动体力检测")?;
-        let result = drive(&lease, &game, feeding, app, rx);
+        let result = drive(&lease, &game, feeding, app, rx, waiting);
         done.store(true, SeqCst);
         result
     })
@@ -361,6 +400,62 @@ pub(super) fn run(state: &Control, token: u64, feeding: &mut Feeding, app: &AppH
 mod tests {
     use super::*;
     #[test]
+    fn skipped_slot_checks_cannot_trigger_feeding_after_recovery() {
+        let mut f = Feeding::default();
+        assert_eq!(check_slot(&mut f, true, Some(Food::Eating)), None);
+        assert_eq!(check_slot(&mut f, true, Some(Food::Available)), None);
+        assert_eq!(check_slot(&mut f, false, None), None);
+        assert_eq!(check_slot(&mut f, false, None), Some(false));
+        assert!(!f.eating);
+        assert_eq!(check_slot(&mut f, true, None), None);
+        assert_eq!(check_slot(&mut f, true, Some(Food::Empty)), Some(true));
+        assert_eq!(check_slot(&mut f, true, Some(Food::Available)), Some(false));
+    }
+
+    #[test]
+    fn replay_eating_banner_and_low_stamina() {
+        use crate::realtime::scaler::Scaler;
+        use std::{fs, io::BufReader};
+        let Some(root) = std::env::var_os("FEED_REPLAY_DIR") else {
+            return;
+        };
+        let mut count = 0;
+        for entry in fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let mut reader = png::Decoder::new(BufReader::new(fs::File::open(&path).unwrap()))
+                .read_info()
+                .unwrap();
+            let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buf).unwrap();
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            let pixels = Scaler::assists(
+                info.width as usize,
+                info.height as usize,
+                true,
+                false,
+                false,
+            )
+            .normalize(&buf[..info.buffer_size()]);
+            let sample = Reading::from_pixels(Instant::now(), &pixels, false);
+            let positive = path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("eat-");
+            assert_eq!(feed::eating(&pixels), positive, "{path:?}");
+            if positive {
+                assert_eq!(sample.low, Some(true), "{path:?}");
+                assert_eq!(sample.food, Some(Food::Eating));
+                let paused = Reading::from_pixels(Instant::now(), &pixels, true);
+                assert_eq!(paused.low, Some(true));
+                assert_eq!(paused.food, None);
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+
+    #[test]
     fn hidden_stamina_starts_and_resumes_but_invalid_frames_do_not() {
         let now = Instant::now();
         let hidden = vec![95; 1280 * 720 * 4];
@@ -368,11 +463,11 @@ mod tests {
         let mut p = Progress::default();
         for _ in 0..2 {
             for pixels in [&hidden[..], &black, &hidden, &hidden[..12]] {
-                p.observe(Reading::from_pixels(now, pixels).low);
+                p.observe(Reading::from_pixels(now, pixels, true).low);
                 assert!(p.clear < 2);
             }
             for _ in 0..2 {
-                p.observe(Reading::from_pixels(now, &hidden).low);
+                p.observe(Reading::from_pixels(now, &hidden, true).low);
             }
             assert_eq!(p.clear, 2);
             p.observe(Some(true));

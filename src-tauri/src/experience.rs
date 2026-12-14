@@ -51,16 +51,15 @@ const FAULT: u64 = 128;
 const UNAVAILABLE: u64 = 256;
 const TREE: u64 = SKIP << 1;
 const EPOCH: u64 = TREE << 1;
-const FEED_HOLD_MS: u64 = 50;
-const FEED_INTERVAL_MS: u64 = 500;
+use crate::timing::assist::{
+    ABSENCE, CONFIRM_WAIT, FEED_HOLD_MS, FEED_INTERVAL_MS, IDLE_INTERVAL, MAX_AGE,
+};
 const _: () =
     assert!((ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | TREE) == EPOCH - 1);
 const EMPTY: &str = "食物不足，补充后将自动喂食";
-const ABSENCE: Duration = Duration::from_millis(120);
 const RELEASE_ERROR: &str = "鼠标释放失败，体验优化已停用，请手动点击并松开左键";
 const WAIT: &str = "请将星布谷地切到前台";
 const BLOCKED: &str = "请收起工具箱，保持游戏窗口完整无遮挡";
-const MAX_AGE: Duration = Duration::from_millis(300);
 
 #[derive(serde::Serialize)]
 pub struct Status {
@@ -383,7 +382,7 @@ pub fn shutdown(app: &AppHandle) {
     }
 }
 
-// The food checks read only y=555..613 at 720p. A known pass-through
+// Only the lower HUD can authorize a press. An upper banner can veto it. A pass-through
 // notice outside the lower quarter can allow feeding, never other actions.
 type Region = Option<fn(RECT) -> Option<RECT>>;
 const HUD_ROW: usize = 720 * 3 / 4;
@@ -470,6 +469,8 @@ struct Feeding {
     // a successfully injected feeding press can start a new shortage cycle.
     notified: bool,
     restock_seen: bool,
+    eating: bool,
+    clear_seen: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum FeedAction {
@@ -488,10 +489,26 @@ impl Default for Feeding {
             empty: false,
             notified: false,
             restock_seen: false,
+            eating: false,
+            clear_seen: false,
         }
     }
 }
 impl Feeding {
+    // Only valid, fresh frames advance recovery. The toast may fade long
+    // before the old stamina digit disappears. Do not retry on a timer.
+    fn waiting(&mut self, low: bool, banner: bool) -> bool {
+        self.eating |= low && banner;
+        if self.eating {
+            if !low && self.clear_seen {
+                self.eating = false;
+            }
+            self.clear_seen = !low && self.eating;
+            self.restock_seen = false;
+            self.empty = false;
+        }
+        self.eating
+    }
     fn observe(&mut self, hungry: bool, empty: bool, allowed: bool, now: Instant) -> FeedAction {
         self.empty = hungry && empty;
         let previous_restock =
@@ -612,6 +629,7 @@ impl Edges {
     // A missing/stale frame or window transition is not evidence of disappearance.
     fn interrupt(&mut self) {
         self.feeding.restock_seen = false;
+        self.feeding.clear_seen = false;
         self.interrupt_prompts();
     }
     fn interrupt_prompts(&mut self) {
@@ -745,7 +763,6 @@ fn mouse_error(feature: Feature, error: &str, game: &Game, captured: Instant) {
 }
 // Pace idle scans from the start of the round. Active prompts retain the
 // short confirmation delay or a per-action deadline based on the last send.
-const IDLE_INTERVAL: Duration = Duration::from_millis(80);
 fn idle_wait(elapsed: Duration) -> Duration {
     IDLE_INTERVAL.saturating_sub(elapsed)
 }
@@ -845,7 +862,8 @@ fn monitor(
         };
         let skipping = skip_prompt != skip::Prompt::Absent;
         let check_feed = !skipping && target.is_none() && can_feed(token, icons);
-        let empty = detected && feed::no_food(frame.bgra);
+        let banner = detected && !edges.feeding.eating && feed::eating(frame.bgra);
+        let empty = detected && !edges.feeding.eating && !banner && feed::no_food(frame.bgra);
         let hits = if let Some(start) = started {
             diag::timing(Feature::Experience, start.elapsed());
             let hits =
@@ -875,11 +893,16 @@ fn monitor(
         }
         let now = Instant::now();
         let cost = now.duration_since(round);
-        let action = edges.feeding.observe(detected, empty, check_feed, now);
+        let waiting = token & FEEDING != 0 && edges.feeding.waiting(detected, banner);
+        let action = if waiting {
+            FeedAction::None
+        } else {
+            edges.feeding.observe(detected, empty, check_feed, now)
+        };
         if hits & FEEDING != 0 && action != FeedAction::Press {
             let reason = if empty {
                 Reason::NoFood
-            } else if !check_feed {
+            } else if waiting || !check_feed {
                 Reason::Conflict
             } else {
                 wait_reason(&edges.feeding.repeat, now)
@@ -978,7 +1001,7 @@ fn monitor(
             } else {
                 diag::blocked(Feature::Skip, Reason::Confirm);
                 if edges.skip.confirming() {
-                    wait = Some(Duration::from_millis(32));
+                    wait = Some(CONFIRM_WAIT);
                 }
             }
         } else if let Some(point) = if feed_only {
@@ -1017,7 +1040,7 @@ fn monitor(
             edges.reel_previous = false;
             edges.reel_absent = None;
             if edges.arrow.repeat.ready(now) {
-                wait = Some(Duration::from_millis(32));
+                wait = Some(CONFIRM_WAIT);
             } else if !edges.arrow.repeat.failed {
                 wait = Some(edges.arrow.repeat.wait(Instant::now(), cost));
             }
@@ -1026,7 +1049,7 @@ fn monitor(
         } else {
             let prompt = edges.observe(icons, token, frame.captured);
             if edges.reel_previous && !edges.reel_latched {
-                wait = Some(Duration::from_millis(32));
+                wait = Some(CONFIRM_WAIT);
             }
             let mouse_hits = hits & ICONS;
             if mouse_hits != 0 && prompt.is_none() {
@@ -1115,7 +1138,7 @@ fn monitor(
             }
             state.report(token, edges.feeding.message());
         } else if check_feed || !icons.iter().any(|&v| v) {
-            if detected && !empty && !edges.feeding.repeat.failed {
+            if detected && !waiting && !empty && !edges.feeding.repeat.failed {
                 wait = Some(
                     edges
                         .feeding
@@ -1196,7 +1219,11 @@ mod tests {
         let mut other = Repeat::default();
         other.sent(start);
         let now = start + Duration::from_millis(50);
-        assert_eq!(f.observe(true, false, true, now), FeedAction::None);
+        assert_eq!(
+            f.observe(true, false, true, start + Duration::from_millis(49)),
+            FeedAction::None
+        );
+        assert_eq!(f.observe(true, false, true, now), FeedAction::Press);
         assert!(other.ready(now));
     }
 
@@ -1622,21 +1649,42 @@ mod tests {
     }
 
     #[test]
+    fn eating_suppresses_retries_until_two_valid_clear_frames() {
+        let mut e = Edges::default();
+        assert!(!e.feeding.waiting(false, true));
+        assert!(!e.feeding.waiting(true, false));
+        assert!(e.feeding.waiting(true, true));
+        for _ in 0..100 {
+            assert!(e.feeding.waiting(true, false));
+        }
+        assert!(e.feeding.waiting(false, false));
+        assert!(e.feeding.waiting(true, false));
+        assert!(e.feeding.waiting(false, false));
+        e.interrupt();
+        assert!(e.feeding.waiting(false, false));
+        assert!(!e.feeding.waiting(false, false));
+        assert!(!e.feeding.waiting(true, false));
+        assert_eq!(
+            e.feeding.observe(true, false, true, Instant::now()),
+            FeedAction::Press
+        );
+    }
+    #[test]
     fn feeding_schedules_from_send_completion_not_previous_deadline() {
         let mut f = Feeding::default();
         let origin = Instant::now();
         let at = |ms| origin + Duration::from_millis(ms);
         let mut pressed = Vec::new();
-        for ms in [0, 1, 499, 500, 501, 502, 1003, 1004, 2025, 2026, 2526, 2527] {
+        for ms in [0, 1, 49, 50, 51, 52, 103, 104, 2025, 2026, 2076, 2077] {
             if f.observe(true, false, true, at(ms)) == FeedAction::Press {
                 pressed.push(ms);
                 f.repeat.finish(input::FeedResult::Handled, at(ms + 2));
             }
         }
-        assert_eq!(pressed, [0, 502, 1004, 2025, 2527]);
+        assert_eq!(pressed, [0, 52, 104, 2025, 2077]);
         assert_eq!(
-            f.repeat.wait(at(2529), Duration::from_millis(9)),
-            Duration::from_millis(491)
+            f.repeat.wait(at(2079), Duration::from_millis(9)),
+            Duration::from_millis(41)
         );
         assert_eq!(f.observe(false, false, true, at(3028)), FeedAction::None);
         assert_eq!(f.observe(true, false, true, at(3029)), FeedAction::Press);

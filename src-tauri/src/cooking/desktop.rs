@@ -3,6 +3,10 @@ use crate::{
     codex::win,
     diagnostics::{self as diag, Feature, Reason},
     realtime::Source,
+    timing::{
+        self,
+        cook::{self, MAX_AGE, POLL},
+    },
 };
 use std::{
     mem::size_of,
@@ -38,16 +42,18 @@ fn size_ok(w: usize, h: usize) -> bool {
     w >= 1280 && h >= 720 && (w as f64 / h as f64 - 16. / 9.).abs() <= 0.006
 }
 
-const MAX_AGE: Duration = Duration::from_millis(500);
-const POLL: Duration = Duration::from_millis(5);
 const STALE: &str = "画面过期，已放弃点击";
-fn interval(stage: Stage) -> Duration {
-    Duration::from_millis(match stage {
-        Stage::Menu => 200,
-        Stage::Animation => 40,
-        Stage::Result | Stage::AfterFeast => 80,
-        Stage::Return => 125,
-    })
+fn interval(session: &Session) -> Duration {
+    use vision::Signal::*;
+    match (session.stage, session.previous) {
+        (Stage::Menu | Stage::Return, Start(..))
+        | (Stage::Result | Stage::AfterFeast, Reward(..))
+        | (Stage::Result, Feast) => cook::VERIFY,
+        (Stage::Menu, _) => cook::MENU,
+        (Stage::Animation, _) => cook::ANIMATION,
+        (Stage::Result | Stage::AfterFeast, _) => cook::RESULT,
+        (Stage::Return, _) => cook::RETURN,
+    }
 }
 fn deadline_check(now: Instant, deadline: Instant) -> Outcome {
     if now >= deadline {
@@ -96,8 +102,10 @@ impl Schedule {
         self.due = if session.repeating.is_some() || !session.pace.ready(now) {
             now + session.pace.wait(now, now.duration_since(started))
         } else {
-            started + interval(session.stage)
-        };
+            started + interval(session)
+        }
+        // An overdue capture or deferred repeat must still yield the CPU.
+        .max(now + POLL);
     }
     fn sent(&mut self, session: &mut Session, sent: Instant) {
         self.after = sent;
@@ -121,7 +129,8 @@ fn black(frame: &[u8]) -> bool {
         .chunks_exact(4)
         .all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8)
 }
-struct Game {
+pub(crate) struct Game {
+    check_cancel: fn() -> Outcome,
     dpi: u32,
     hwnd: HWND,
     pid: u32,
@@ -130,7 +139,11 @@ struct Game {
     h: usize,
 }
 impl Game {
-    fn bind(id: usize, expected_pid: u32) -> Outcome<Self> {
+    pub(crate) fn bind(
+        id: usize,
+        expected_pid: u32,
+        check_cancel: fn() -> Outcome,
+    ) -> Outcome<Self> {
         let (hwnd, pid) = unsafe { win::foreground_game() }.ok_or(LOST)?;
         if hwnd as usize != id || pid != expected_pid {
             return Err(LOST);
@@ -148,6 +161,7 @@ impl Game {
             return Err(LOST);
         }
         Ok(Self {
+            check_cancel,
             dpi,
             hwnd,
             pid,
@@ -156,8 +170,12 @@ impl Game {
             h,
         })
     }
-    fn check(&self) -> Outcome {
-        input::check()?;
+    pub(crate) fn source(&self) -> Outcome<Source> {
+        self.check()?;
+        Source::new(self.hwnd, self.rect)
+    }
+    pub(crate) fn check(&self) -> Outcome {
+        (self.check_cancel)()?;
         let r = unsafe { win::visible_client(self.hwnd, self.pid) }.map_err(|_| LOST)?;
         if unsafe { GetDpiForWindow(self.hwnd) } != self.dpi
             || (r.left, r.top, r.right, r.bottom)
@@ -172,7 +190,7 @@ impl Game {
         }
         Ok(())
     }
-    fn click(
+    pub(crate) fn click(
         &self,
         control: &Control,
         x: i32,
@@ -206,7 +224,7 @@ impl Game {
             return defer(Reason::Input);
         }
         fresh(Instant::now(), captured, deadline)?;
-        input::check()?;
+        (self.check_cancel)()?;
         // Never accept coordinates from JS. Recheck the foreground and cursor after moving.
         unsafe {
             if SetCursorPos(point.x, point.y) == 0 {
@@ -233,12 +251,12 @@ impl Game {
                 },
             };
             let pair = [mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)];
-            input::check()?;
+            (self.check_cancel)()?;
             if GetForegroundWindow() != self.hwnd || WindowFromPoint(point) != self.hwnd {
                 return Err(LOST);
             }
             fresh(Instant::now(), captured, deadline)?;
-            input::check()?;
+            (self.check_cancel)()?;
             if !authorized() {
                 return defer(Reason::Cancelled);
             }
@@ -286,7 +304,7 @@ impl Game {
             if now < schedule.due {
                 if now >= visibility_due {
                     self.check()?;
-                    visibility_due = now + Duration::from_millis(50);
+                    visibility_due = now + cook::VISIBILITY;
                 }
                 thread::sleep(POLL.min(schedule.due - now));
                 continue;
@@ -317,7 +335,7 @@ impl Game {
             }
             if black(&frame.bgra) {
                 let first = *black_since.get_or_insert(frame.captured);
-                if frame.captured.duration_since(first) >= Duration::from_secs(2) {
+                if frame.captured.duration_since(first) >= cook::BLACK_TIMEOUT {
                     return Err("持续采集到黑屏，已停止烹饪");
                 }
                 session.interrupt();
@@ -375,13 +393,13 @@ impl Game {
                 Action::Wait => (),
             }
             schedule.advance(&session, started, Instant::now());
-            visibility_due = Instant::now() + Duration::from_millis(50);
+            visibility_due = Instant::now() + cook::VISIBILITY;
         }
     }
 }
 
 fn shortcut_held(is_down: impl Fn(u16) -> bool) -> bool {
-    is_down(VK_MENU) || is_down(VK_E)
+    is_down(VK_MENU) || is_down(VK_C)
 }
 
 pub(super) fn run(
@@ -400,16 +418,16 @@ pub(super) fn run(
         if unsafe { GetForegroundWindow() } as usize != id {
             return Err(LOST);
         }
-        if start.elapsed() > Duration::from_secs(3) {
-            return Err("请松开 Alt+E 后重试");
+        if start.elapsed() > timing::SHORTCUT_TIMEOUT {
+            return Err("请松开 Alt+C 后重试");
         }
-        thread::sleep(Duration::from_millis(8));
+        thread::sleep(timing::SHORTCUT_POLL);
     }
     input::check()?;
     if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
         return Err(LOST);
     }
-    let game = Game::bind(id, pid)?;
+    let game = Game::bind(id, pid, input::check)?;
     game.cook(
         control,
         assists,
@@ -437,7 +455,7 @@ mod tests {
     #[test]
     fn keyboard_and_drag_only_defer_clicks_until_release() {
         for held in [
-            VK_E,
+            VK_C,
             VK_MENU,
             VK_A,
             VK_LBUTTON,
@@ -451,10 +469,10 @@ mod tests {
         assert!(!occupied(|_| false));
     }
     #[test]
-    fn waits_for_both_alt_and_e_to_be_released() {
-        assert!(shortcut_held(|vk| matches!(vk, VK_MENU | VK_E)));
+    fn waits_for_both_alt_and_c_to_be_released() {
+        assert!(shortcut_held(|vk| matches!(vk, VK_MENU | VK_C)));
         assert!(shortcut_held(|vk| vk == VK_MENU));
-        assert!(shortcut_held(|vk| vk == VK_E));
+        assert!(shortcut_held(|vk| vk == VK_C));
         assert!(!shortcut_held(|vk| vk == VK_Q));
         assert!(!shortcut_held(|_| false));
         assert!(!shortcut_held(|vk| vk == VK_1));
@@ -488,6 +506,60 @@ mod tests {
         }
     }
     #[test]
+    fn only_actionable_candidates_accelerate_confirmation() {
+        use vision::Signal::*;
+        let t = Instant::now();
+        let mut schedule = Schedule::new(t);
+        for (stage, signal, idle_ms) in [
+            (Stage::Menu, Start(1150, 660), 200),
+            (Stage::Return, Start(1150, 660), 125),
+            (Stage::Result, Reward(640, 680), 80),
+            (Stage::AfterFeast, Reward(640, 680), 80),
+            (Stage::Result, Feast, 80),
+        ] {
+            let mut session = Session::new(2, false, false);
+            session.stage = stage;
+            session.set_skip(Some(1));
+            assert_eq!(session.step(&[], signal, t), Ok(Action::Wait));
+            schedule.advance(&session, t, t + Duration::from_millis(10));
+            assert_eq!(schedule.due, t + Duration::from_millis(40));
+            session.interrupt();
+            schedule.advance(&session, t, t);
+            assert_eq!(schedule.due, t + Duration::from_millis(idle_ms));
+            assert_eq!(session.step(&[], signal, t), Ok(Action::Wait));
+        }
+    }
+    #[test]
+    fn faster_start_still_checks_ingredients_before_next_round() {
+        let t = Instant::now();
+        let mut session = Session::new(2, false, false);
+        let mut frame = vec![0; 1280 * 720 * 4];
+        session.check_ingredients(&frame).unwrap();
+        session.stage = Stage::Return;
+        let start = vision::Signal::Start(1150, 660);
+        assert_eq!(session.step(&frame, start, t), Ok(Action::Wait));
+        let mut schedule = Schedule::new(t);
+        schedule.advance(&session, t, t);
+        frame.fill(255);
+        assert_eq!(
+            session.try_step(&frame, start, schedule.due, |_, _| panic!()),
+            Err("食材区发生变化，请重新核对")
+        );
+    }
+    #[test]
+    fn slow_capture_and_overdue_repeat_do_not_spin() {
+        let t = Instant::now();
+        let now = t + Duration::from_millis(250);
+        let mut schedule = Schedule::new(t);
+        let mut session = Session::new(1, false, false);
+        schedule.advance(&session, t, now);
+        assert_eq!(schedule.due, now + POLL);
+        session.previous = vision::Signal::Start(1150, 660);
+        session.sent(t);
+        schedule.advance(&session, t, now);
+        assert_eq!(schedule.due, now + POLL);
+    }
+    #[test]
     fn rejects_repeats_delayed_frames_and_pre_action_pixels() {
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
@@ -513,7 +585,7 @@ mod tests {
     #[test]
     fn deadline_independent_of_frames_and_rechecked_before_input() {
         let start = Instant::now();
-        let end = start + super::super::STEP_TIMEOUT;
+        let end = start + cook::STEP_TIMEOUT;
         assert!(deadline_check(end, end).is_err());
         assert!(fresh(end, end - POLL, end).is_err());
         assert!(fresh(start + MAX_AGE, start, end).is_ok());

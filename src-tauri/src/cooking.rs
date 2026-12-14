@@ -1,11 +1,12 @@
 //! Fixed-recipe cooking. Only the foreground game hotkey can start a session.
-mod desktop;
+pub(crate) mod desktop;
 mod input;
 pub(crate) mod vision;
 use crate::{
     codex::win,
     diagnostics::{self as diag, Feature, Reason},
     repeat::Repeat,
+    timing::{self, cook},
     tool_settings::{self, Cooking},
     tool_startup::Persistence,
 };
@@ -13,7 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tauri::{AppHandle, Manager, State};
 use vision::Signal;
@@ -30,7 +31,6 @@ enum Phase {
     Running,
     Finished,
 }
-const STEP_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -88,7 +88,7 @@ impl Job {
             || self.status.phase == Phase::Running
             || self
                 .finished
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
+                .is_some_and(|t| t.elapsed() < timing::START_DEBOUNCE)
         {
             return None;
         }
@@ -118,6 +118,9 @@ impl Control {
             job.status.continue_on_ingredient_change = value.continue_on_ingredient_change;
         }
         job.status.persistence = persistence;
+    }
+    pub(crate) fn input_fault(&self) -> bool {
+        self.0.lock().unwrap().input_fault
     }
     fn stop_if_running(&self, stop: impl FnOnce()) -> bool {
         let job = self.0.lock().unwrap();
@@ -212,7 +215,10 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         }
         if job.input_fault {
             drop(job);
-            win::notice("自动输入已停用\n请手动按下再松开左键并重启工具箱", 5500);
+            win::notice(
+                "自动输入已停用\n请手动按下再松开左键并重启工具箱",
+                cook::FAULT_NOTICE_MS,
+            );
             return;
         }
         let settings = job.begin();
@@ -238,7 +244,14 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         );
         return;
     }
-    let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, 25, Some(completed)) };
+    let timer = unsafe {
+        SetTimer(
+            std::ptr::null_mut(),
+            0,
+            cook::COMPLETION_POLL_MS,
+            Some(completed),
+        )
+    };
     if timer == 0 {
         finish(&app, anchor, false, true, Err("无法启动烹饪计时器"));
         return;
@@ -279,7 +292,7 @@ fn stop_reason(error: &str) -> Reason {
     match error {
         "已手动停止" => Reason::Cancelled,
         "体验优化正在释放输入，请稍后重试" => Reason::Busy,
-        "单步等待超时，请检查游戏画面" | "请松开 Alt+E 后重试" => {
+        "单步等待超时，请检查游戏画面" | "请松开 Alt+C 后重试" => {
             Reason::Timeout
         }
         "画面信号冲突，已停止" => Reason::Conflict,
@@ -337,7 +350,7 @@ fn finish(
     } else if paused {
         crate::experience::resume_after_cooking(app);
     }
-    win::notice_at(anchor, &message, 3500);
+    win::notice_at(anchor, &message, cook::FINISH_NOTICE_MS);
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -384,7 +397,7 @@ impl Session {
             skip_retry: None,
             pace: Repeat::default(),
             ingredients: vec![],
-            deadline: Instant::now() + STEP_TIMEOUT,
+            deadline: Instant::now() + cook::STEP_TIMEOUT,
         }
     }
     fn message(&self) -> &'static str {
@@ -407,7 +420,7 @@ impl Session {
                 .take()
                 .is_some_and(|(anchor, _)| Self::same_target(anchor, self.previous));
             if !retried {
-                self.skip_retry = Some((self.previous, now + Duration::from_millis(600)));
+                self.skip_retry = Some((self.previous, now + timing::SKIP_RETRY));
             }
         } else {
             self.repeating.get_or_insert(self.previous);
@@ -603,7 +616,7 @@ impl Session {
             }
             _ => return Ok(Action::Wait),
         };
-        self.deadline = now + STEP_TIMEOUT;
+        self.deadline = now + cook::STEP_TIMEOUT;
         Ok(Action::Click(x, y))
     }
 }
@@ -611,6 +624,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use Signal::*;
     const START: Signal = Start(1150, 660);
     const REWARD: Signal = Reward(640, 680);
@@ -1055,7 +1069,7 @@ mod tests {
         assert_eq!(job.begin(), Some((3, true, false)));
     }
     #[test]
-    fn second_alt_e_cancels_only_the_active_job_without_exiting() {
+    fn second_alt_c_cancels_only_the_active_job_without_exiting() {
         let control = Control::new(true);
         assert!(!control.stop_if_running(|| panic!()));
         assert!(control.0.lock().unwrap().begin().is_some());

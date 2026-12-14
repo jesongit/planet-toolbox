@@ -1,0 +1,36 @@
+//! Native automation timings. Polling only requests a fresh observation.
+//! Input deadlines and safety checks are enforced separately by each worker.
+use std::time::Duration;
+
+pub(crate) mod buy;
+pub(crate) mod cook;
+
+pub(crate) const START_DEBOUNCE: Duration = Duration::from_millis(600);
+pub(crate) const SHORTCUT_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const SHORTCUT_POLL: Duration = Duration::from_millis(8);
+pub(crate) const REPEAT_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const SKIP_RETRY: Duration = Duration::from_millis(600);
+
+pub(crate) mod assist {
+    use super::Duration;
+    pub(crate) const IDLE_INTERVAL: Duration = Duration::from_millis(80);
+    pub(crate) const CONFIRM_WAIT: Duration = Duration::from_millis(32);
+    pub(crate) const MAX_AGE: Duration = Duration::from_millis(300);
+    pub(crate) const ABSENCE: Duration = Duration::from_millis(120);
+    pub(crate) const REEL_POLL: Duration = Duration::from_millis(8);
+    pub(crate) const PULSE_DURATION: Duration = Duration::from_millis(20);
+    pub(crate) const PULSE_POLL: Duration = Duration::from_millis(4);
+    // The interval starts after Z is released. Both values also appear in diagnostics.
+    pub(crate) const FEED_HOLD_MS: u64 = 50;
+    pub(crate) const FEED_INTERVAL_MS: u64 = 50;
+    pub(crate) const TREE_POLL: Duration = Duration::from_millis(8);
+    pub(crate) const TREE_NO_FRAME: Duration = Duration::from_secs(5);
+}
+
+pub(crate) mod capture {
+    use super::Duration;
+    pub(crate) const MANUAL_DEBOUNCE: Duration = Duration::from_millis(800);
+    pub(crate) const INTERVAL: Duration = Duration::from_millis(200);
+    pub(crate) const TTL: Duration = Duration::from_secs(3);
+    pub(crate) const SHARE_WAIT: Duration = Duration::from_millis(150);
+}

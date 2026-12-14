@@ -461,8 +461,7 @@ pub(super) fn occupied() -> bool {
 }
 // A DOWN and UP in one batch can both land between two game ticks. Keep
 // ownership only for a short pulse and measure the repeat interval from DOWN.
-const PULSE_DURATION: Duration = Duration::from_millis(20);
-const POLL: Duration = Duration::from_millis(4);
+use crate::timing::assist::{PULSE_DURATION, PULSE_POLL as POLL, REEL_POLL};
 fn pulse_occupied(hidden: bool, down: bool, mut held: impl FnMut(u16) -> bool) -> bool {
     held(VK_LBUTTON) != down
         || (!hidden && held(VK_RBUTTON))
@@ -602,7 +601,7 @@ pub(super) fn reel(
     diag::sent(Feature::Reel);
     // No capture, vision, UI callbacks or frame waits between DOWN and UP.
     while lease.valid() && !listener.interrupted() && game.valid() && pointer_in_game(game) {
-        thread::park_timeout(Duration::from_millis(8));
+        thread::park_timeout(REEL_POLL);
     }
     drop(listener);
     Ok(())
@@ -1061,8 +1060,8 @@ mod tests {
         assert!(!state.z_down.load(SeqCst));
         let mut feed = super::super::Feeding::default();
         feed.finish(result, at.get());
-        assert!(!feed.repeat.ready(at.get() + Duration::from_millis(499)));
-        assert!(feed.repeat.ready(at.get() + Duration::from_millis(500)));
+        assert!(!feed.repeat.ready(at.get() + Duration::from_millis(49)));
+        assert!(feed.repeat.ready(at.get() + Duration::from_millis(50)));
     }
     #[test]
     fn invalidated_lease_defers_feed_before_key_down() {

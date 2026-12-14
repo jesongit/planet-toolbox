@@ -2,7 +2,7 @@
 //! using a fresh frame. Missing a deadline never queues additional actions.
 use std::time::{Duration, Instant};
 
-pub(crate) const REPEAT_INTERVAL: Duration = Duration::from_millis(50);
+use crate::timing::REPEAT_INTERVAL;
 
 #[derive(Default)]
 pub(crate) struct Repeat {

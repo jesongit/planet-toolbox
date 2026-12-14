@@ -11,14 +11,15 @@ test('Alt+S 仅保存前台游戏原图，独立于 Alt+W 录入和工具箱前�
   assert.ok(foregroundKeys.every(([key]) => key !== 'Alt + S'))
 })
 
-test('Alt+E 再按停止烹饪，Alt+Q 独立呼出搜索', () => {
+test('Alt+C 再按停止烹饪，Alt+Q 独立呼出搜索', () => {
   const bindings = new Map(backgroundKeys.map(([key, ...text]) => [key, text.join(' ')]))
   assert.equal(bindings.size, backgroundKeys.length)
   assert.match(bindings.get('Alt + Q'), /呼出工具箱.*选中搜索词/)
   assert.doesNotMatch(bindings.get('Alt + Q'), /烹饪/)
-  assert.match(bindings.get('Alt + E'), /游戏.*开始自动烹饪.*再按停止/)
-  assert.match(bindings.get('Alt + R'), /游戏.*开始自动砍树.*再按停止/)
-  assert.doesNotMatch(bindings.get('Alt + E'), /任意键|点击鼠标|鼠标点击/)
+  assert.match(bindings.get('Alt + C'), /游戏.*自动烹饪.*再按停止/)
+  assert.match(bindings.get('Alt + F'), /游戏.*自动砍树.*再按停止/)
+  assert.doesNotMatch(bindings.get('Alt + C'), /任意键|点击鼠标|鼠标点击/)
+  assert.ok(!bindings.has('Alt + E') && !bindings.has('Alt + R'))
   assert.ok(!bindings.has('Alt + 1'))
 })
 

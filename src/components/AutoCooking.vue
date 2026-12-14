@@ -25,7 +25,7 @@ function commit() {
           @input="draft = ($event.target as HTMLInputElement).value" @blur="commit"
           @keydown.enter="($event.target as HTMLInputElement).blur()" @keydown.esc="draft = undefined" /></label>
         <span>0 表示无限</span>
-        <span><kbd>Alt + E</kbd> 开始/停止</span>
+        <span><kbd>Alt + C</kbd> 开始/停止</span>
       </div>
       <div class="row options">
         <label title="开启后自动确认使用高品质食材">是否使用高品质

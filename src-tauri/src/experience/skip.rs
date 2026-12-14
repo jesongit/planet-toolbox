@@ -2,7 +2,9 @@
 //! the same switch is read by the cooking worker, never by two input owners.
 use super::{input, ABSENCE};
 use crate::cooking::vision::{self, Signal};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -107,7 +109,7 @@ impl Tracker {
             .sent
             .replace(target)
             .is_some_and(|old| old.same(target));
-        self.retry = (!repeated).then_some(now + Duration::from_millis(600));
+        self.retry = (!repeated).then_some(now + crate::timing::SKIP_RETRY);
     }
 }
 

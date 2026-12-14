@@ -6,6 +6,7 @@ import { digits, duration, readReminder, startReminder, type Reminder } from '..
 import { reminderRecord } from '../records'
 import TimeWheel from './TimeWheel.vue'
 import AutoCooking from './AutoCooking.vue'
+import ShopTools from './ShopTools.vue'
 import Experience from './Experience.vue'
 import { features, useExperience } from '../experience'
 import { update } from '../updates'
@@ -133,9 +134,9 @@ async function change(n: number | null) {
         </div>
       </template>
       <p v-if="warning" role="alert">{{ warning }}</p>
-      <small>收起后仍会计时。发酵完成时会在图鉴录入提示的位置提醒，点击即可关闭。</small>
     </div>
     <AutoCooking v-if="visible" :cooking="cooking" />
+    <ShopTools />
     <Experience :experience="experience" @notify="emit('notify', $event)" />
   </section>
 </template>

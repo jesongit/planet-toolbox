@@ -18,7 +18,7 @@ test('体验优化只保留八个开关，自动砍树只展示快捷键，喂�
   }))
   assert.equal(html.match(/role="switch"/g)?.length, 8)
   assert.doesNotMatch(html, /<input\b/)
-  assert.match(html.replace(/<[^>]+>/g, ''), /自动砍树\s*Alt \+ R\s*开始\/停止/)
+  assert.match(html.replace(/<[^>]+>/g, ''), /自动砍树\s*Alt \+ F\s*开始\/停止/)
 })
 
 test('体验优化读取前保持关闭，读取时不发送配置，切换各项仅更新对应开关', async () => {

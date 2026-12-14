@@ -12,8 +12,7 @@ use windows_sys::Win32::{
     UI::HiDpi::GetDpiForWindow,
 };
 
-const INTERVAL: Duration = Duration::from_millis(200);
-const TTL: Duration = Duration::from_secs(3);
+use crate::timing::capture::{INTERVAL, SHARE_WAIT, TTL};
 const STALE: &str = "图鉴解锁画面已失效";
 const SMALL: &str = "请将游戏窗口放大到至少 800×450";
 
@@ -222,7 +221,6 @@ impl Sample {
 
 // One request per scanner tick. A stalled or unavailable action loop cannot
 // hold up the scanner indefinitely or satisfy a later tick with an old frame.
-const SHARE_WAIT: Duration = Duration::from_millis(150);
 struct Demand {
     gate: u64,
     target: Target,

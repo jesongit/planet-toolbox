@@ -5,7 +5,7 @@ import { warmCapture } from '../capture-client'
 import { update } from '../updates'
 
 const hints: Partial<Record<typeof features[number][0], string>> = {
-  feeding: '剩余体力为 0 至 5 时按住 Z 50 ms，松开后至少间隔 500 ms',
+  feeding: '剩余体力为 0 至 5 时按住 Z 50 ms，松开后至少间隔 50 ms，吃饭动画期间暂停喂食',
   catching: '在光标位置连点鼠标左键，直到捕抓图标消失',
   vault: '连按空格键，直到越障图标消失',
   unlock: '录入右侧「图鉴解锁」和「破纪录！星级提升」弹窗',
@@ -35,7 +35,7 @@ watch(() => state.value.unlock && !update.installing, enabled => {
           <span aria-hidden="true"></span>
         </button>
       </div>
-      <div class="shortcut" title="游戏前台使用，砍树期间会自动喂食，体力恢复后继续当前步骤">自动砍树 <kbd>Alt + R</kbd> 开始/停止</div>
+      <div class="shortcut" title="游戏前台使用，砍树期间会自动喂食，体力恢复后继续当前步骤">自动砍树 <kbd>Alt + F</kbd> 开始/停止</div>
     </div>
   </section>
 </template>
