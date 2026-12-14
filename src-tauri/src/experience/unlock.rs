@@ -269,6 +269,102 @@ impl Request<'_> {
     }
 }
 
+const EXPIRED: &str = "自动录入已超时\n画面已失效，请重新触发弹窗或按 Alt+W 录入";
+const READ_FAILED: &str = "自动录入失败\n无法读取游戏画面，请重新触发弹窗或按 Alt+W 录入";
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    None,
+    Cancel,
+    Candidate,
+    Consumed,
+    Saved,
+    Existing,
+    Error,
+    Expired,
+}
+
+// A coarse gold match is common outside the codex. Only the recognizer's
+// strict heading match may start an attempt. This state never authorizes writes.
+#[derive(Default)]
+struct Feedback {
+    identity: String,
+    deferred: Option<String>,
+    reported: bool,
+    missed: bool,
+}
+impl Feedback {
+    // Only feedback survives one dropped heading. The scanner invalidates the
+    // token immediately, so two observations across the gap cannot commit.
+    fn miss(&mut self) -> Option<String> {
+        if self.missed {
+            return self.end();
+        }
+        self.missed = true;
+        None
+    }
+    fn end(&mut self) -> Option<String> {
+        std::mem::take(self).deferred
+    }
+    fn fail(&mut self, reason: &str) -> Option<String> {
+        self.deferred.take()?;
+        self.reported = true;
+        Some(reason.into())
+    }
+    fn update(
+        &mut self,
+        outcome: Outcome,
+        confirmed: bool,
+        identity: String,
+        message: String,
+    ) -> Option<String> {
+        if confirmed {
+            self.missed = false;
+        }
+        match outcome {
+            Outcome::Cancel => {
+                self.end();
+                return None;
+            }
+            Outcome::None => return self.miss(),
+            Outcome::Consumed => {
+                self.deferred = None;
+                self.reported = true;
+                return None;
+            }
+            Outcome::Error | Outcome::Expired if !confirmed => return self.fail(&message),
+            _ if !confirmed => return None,
+            _ => {}
+        }
+        if message.trim().is_empty() {
+            return None;
+        }
+        let prior =
+            if !identity.is_empty() && !self.identity.is_empty() && self.identity != identity {
+                self.end()
+            } else {
+                None
+            };
+        if !identity.is_empty() {
+            self.identity = identity;
+        }
+        if self.reported && outcome != Outcome::Saved {
+            return None;
+        }
+        if outcome == Outcome::Candidate {
+            self.deferred = Some(message);
+            return prior;
+        }
+        self.deferred = None;
+        self.reported = true;
+        Some(match prior {
+            Some(old) => format!("{old}\n{message}"),
+            None => message,
+        })
+    }
+}
+
 struct Pending {
     gate: u64,
     target: Target,
@@ -280,15 +376,38 @@ struct Mailbox {
     serial: u32,
     pending: Option<Pending>,
     demand: Option<Demand>,
+    feedback: Feedback,
+    // Only for a late strict-title result. No frame, take or valid capability.
+    retired: Option<(u32, Target, Instant)>,
+    interruption: u64,
 }
 impl Mailbox {
     fn advance(&mut self) {
         self.serial = self.serial.wrapping_add(1).max(1)
     }
     fn discard(&mut self) {
+        self.interruption = self.interruption.wrapping_add(1);
+        self.feedback = Feedback::default();
+        self.retired = None;
         self.advance();
         self.pending = None;
         self.demand = None;
+    }
+    fn retire(&mut self) {
+        if let Some(old) = self.pending.take() {
+            self.retired = (old.bytes.is_none()
+                && !self.feedback.reported
+                && self.feedback.deferred.is_none())
+            .then_some((self.serial, old.target, old.captured));
+        }
+        self.advance();
+        self.demand = None;
+    }
+    fn expired(&self, now: Instant) -> bool {
+        self.pending.as_ref().is_some_and(|p| {
+            now.saturating_duration_since(p.captured)
+                >= if p.bytes.is_some() { TTL } else { MAX_AGE }
+        })
     }
     fn offer(
         &mut self,
@@ -298,14 +417,13 @@ impl Mailbox {
         bytes: Vec<u8>,
     ) -> Option<u32> {
         if let Some(old) = &self.pending {
-            if old.gate == gate
-                && old.target == target
-                && captured.saturating_duration_since(old.captured)
-                    < if old.bytes.is_some() { TTL } else { MAX_AGE }
-            {
+            if old.gate != gate || old.target != target {
+                self.discard();
+            } else if self.expired(captured) {
+                self.retire();
+            } else {
                 return None;
             }
-            self.discard();
         }
         self.advance();
         self.pending = Some(Pending {
@@ -323,11 +441,12 @@ impl Mailbox {
         let pending = self.pending.as_ref()?;
         // TTL bounds an unresponsive listener. A late JS callback may not
         // commit an old candidate even if the next banner also contains gold.
-        if pending.gate != gate
-            || !active(gate)
-            || now.saturating_duration_since(pending.captured) >= MAX_AGE
-        {
+        if pending.gate != gate || !active(gate) {
             self.discard();
+            return None;
+        }
+        if now.saturating_duration_since(pending.captured) >= MAX_AGE {
+            // Keep only the right to finish with a failure until the next tick.
             return None;
         }
         self.pending.as_mut()
@@ -473,19 +592,103 @@ pub fn auto_unlock_finish(
     state: State<'_, Arc<Control>>,
     token: u32,
     message: String,
+    outcome: Outcome,
+    identity: String,
+    confirmed: bool,
 ) -> bool {
-    if window.label() != "main" {
+    let gate = state.gate.load(SeqCst);
+    if window.label() != "main" || !active(gate) {
         return false;
     }
-    let taken = state
-        .scanner
-        .access(&state, token, |q| Some(q.pending.take()?.bytes.is_none()));
-    if taken == Some(true) && !message.trim().is_empty() {
-        // The frontend supplies a nonempty notice only after a successful save.
-        diag::sent(Feature::Unlock);
-        win::unlock_notice(&message)
+    let target = {
+        let q = state.scanner.slot.lock().unwrap();
+        if let Some(p) = q
+            .pending
+            .as_ref()
+            .filter(|p| q.serial == token && p.gate == gate)
+        {
+            p.target
+        } else if let Some((_, target, _)) = q
+            .retired
+            .filter(|(id, _, at)| *id == token && at.elapsed() < TTL)
+        {
+            target
+        } else {
+            return false;
+        }
+    };
+    // Recheck ownership after window enumeration, without holding the slot lock.
+    let visible = target.valid();
+    let mut q = state.scanner.slot.lock().unwrap();
+    if state.gate.load(SeqCst) != gate {
+        return false;
     }
-    taken.is_some()
+    if q.serial != token {
+        if visible
+            && confirmed
+            && !matches!(outcome, Outcome::Cancel | Outcome::None | Outcome::Consumed)
+            && q.retired
+                .is_some_and(|(id, _, at)| id == token && at.elapsed() < TTL)
+        {
+            q.retired = None;
+            drop(q);
+            report(window.app_handle(), EXPIRED);
+        }
+        return false;
+    }
+    if !visible {
+        q.discard();
+        return false;
+    }
+    let Some(pending) = q.pending.take() else {
+        return false;
+    };
+    q.retired = None;
+    let taken = pending.bytes.is_none();
+    let fresh = pending.captured.elapsed() < MAX_AGE;
+    let notice = if outcome == Outcome::Cancel {
+        q.feedback.end();
+        None
+    } else if !fresh {
+        q.advance();
+        q.feedback.update(
+            Outcome::Expired,
+            taken && confirmed,
+            identity,
+            EXPIRED.into(),
+        )
+    } else if !taken {
+        q.feedback.fail(READ_FAILED)
+    } else {
+        q.feedback.update(outcome, confirmed, identity, message)
+    };
+    drop(q);
+    if let Some(text) = notice {
+        if taken && fresh && confirmed && outcome == Outcome::Saved {
+            diag::sent(Feature::Unlock);
+        }
+        report(window.app_handle(), &text);
+    }
+    fresh && taken
+}
+
+fn report(app: &AppHandle, text: &str) {
+    if win::unlock_notice(text) {
+        let _ = app.emit_to("main", "auto-unlock-result", text);
+    }
+}
+
+fn notify(app: &AppHandle, gate: u64, target: Target, interruption: u64, message: String) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = ui.state::<Arc<Control>>();
+        if state.gate.load(SeqCst) == gate
+            && target.valid()
+            && state.scanner.slot.lock().unwrap().interruption == interruption
+        {
+            report(&ui, &message);
+        }
+    });
 }
 
 pub(crate) fn manual_request(app: &AppHandle) {
@@ -571,8 +774,31 @@ fn monitor(app: &AppHandle, state: &Control, gate: u64) -> Result<(), &'static s
             }
             let now = Instant::now();
             let rect = game.rect();
-            let raw = unsafe { dib.capture(rect) }
-                .inspect_err(|_| diag::blocked(Feature::Unlock, Reason::Failed))?;
+            let raw = match unsafe { dib.capture(rect) } {
+                Ok(raw) => raw,
+                Err(error) => {
+                    diag::blocked(Feature::Unlock, Reason::Failed);
+                    let mut slot = scanner.slot.lock().unwrap();
+                    if slot.serial != serial || state.gate.load(SeqCst) != gate {
+                        return Ok(());
+                    }
+                    slot.retire();
+                    let failure = slot.feedback.fail(READ_FAILED);
+                    let interruption = slot.interruption;
+                    drop(slot);
+                    if let Some(text) = failure {
+                        notify(app, gate, game, interruption, text);
+                    }
+                    if gate & ACTIONS == 0 {
+                        state.report(gate, error);
+                    }
+                    thread::park_timeout(INTERVAL);
+                    continue;
+                }
+            };
+            if gate & ACTIONS == 0 {
+                state.report(gate, "");
+            }
             game.sample(now, rect, raw).ok_or(BLOCKED)?
         };
         let validation = diag::is_enabled().then(Instant::now);
@@ -589,21 +815,32 @@ fn monitor(app: &AppHandle, state: &Control, gate: u64) -> Result<(), &'static s
             diag::timing(feature, cost);
             diag::resolution(game.crop.width, game.crop.height);
         }
-        let token = {
+        let (token, notice, interruption) = {
             let mut slot = scanner.slot.lock().unwrap();
             if state.gate.load(SeqCst) != gate {
                 return Ok(());
             }
-            if let Some(bytes) = sample
-                .bytes
-                .filter(|_| serial == slot.serial && sample.captured.elapsed() < MAX_AGE)
-            {
-                slot.offer(gate, game, sample.captured, bytes)
+            let (token, notice) = if slot.serial != serial {
+                (None, None)
+            } else if sample.captured.elapsed() >= MAX_AGE {
+                slot.retire();
+                (None, slot.feedback.fail(EXPIRED))
+            } else if let Some(bytes) = sample.bytes {
+                let timeout = if slot.expired(sample.captured) {
+                    slot.feedback.fail(EXPIRED)
+                } else {
+                    None
+                };
+                (slot.offer(gate, game, sample.captured, bytes), timeout)
             } else {
-                slot.discard();
-                None
-            }
+                slot.retire();
+                (None, slot.feedback.miss())
+            };
+            (token, notice, slot.interruption)
         };
+        if let Some(text) = notice {
+            notify(app, gate, game, interruption, text);
+        }
         if let Some(id) = token {
             diag::hit(Feature::Unlock);
             if app.emit_to("main", "auto-unlock", id).is_err() {
@@ -829,6 +1066,99 @@ mod tests {
             .unwrap();
         assert!(result.bytes.is_none());
     }
+    #[test]
+    fn feedback_requires_a_heading_and_settles_only_once_on_departure() {
+        use Outcome::*;
+        let mut f = Feedback::default();
+        for _ in 0..10 {
+            assert!(f
+                .update(Error, false, String::new(), "识别失败".into())
+                .is_none());
+            assert!(f.miss().is_none());
+        }
+        assert!(f
+            .update(Candidate, true, String::new(), "无法确认".into())
+            .is_none());
+        assert!(f.miss().is_none());
+        assert_eq!(
+            f.update(Outcome::None, false, String::new(), String::new())
+                .as_deref(),
+            Some("无法确认")
+        );
+        assert!(f.miss().is_none());
+        f.update(Candidate, true, "A".into(), "单帧 A".into());
+        assert_eq!(
+            f.update(Candidate, true, "B".into(), "单帧 B".into())
+                .as_deref(),
+            Some("单帧 A")
+        );
+        assert_eq!(f.fail(READ_FAILED).as_deref(), Some(READ_FAILED));
+        assert!(f.fail(EXPIRED).is_none());
+        assert!(f.end().is_none());
+    }
+
+    #[test]
+    fn one_missed_heading_does_not_repeat_a_result_or_reuse_an_observation() {
+        for saved in [true, false] {
+            let mut q = Mailbox::default();
+            let now = Instant::now();
+            let first = q.offer(UNLOCK, target(), now, vec![]).unwrap();
+            q.pending.take();
+            q.feedback
+                .update(Outcome::Candidate, true, "A".into(), "单帧".into());
+            if saved {
+                assert!(q
+                    .feedback
+                    .update(Outcome::Saved, true, "A".into(), "成功".into())
+                    .is_some());
+            }
+            q.retire();
+            assert!(q.feedback.miss().is_none());
+            let next = q.offer(UNLOCK, target(), now + INTERVAL, vec![]).unwrap();
+            assert!(next > first + 1);
+            assert!(q
+                .feedback
+                .update(Outcome::Candidate, true, "A".into(), "单帧".into())
+                .is_none());
+            let result = q.feedback.update(
+                if saved {
+                    Outcome::Existing
+                } else {
+                    Outcome::Saved
+                },
+                true,
+                "A".into(),
+                "结果".into(),
+            );
+            assert_eq!(result.is_some(), !saved);
+            assert!(q.feedback.end().is_none());
+        }
+    }
+
+    #[test]
+    fn interruption_and_late_frames_have_no_write_or_notice_authority() {
+        let mut q = Mailbox::default();
+        let now = Instant::now();
+        let token = q.offer(UNLOCK, target(), now, vec![1]).unwrap();
+        q.current(token, UNLOCK, now).unwrap().bytes.take();
+        assert!(q.current(token, UNLOCK, now + MAX_AGE).is_none());
+        q.retire();
+        assert!(q.retired.is_some());
+        assert!(q.current(token, UNLOCK, now).is_none());
+        q.feedback
+            .update(Outcome::Candidate, true, "A".into(), "单帧".into());
+        q.discard();
+        assert!(q.retired.is_none());
+        assert!(q.feedback.end().is_none());
+        q.feedback
+            .update(Outcome::Candidate, true, "A".into(), "单帧".into());
+        assert!(q
+            .feedback
+            .update(Outcome::Cancel, false, String::new(), String::new())
+            .is_none());
+        assert!(q.feedback.end().is_none());
+    }
+
     #[test]
     fn one_slot_take_once_and_expiration_skip_stale_sequence() {
         let t = target();

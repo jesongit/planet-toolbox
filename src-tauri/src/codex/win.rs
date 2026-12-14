@@ -125,8 +125,12 @@ unsafe extern "system" fn check_above(hwnd: HWND, data: LPARAM) -> i32 {
         return 0;
     }
     let mut overlap = RECT::default();
-    // A scoped scan may ignore only our own non-interactive toast and only
-    // outside all pixels it uses. Mouse actions always check the entire client.
+    // Only the capture-excluded automatic result may pass the full-client
+    // check. Actions still verify the game under the pointer separately.
+    if excluded_unlock_result(hwnd) {
+        return 1;
+    }
+    // Other non-interactive toasts are safe only outside a scoped scan.
     if let Some(crop) = &view.unlock_crop {
         if AUTO_TOAST.load(std::sync::atomic::Ordering::Acquire) == hwnd
             && IntersectRect(&mut overlap, &bounds, crop) == 0
@@ -551,6 +555,40 @@ fn confirm_reminder(hwnd: HWND) {
 
 static AUTO_TOAST: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(null_mut());
+static UNLOCK_RESULT: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(null_mut());
+
+// Before Windows 10 2004 the same affinity behaves like WDA_MONITOR, painting
+// a black rectangle into GDI captures. Fail closed on those systems.
+fn supports_exclusion() -> bool {
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
+    }
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    unsafe { RtlGetVersion(&mut info) == 0 && info.dwBuildNumber >= 19041 }
+}
+
+unsafe fn excluded_unlock_result(hwnd: HWND) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if hwnd.is_null() || UNLOCK_RESULT.load(Acquire) != hwnd || AUTO_TOAST.load(Acquire) != hwnd {
+        return false;
+    }
+    let mut pid = 0;
+    let mut affinity = 0;
+    let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    GetWindowThreadProcessId(hwnd, &mut pid) != 0
+        && pid == std::process::id()
+        && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & style == style
+        && GetWindowDisplayAffinity(hwnd, &mut affinity) != 0
+        && affinity == WDA_EXCLUDEFROMCAPTURE
+        && UNLOCK_RESULT.load(Acquire) == hwnd
+}
+
 pub(super) fn capture_progress(anchor: NoticeAnchor, token: u32) {
     if show_notice(anchor, "图鉴导入中…", 15000) {
         CAPTURE_NOTICE.set(Some(token));
@@ -565,6 +603,7 @@ pub(super) fn dismiss_capture(token: u32) {
 
 unsafe fn dismiss() {
     CAPTURE_NOTICE.set(None);
+    UNLOCK_RESULT.store(null_mut(), std::sync::atomic::Ordering::Release);
     AUTO_TOAST.store(null_mut(), std::sync::atomic::Ordering::Release);
     let hwnd = NOTICE.replace(null_mut());
     if !hwnd.is_null() {
@@ -887,8 +926,13 @@ pub(crate) fn toolbox_notice(window: WebviewWindow, message: String) -> bool {
 pub fn notice(message: &str, duration: u32) {
     notice_at(notice_anchor(), message, duration)
 }
-pub(crate) fn unlock_notice(message: &str) {
-    notice(message, 1400)
+pub(crate) fn unlock_notice(message: &str) -> bool {
+    if CAPTURE_NOTICE.get().is_some() {
+        return false;
+    }
+    // Keep the settings-page result even if Windows cannot create a toast.
+    let _ = show_result(notice_anchor(), message, 5500, true);
+    true
 }
 pub(crate) fn food_notice(message: &str) {
     notice(message, 1600)
@@ -897,6 +941,9 @@ pub(crate) fn notice_at(anchor: NoticeAnchor, message: &str, duration: u32) {
     let _ = show_notice(anchor, message, duration);
 }
 fn show_notice(anchor: NoticeAnchor, message: &str, duration: u32) -> bool {
+    show_result(anchor, message, duration, false)
+}
+fn show_result(anchor: NoticeAnchor, message: &str, duration: u32, unlock: bool) -> bool {
     unsafe {
         let Some(hwnd) = create_notice(anchor, message, false) else {
             return false;
@@ -904,6 +951,12 @@ fn show_notice(anchor: NoticeAnchor, message: &str, duration: u32) -> bool {
         dismiss();
         NOTICE.set(hwnd);
         AUTO_TOAST.store(hwnd, std::sync::atomic::Ordering::Release);
+        if unlock
+            && supports_exclusion()
+            && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+        {
+            UNLOCK_RESULT.store(hwnd, std::sync::atomic::Ordering::Release);
+        }
         if SetTimer(hwnd, 1, duration, Some(expired)) == 0 {
             dismiss();
             return false;
@@ -1132,6 +1185,8 @@ mod tests {
     #[test]
     fn cancelling_capture_only_dismisses_its_own_progress() {
         capture_progress(notice_anchor(), 12);
+        assert!(!unlock_notice("过期的自动录入提示"));
+        assert!(!unsafe { excluded_unlock_result(NOTICE.get()) });
         dismiss_capture(11);
         assert_eq!(CAPTURE_NOTICE.get(), Some(12));
         dismiss_capture(12);

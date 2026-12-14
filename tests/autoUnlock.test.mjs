@@ -4,15 +4,17 @@ import { createAutoUnlock } from '../src/autoUnlock.ts'
 
 const fish = (value = 1) => ({ kind: 'creatures', hits: [{ name: '美丽月蝶鱼', key: 'creatures:1', value }] })
 function fixture(overrides = {}) {
-  const state = { time: 0, marks: { 'other:99': 1 }, available: true, scan: fish(), saves: 0, messages: [], finished: [] }
+  const state = { time: 0, marks: { 'other:99': 1 }, available: true, scan: fish(), saves: 0, messages: [], finished: [], events: [] }
   const io = {
     available: () => state.available,
     take: async token => Uint32Array.of(token).buffer,
     scan: async () => state.scan,
+    readable: async () => true,
     valid: async () => true,
-    finish: async (token, message) => {
+    finish: async (token, message, outcome, identity, confirmed) => {
+      state.events.push({ token, message, outcome, identity, confirmed })
       state.finished.push(token)
-      if (message) state.messages.push(message)
+      if (['saved', 'existing', 'error'].includes(outcome) && confirmed) state.messages.push(message)
       return true
     },
     marks: () => state.marks,
@@ -21,6 +23,26 @@ function fixture(overrides = {}) {
   }
   return Object.assign(state, createAutoUnlock(io, () => state.time))
 }
+
+test('植物解锁只接收连续两帧同一条目，保留手账且不授星、不重复写', async () => {
+  const f = fixture()
+  const before = { 'creatures:1': 4, 'cooking:42': 4, 'furniture:1525': 1 }
+  f.marks = Object.freeze(before)
+  const rice = { name: '瘦小水稻', key: 'crops:120033', value: 1 }
+  const plant = { kind: 'plants', hits: [rice] }
+  let token = 0
+  for (const scan of [{ ...plant, record: true }, { ...plant, hits: [{ ...rice, value: 2 }] },
+    { ...plant, hits: [{ name: '白百合', key: 'flowers:50194', value: 1 }] }, plant]) {
+    f.scan = scan
+    await f.receive(++token)
+    assert.equal(f.saves, 0)
+  }
+  await f.receive(++token)
+  await f.receive(++token)
+  assert.deepEqual(f.marks, { ...before, [rice.key]: 1 })
+  assert.equal(f.saves, 1)
+  assert.deepEqual(f.messages, ['识别到植物 1 个，新增 1 个\n瘦小水稻'])
+})
 
 test('连续家具解锁按条目独立双帧确认，切换、单帧和重复解锁不额外写入', async () => {
   const f = fixture()
@@ -37,18 +59,19 @@ test('连续家具解锁按条目独立双帧确认，切换、单帧和重复�
     f.time += 200
     await f.receive(++token)
     assert.equal(f.saves, count)
-    assert.equal(f.messages.length, count)
+    assert.equal(f.events.filter(e => e.outcome === 'saved').length, count)
   }
   assert.deepEqual(f.marks, { ...before, [chair.key]: 1, [projector.key]: 1, [lamp.key]: 1 })
-  assert.deepEqual(f.messages.map(s => s.split('\n')[1]), [chair.name, projector.name, lamp.name])
-  assert.ok(f.messages.every(s => s.startsWith('识别到家具 1 个，新增 1 个\n')))
+  assert.deepEqual(f.messages.slice(0,3).map(s => s.split('\n')[1]), [chair.name, projector.name, lamp.name])
+  assert.equal(f.messages[3], '手账已有记录，未修改\n菇木小圆凳')
+  assert.ok(f.messages.slice(0,3).every(s => s.startsWith('识别到家具 1 个，新增 1 个\n')))
 })
 
 const beetle = { name: '波纹扁角叶甲', key: 'creatures:44139', value: 3 }
 const minnow = { name: '马口鱼', key: 'creatures:41061', value: 3 }
 const record = hit => ({ kind: 'creatures', record: true, hits: [hit] })
 
-test('破纪录按实际星数覆盖低星，切换标题或生物需重新确认，重复或较低星级不提示', async () => {
+test('破纪录按实际星数覆盖低星，切换标题或生物需重新确认，重复或较低星级不改写', async () => {
   const f = fixture()
   f.marks = Object.freeze({ [beetle.key]: 1, [minnow.key]: 2, 'cooking:42': 4 })
   f.scan = { kind: 'creatures', hits: [beetle] }
@@ -83,11 +106,12 @@ test('两帧之间或令牌复核期间手动删除、降星，同一破纪录�
     for (const id of [2, 3, 4]) await f.receive(id)
     assert.deepEqual(f.marks, duringCheck ? {} : { [minnow.key]: 1 })
     assert.equal(f.saves, 0)
-    assert.deepEqual(f.messages, [])
+    assert.equal(f.messages.length, 1)
+    assert.match(f.messages[0], /手账已变化，未自动修改/)
   }
 })
 
-test('破纪录弹窗拒绝非生物或一星，读取手账失败不保存、不提示', async () => {
+test('破纪录弹窗拒绝非生物或一星，读取手账失败反馈错误', async () => {
   const partial = fixture()
   partial.scan = record({ ...minnow, value: 1 })
   const invalid = fixture()
@@ -98,11 +122,12 @@ test('破纪录弹窗拒绝非生物或一星，读取手账失败不保存、�
     await f.receive(1)
     await f.receive(2)
     assert.equal(f.saves, 0)
-    assert.deepEqual(f.messages, [])
+    if (f === unreadable) assert.ok(f.messages.some(s => s.includes('手账读取失败')))
+    else assert.deepEqual(f.messages, [])
   }
 })
 
-test('两条连续独立证据仅在新增或升星时保存和提示，保留其它手账进度', async () => {
+test('两条连续独立证据仅在新增或升星时保存，保留其它手账进度', async () => {
   const f = fixture()
   await f.receive(1)
   assert.equal(f.saves, 0)
@@ -122,7 +147,7 @@ test('两条连续独立证据仅在新增或升星时保存和提示，保留�
   assert.deepEqual(f.marks, { 'other:99': 1, 'creatures:1': 3 })
 })
 
-test('无命中、不确定、缺星、冲突、多条和熟练度结果中断确认，空串清理', async () => {
+test('无命中、不确定、缺星、冲突、多条和熟练度结果中断确认，不产生即时提示', async () => {
   const other = { key: 'creatures:2', name: '银鱼', value: 1 }
   for (const scan of [undefined, fish(0), fish(4), fish(1.5), fish(2), { ...fish(), hits: [] },
     { ...fish(), hits: [other] }, { ...fish(), hits: [...fish().hits, other] }, { ...fish(), proficiency: true }]) {
@@ -162,7 +187,7 @@ test('原生令牌过期、读取或识别失败、持久化失败均不提示�
     await f.receive(1)
     await f.receive(2)
     assert.deepEqual(f.marks, { 'other:99': 1 })
-    assert.deepEqual(f.messages, [])
+    assert.ok(f.messages.every(s => !/新增|升星/.test(s)))
     assert.deepEqual(f.finished, [1, 2])
   }
 })
@@ -234,11 +259,11 @@ test('手动清除不会被同一持续弹窗重加，弹窗消失或跳号后�
   assert.equal(f.saves, 2)
 })
 
-test('排队保存后重新复核原生令牌，已过期或取消的任务不能写入或提示', async () => {
+test('排队保存后重新复核原生令牌，已过期或取消的任务不能写入或提示成功', async () => {
   for (const cancel of [true, false]) {
     const queued = Promise.withResolvers(), release = Promise.withResolvers()
     let valid = true, writes = 0
-    const f = fixture({ valid: async () => valid, save: async (_, __, canCommit) => {
+    const f = fixture({ valid: async () => valid, save: async (_, canCommit) => {
       queued.resolve()
       await release.promise
       if (!await canCommit()) return false
@@ -256,4 +281,67 @@ test('排队保存后重新复核原生令牌，已过期或取消的任务不�
     assert.deepEqual(f.messages, [])
     assert.deepEqual(f.finished, [1, 2])
   }
+})
+
+test('无标题保持静默，严格标题和单帧延后提示，后续成功覆盖，不因识别抖动重复提示', async () => {
+  const f = fixture()
+  for (const scan of [undefined, 'unresolved', fish(), fish(), 'unresolved', fish(), undefined]) {
+    f.scan = scan
+    await f.receive(f.events.length+1)
+  }
+  assert.deepEqual(f.events.map(e => e.outcome), ['none','candidate','candidate','saved','consumed','consumed','none'])
+  assert.deepEqual(f.events.map(e => e.confirmed), [false,true,true,true,true,true,false])
+  assert.match(f.events[1].message, /未能确认条目/)
+  assert.match(f.events[2].message, /未获连续两帧确认\n美丽月蝶鱼，未修改手账/)
+  assert.equal(f.events[2].identity, f.events[3].identity)
+  assert.equal(f.messages.length, 1)
+  assert.equal(f.saves, 1)
+})
+
+test('已有进度只提示一次，明确保留当前星级，离场后重新确认', async () => {
+  for (const [level, label] of [[1,'1星'], [3,'3星'], [4,'焕彩']]) {
+    const f = fixture()
+    f.marks = { 'creatures:1': level }
+    for (const id of [1,2,3,4]) await f.receive(id)
+    assert.deepEqual(f.messages, [`手账已有记录，未修改\n美丽月蝶鱼，保留${label}`])
+    assert.deepEqual(f.events.map(e => e.outcome), ['candidate','existing','consumed','consumed'])
+    f.scan = undefined
+    await f.receive(5)
+    f.scan = fish()
+    await f.receive(6)
+    await f.receive(7)
+    assert.equal(f.messages.length, 2)
+    assert.equal(f.saves, 0)
+  }
+})
+
+test('读取或保存失败只报一次，不能提前显示成功，原生拒绝授权时按过期处理', async () => {
+  for (const [io, match] of [[{ readable: async () => false }, /读取失败/],
+    [{ save: () => false }, /保存失败/], [{ save: async () => { throw Error() } }, /保存失败/]]) {
+    const f = fixture(io)
+    for (const id of [1,2,3,4]) await f.receive(id)
+    assert.equal(f.messages.length, 1)
+    assert.match(f.messages[0], match)
+    assert.equal(f.events.at(-1).outcome, 'consumed')
+    assert.deepEqual(f.marks, { 'other:99': 1 })
+  }
+  const f = fixture({ valid: async () => false })
+  await f.receive(1)
+  await f.receive(2)
+  assert.equal(f.events[1].outcome, 'expired')
+  assert.match(f.events[1].message, /超时/)
+  assert.equal(f.saves, 0)
+})
+
+test('识别异常没有严格标题证据时仅交原生匹配旧候选，主动中断清除待提示', async () => {
+  const f = fixture({ scan: async () => { throw Error('模拟 Worker 崩溃') } })
+  await f.receive(1)
+  assert.equal(f.events[0].outcome, 'error')
+  assert.equal(f.events[0].confirmed, false)
+  assert.match(f.events[0].message, /识别失败/)
+  f.available = false
+  await f.receive(2)
+  assert.equal(f.events[1].outcome, 'cancel')
+  assert.equal(f.events[1].message, '')
+  assert.equal(f.messages.length, 0)
 })

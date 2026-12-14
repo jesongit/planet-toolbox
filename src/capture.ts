@@ -242,7 +242,7 @@ function stars(gold: Int16Array, x: number, y: number, winter: boolean) {
 const recordMask = normalize(recordTitle.slice()), promotionMask = normalize(starTitle.slice())
 
 // The exclamation mark leaves a gap before 星级提升. Verify both gold text runs independently.
-function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, items: Entry[], stride = W, offset = 0): Scan | undefined {
+function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, items: Entry[], stride = W, offset = 0, onTitle?: () => void): Scan | undefined {
   const strip = { x: 1970, y: 140, w: 480, h: 1100 }
   const headings = boxes(gray, strip, false, 194, 12, stride, offset).filter(b => b.w >= 109 && b.w <= 144 && b.h >= 28 && b.h <= 37)
   function matchesTitle(box: Box, mask: Float32Array) {
@@ -265,6 +265,7 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
     } else if (title.w < 127 || !matchesTitle(title, templates.unlockTitle)) continue
     if (offset && sawTitle) return
     sawTitle = true
+    onTitle?.()
     const row = { x: title.x-10, y: title.y+38, w: Math.min(330, W-title.x-12), h: 48 }
     const runs = boxes(gray, row, false, 150, 12, stride, offset)
     const labels = runs.filter(b => Math.abs(b.x-title.x) < 9 && b.h >= 26 && b.h <= 39)
@@ -293,10 +294,12 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
       const aligned = rank({ x: label.x-Math.round((w-label.w)/2), y, w, h: 32 })
       if (aligned.name !== name || aligned.best < .78 || aligned.gap < .06) continue
     }
-    const matches = items.filter(i => i.name === name && i.max && Object.hasOwn(categories, category(i)))
+    // The banner lacks a page category. Even a non-recordable namesake makes
+    // the label ambiguous, so check uniqueness before consulting journal limits.
+    const matches = items.filter(i => i.name === name)
     if (matches.length !== 1) continue
-    const { key } = matches[0], kind = category(matches[0])
-    if (kind === 'plants') continue // Only the manual grid confirms the plant category.
+    const { key, max } = matches[0], kind = category(matches[0])
+    if (!max || !Object.hasOwn(categories, kind) || (kind === 'plants' && max !== 1)) continue
     if (promotion && kind !== 'creatures') continue
     let value = 1
     if (kind === 'creatures') {
@@ -329,7 +332,16 @@ function luma(p: Uint8Array, k: number) {
   return (77*p[k] + 150*p[k+1] + 29*p[k+2]) >> 8
 }
 
-export function recognizeUnlock(buffer: ArrayBuffer, templates: Templates, items: Entry[]): Scan | undefined {
+// A native gold match alone is not evidence of a popup. Only a matched title
+// can yield an unresolved result, and it must never count as a writable scan.
+export type UnlockResult = Scan | 'unresolved' | undefined
+export function inspectUnlock(buffer: ArrayBuffer, templates: Templates, items: Entry[]): UnlockResult {
+  let titled = false
+  const scan = recognizeUnlock(buffer, templates, items, () => { titled = true })
+  return scan ?? (titled ? 'unresolved' : undefined)
+}
+
+export function recognizeUnlock(buffer: ArrayBuffer, templates: Templates, items: Entry[], onTitle?: () => void): Scan | undefined {
   if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 24) return
   const header = new DataView(buffer)
   const width = header.getUint32(0, true), height = header.getUint32(4, true)
@@ -341,7 +353,7 @@ export function recognizeUnlock(buffer: ArrayBuffer, templates: Templates, items
   const pixels = sampleFrame(new Uint8Array(buffer, 24), width, height, source, unlockArea, scratch ??= planes(unlockArea))
   if (!pixels) return
   const { x, y, w } = unlockArea
-  return unlockScan(pixels.gray, pixels.gold, templates, items, w, y*w+x)
+  return unlockScan(pixels.gray, pixels.gold, templates, items, w, y*w+x, onTitle)
 }
 
 // Read bilinear luma and nearest gold directly from RGBA. Only the target planes

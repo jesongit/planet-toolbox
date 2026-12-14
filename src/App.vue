@@ -143,7 +143,6 @@ async function openWebsite() {
   try { await invoke('open_website') }
   catch { notify('无法打开浏览器，请访问 https://xbgd.pid.im') }
 }
-useUpdates(native, ready)
 const pinned = ref(false)
 const hotkey = ref(false)
 const busy = ref(native)
@@ -208,17 +207,13 @@ const availableForCapture = () => !disposed && !exiting && !update.installing
 const autoUnlock = createAutoUnlock({
   available: () => availableForCapture() && !manual.busy(),
   take: token => invoke<ArrayBuffer>('auto_unlock_take', { token }),
-  scan: async (frame, current) => {
-    if (await journalReady && current()) return scanFrame(frame, true)
-  },
+  scan: frame => scanFrame(frame, true),
+  readable: () => journalReady,
   valid: token => invoke<boolean>('auto_unlock_valid', { token }),
-  finish: (token, message) => invoke<boolean>('auto_unlock_finish', { token, message }),
+  finish: (token, message, outcome, identity, confirmed) =>
+    invoke<boolean>('auto_unlock_finish', { token, message, outcome, identity, confirmed }),
   marks: () => marks.value,
-  save: async (next, message, canCommit, current) => {
-    if (!await restore(next, true, canCommit) || !current()) return false
-    lastCapture.value = message
-    return true
-  },
+  save: (next, canCommit) => restore(next, true, canCommit),
 })
 const manual = createManualCapture({
   available: availableForCapture,
@@ -254,6 +249,7 @@ async function beforeExit() {
   } catch { notify('退出前无法确认保存状态') }
 }
 const unlisten: (() => void)[] = []
+let unlockListeners: Promise<unknown> | undefined
 onMounted(() => {
   focusSearch()
   window.addEventListener('keydown', keys)
@@ -269,7 +265,7 @@ onMounted(() => {
   invoke<{ ready: boolean }>('cooking_status').then(state => { cookingReady.value = state.ready })
     .catch(() => { cookingReady.value = false })
   function subscribe<T = void>(event: string, action: (payload: T) => void) {
-    listen<T>(event, ({ payload }) => action(payload)).then(stop => {
+    return listen<T>(event, ({ payload }) => action(payload)).then(stop => {
       if (disposed) stop()
       else unlisten.push(stop)
     }).catch(() => notify('无法接收工具箱事件，请重启工具箱'))
@@ -277,7 +273,15 @@ onMounted(() => {
   subscribe('toolbox-focus', reveal)
   subscribe('toolbox-before-exit', beforeExit)
   subscribe<number>('codex-capture', manual.receive)
-  subscribe<number>('auto-unlock', autoUnlock.receive)
+  const resultListener = subscribe<string>('auto-unlock-result', text => {
+    if (availableForCapture() && !manual.busy()) lastCapture.value = text
+  })
+  const unlockListener = subscribe<number>('auto-unlock', autoUnlock.receive)
+  // Register before native restoration, without making a stalled event subscription fail startup.
+  unlockListeners = Promise.race([
+    Promise.allSettled([resultListener, unlockListener]),
+    new Promise(resolve => window.setTimeout(resolve, 300)),
+  ])
   invoke<boolean>('codex_hotkey_ready').then(ready => {
     captureReady.value = ready
     if (!ready) notify('Alt+W 不可用，请检查其他应用的快捷键占用后重启工具箱')
@@ -285,6 +289,10 @@ onMounted(() => {
   invoke<boolean>('screenshot_hotkey_ready').then(ready => { screenshotReady.value = ready })
     .catch(() => { screenshotReady.value = false })
 })
+useUpdates(native, ready.then(async ok => {
+  if (ok) await unlockListeners
+  return ok
+}))
 onUnmounted(() => {
   disposed = true
   cancelCaptures()

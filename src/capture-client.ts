@@ -1,6 +1,6 @@
-import type { Scan } from './capture.ts'
+import type { Scan, UnlockResult } from './capture.ts'
 
-type Result = Scan | undefined
+type Result = UnlockResult
 type Job = { resolve: (value: Result) => void; reject: (reason: Error) => void }
 let worker: Worker | undefined
 let starting: Promise<Worker | undefined> | undefined

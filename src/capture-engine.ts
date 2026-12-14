@@ -1,4 +1,4 @@
-import { decodeTemplates, recognize, recognizeUnlock } from './capture.ts'
+import { decodeTemplates, recognize, inspectUnlock } from './capture.ts'
 import { decodeCooking } from './proficiency.ts'
 import { items } from './recognition-items.ts'
 import templateUrl from './capture-templates.bin?url'
@@ -20,7 +20,7 @@ const recipes = loader(cookingUrl, decodeCooking, '无法读取本地熟练度�
 
 export async function scan(frame?: ArrayBuffer, auto = true) {
   if (!frame) { await atlas(); return }
-  if (auto) return recognizeUnlock(frame, await atlas(), items)
+  if (auto) return inspectUnlock(frame, await atlas(), items)
   const [templates, cooking] = await Promise.all([atlas(), recipes()])
   return recognize(frame, templates, items, cooking)
 }

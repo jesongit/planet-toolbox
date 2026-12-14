@@ -1,3 +1,4 @@
+import { inspectUnlock } from '../src/capture.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
@@ -185,6 +186,31 @@ function crop(frame) {
   return packet
 }
 
+test('无星标植物弹窗按唯一正式条目解锁，保留原植株键，拒绝升星和跨类重名', () => {
+  for (const name of ['瘦小水稻', '白百合', '银杏树', '香菇']) {
+    const item = items.find(i => i.name === name)
+    if (name === '瘦小水稻') assert.equal(item.key, 'crops:120033')
+    const { frame } = banner(undefined, name)
+    const scan = { kind: 'plants', hits: [{ name, key: item.key, value: 1 }] }
+    assert.deepEqual(recognizeUnlock(crop(frame), templates, items), scan)
+    assert.deepEqual(recognize(frame, templates, items), scan)
+    for (const max of [0, 1]) {
+      const namesake = { name, key: 'furniture:duplicate', kind: 'furniture', max }
+      assert.equal(recognizeUnlock(crop(frame), templates, [...items, namesake]), undefined)
+    }
+    assert.equal(recognizeUnlock(crop(frame), templates, [{ ...item, max: 0 }]), undefined)
+  }
+  const { frame } = banner(undefined, '竹子')
+  assert.equal(inspectUnlock(crop(frame), templates, items), 'unresolved')
+  assert.equal(recognizeUnlock(crop(frame), templates, items), undefined)
+  assert.throws(() => recognize(frame, templates, items), /请打开/)
+  const promotion = banner('瘦小水稻')
+  promotion.drawStar(0)
+  promotion.drawStar(1)
+  assert.equal(recognizeUnlock(crop(promotion.frame), templates, items), undefined)
+  assert.throws(() => recognize(promotion.frame, templates, items), /请打开/)
+})
+
 test('无星标的家具解锁弹窗在自动右侧裁切和手动整帧中均只记解锁', () => {
   for (const [name,id] of [['星空下露天影院',2175],['海岸边大音响',2529],['菇木小圆凳',1525],
     ['专业放映机',2532],['专业拍摄补光灯',2531],['海岸边爆米花车',2530]]) {
@@ -228,14 +254,17 @@ test('解锁弹窗只记当前生物，缺失星标或标题时跳过', () => {
   const { frame, rgba, drawStar } = banner()
   const scan = () => recognize(frame, templates, items)
   const automatic = () => recognizeUnlock(crop(frame), templates, items)
+  assert.equal(inspectUnlock(crop(frame), templates, items), 'unresolved')
   assert.equal(automatic(), undefined)
   assert.throws(scan, /请打开/)
   for (let value = 1; value <= 3; value++) {
     drawStar(value-1)
     assert.deepEqual(automatic(), scan())
+    assert.deepEqual(inspectUnlock(crop(frame), templates, items), scan())
     assert.deepEqual(scan().hits, [{ key: 'creatures:41267', name: '美丽月蝶鱼', value }])
   }
   rgba.fill(245, 400*2560*4, 434*2560*4)
+  assert.equal(inspectUnlock(crop(frame), templates, items), undefined)
   assert.throws(scan, /请打开/)
   assert.equal(automatic(), undefined)
 })
