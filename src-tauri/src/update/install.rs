@@ -640,7 +640,18 @@ mod tests {
             .env(TEST_CHILD, "1")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         wait_line(&mut child, format!("{OK}loaded"), 10).unwrap();
-        fs::rename(&original, &renamed).unwrap();
+        // A transient Windows reader can still hold the newly launched test
+        // image without FILE_SHARE_DELETE. Retry only the fixture rename.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match fs::rename(&original, &renamed) {
+                Ok(()) => break,
+                Err(e) if e.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => panic!("failed to rename live test image: {e}"),
+            }
+        }
         File::create_new(&original)
             .unwrap()
             .write_all(b"unrelated")
