@@ -245,7 +245,7 @@ const manual = createManualCapture({
     if (!current()) return ''
     if (!readable) throw Error(warning.value || '手账读取失败')
     const result = mergeScan(scan, marks.value)
-    if (result.changed && !await restore(result.marks, true, current, 'manual-capture')) throw Error(warning.value || '手账保存失败')
+    if (result.changed && !await restore(result.marks, true, current, 'manual-capture', result.removed)) throw Error(warning.value || '手账保存失败')
     return result.message
   },
   report: text => { lastCapture.value = text },

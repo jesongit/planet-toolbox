@@ -11,7 +11,7 @@ function category(item: Entry) {
   return item.kind === 'crops' || item.kind === 'flowers' || item.section === 'plants' ? 'plants' : item.kind
 }
 type Hit = { name: string; key: string; value: number }
-export type Scan = { kind: Kind; proficiency?: boolean; record?: true; hits: Hit[] }
+export type Scan = { kind: Kind; proficiency?: boolean; record?: true; hits: Hit[]; locked?: Pick<Hit, 'name' | 'key'>[] }
 type Pattern = { name: string; pixels: Float32Array }
 type Box = { x: number; y: number; w: number; h: number }
 const W = 2560, H = 1440
@@ -181,9 +181,45 @@ function page(gray: Uint8Array, templates: Templates) {
   throw Error('请打开图鉴或烹饪列表，或在「图鉴解锁」「破纪录！星级提升」提示出现时按 Alt+W')
 }
 
-function unlocked(gray: Uint8Array, x: number, y: number, question: Float32Array) {
-  // Includes the extra caption above recipe names. Missing or occluded regions are unsafe.
-  if (x + 150 >= W || y < 280) return false
+// 普通图鉴以名称中心定位问号。整个搜索区必须在顶栏下方，名称和标记
+// 均不能碰到左下收集度或右下排序栏。中间各列仍能读到靠下的完整卡片。
+function visibleCard(kind: Kind, item: Entry, box: Box, x: number, y: number) {
+  const bottom = box.y + box.h
+  if (y - 148 < 160 || bottom > H - 8 || x + 150 >= W) return false
+  // 杂物、环境植物和采摘材料页没有左下收集度。
+  const hasCollection = kind !== 'other' && item.section !== 'plants'
+  const collectionRight = kind === 'creatures' ? 580 : 510
+  if (hasCollection && box.x < collectionRight && bottom > 1210) return false
+  if (Math.max(box.x + box.w, x + 150) > 1690 && bottom > 1250) return false
+  return true
+}
+
+// 单横笔画（如「十合一工具架」的「一」）会让同一名称断成两块。
+// 只拼接同行、等高且间距很小的字框，仍用完整名称做模板比对。
+function gridLabels(gray: Uint8Array, winter: boolean) {
+  const labels = boxes(gray, { x: 60, y: 156, w: 2360, h: winter ? 1270 : H - 156 })
+    .filter(b => b.h >= 26 && b.h <= 39 && b.w >= 25 && b.w <= 347)
+  if (winter) return labels
+  const merged: Box[] = []
+  for (const b of labels) {
+    const a = merged.find(prev => {
+      const gap = Math.max(prev.x - b.x - b.w, b.x - prev.x - prev.w)
+      return gap >= 0 && gap <= 12 && prev.w + gap + b.w <= 347 &&
+        Math.abs(prev.y - b.y) <= 3 && Math.abs(prev.y + prev.h - b.y - b.h) <= 3
+    })
+    if (!a) { merged.push(b); continue }
+    const left = Math.min(a.x, b.x), top = Math.min(a.y, b.y)
+    a.w = Math.max(a.x + a.w, b.x + b.w) - left
+    a.h = Math.max(a.y + a.h, b.y + b.h) - top
+    a.x = left; a.y = top
+  }
+  return merged
+}
+
+// 疑似问号足以阻止新增。清除已有记录还要求形状清晰、位置正确，菜名上方另有一行难度。
+function cardState(gray: Uint8Array, x: number, y: number, question: Float32Array, kind: Kind) {
+  let uncertain = false
+  const expectedTop = y - (kind === 'cooking' ? 112 : 94)
   for (let top = y - 148; top <= y - 78; top += 2) for (let left = x + 86; left <= x + 116; left += 2) {
     let sum = 0, square = 0, cross = 0, k = 0
     for (let j = 0; j < 51; j++) {
@@ -193,9 +229,12 @@ function unlocked(gray: Uint8Array, x: number, y: number, question: Float32Array
         sum += v; square += v * v; cross += v * question[k++]
       }
     }
-    if (cross > .60 * Math.sqrt(Math.max(1, square - sum * sum / k))) return false
+    const norm = Math.sqrt(Math.max(1, square - sum * sum / k))
+    if (cross <= .60 * norm) continue
+    uncertain = true
+    if (cross >= .86 * norm && Math.abs(top - expectedTop) <= 6 && Math.abs(left - x - 101) <= 6) return 'locked'
   }
-  return true
+  return uncertain ? 'uncertain' : 'unlocked'
 }
 
 // Manual grid only. Probe the strokes and counters of M, A and X separately on
@@ -410,9 +449,10 @@ export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entr
   const entries = new Map<string, Entry | null>()
   for (const item of items) if (category(item) === kind && item.max) entries.set(item.name, entries.has(item.name) ? null : item)
   const hits = new Map<string, Hit>()
-  for (const box of boxes(gray, { x: 60, y: 156, w: 2360, h: 1270 })) {
+  const locked = new Map<string, Pick<Hit, 'name' | 'key'>>()
+  for (const box of gridLabels(gray, winter)) {
     const { w, h } = box, x = box.x + (w >> 1), y = box.y + (h >> 1)
-    if (h < 26 || h > 39 || w < 25 || w > 347 || y < 265) continue
+    if (h > 39 || y < 265) continue
     // Crops and flowers have group headings and a wider left margin than trees and materials.
     const aligned = (first: number) => Math.abs(x - first - 368.7 * Math.round((x - first) / 368.7)) <= 14
     if (!winter && (kind === 'plants' ? !aligned(334) && !aligned(306) :
@@ -439,16 +479,35 @@ export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entr
     const minScore = kind === 'creatures' && new DataView(buffer).getUint32(0, true) <= 1440 ? .70 : .76
     if (!item || best < minScore || best - runner < .045) continue
     if (kind === 'plants' && !aligned(item.section === 'plants' ? 306 : 334)) continue
-    if (!winter && !unlocked(gray, x, y, templates.question)) continue
+    if (!winter) {
+      if (!visibleCard(kind, item, box, x, y)) continue
+      const state = cardState(gray, x, y, templates.question, kind)
+      if (state !== 'unlocked') {
+        if (state === 'locked' && best >= .82 && best - runner >= .055 &&
+          !(kind === 'creatures' && (maxBadge(gray, gold, x, y) !== undefined || stars(gold, x, y, false)))) {
+          locked.set(item.key, { key: item.key, name })
+        }
+        continue
+      }
+    }
     const value = kind === 'creatures' ? maxBadge(gray, gold, x, y) ?? stars(gold, x, y, winter) : 1
     if (value > item.max) continue
     if (value > (hits.get(item.key)?.value ?? 0)) hits.set(item.key, { name, key: item.key, value })
   }
-  return { kind, hits: [...hits.values()] }
+  const scan: Scan = { kind, hits: [...hits.values()] }
+  if (locked.size) scan.locked = [...locked.values()]
+  return scan
 }
 
-export function mergeScan({ kind, hits, proficiency }: Scan, current: Record<string, number>) {
+export function mergeScan({ kind, hits, proficiency, locked = [] }: Scan, current: Record<string, number>) {
   const marks = { ...current }, changes: string[] = [], existing: string[] = []
+  const removed = new Map<string, string>()
+  const confirmed = proficiency ? [] : locked.filter(entry => !hits.some(hit => hit.key === entry.key))
+  for (const { key, name } of confirmed) {
+    if (!marks[key]) continue
+    delete marks[key]
+    removed.set(key, name)
+  }
   let added = 0, upgraded = 0
   for (const { name, key, value } of hits) {
     const previous = marks[key] ?? 0
@@ -460,12 +519,16 @@ export function mergeScan({ kind, hits, proficiency }: Scan, current: Record<str
   }
   const unit = proficiency ? '道' : '个'
   const title = proficiency ? '菜肴熟练度' : categories[kind]
-  const summary = `识别到${title} ${hits.length} ${unit}，新增 ${added} ${unit}` + (upgraded ? `，升星 ${upgraded} ${unit}` : '')
+  const summary = `识别到${title} ${hits.length + confirmed.length} ${unit}，新增 ${added} ${unit}` +
+    (upgraded ? `，升星 ${upgraded} ${unit}` : '') +
+    (confirmed.length ? `，未解锁 ${confirmed.length} 个，清除 ${removed.size} 个` : '')
   const body = proficiency
     ? [4, 3, 2, 1].flatMap(level => {
         const names = hits.filter(hit => hit.value === level).map(hit => hit.name)
         return names.length ? [`${['', '入门', '掌握', '熟练', '完美'][level]} ${level}星　${names.join('、')}`] : []
       }).join('　·　') || '请让菜肴图标和下方熟练度标识完整显示'
-    : [...changes, ...existing].join('、') || '请确保名称和物品底板完整可见'
-  return { marks, changed: changes.length > 0, message: `${summary}\n${body}` }
+    : [removed.size ? `未解锁，已清除　${[...removed.values()].join('、')}` : '',
+        hits.length ? (confirmed.length ? '已解锁　' : '') + [...changes, ...existing].join('、') : '',
+      ].filter(Boolean).join('　·　') || (confirmed.length ? '未解锁条目均未标记，无需清除' : '请确保名称和物品底板完整可见')
+  return { marks, removed: [...removed.keys()], changed: changes.length > 0 || removed.size > 0, message: `${summary}\n${body}` }
 }

@@ -40,6 +40,19 @@ test('本机焕彩按 4 保存，重开保留其他进度、固定和最近，�
   }
 })
 
+test('仅手动录入显式清除的未解锁项可移除焕彩，取消保存和无关缺项保留原记录', async () => {
+  storage.clear()
+  const state = useJournal(() => {})
+  await state.ready
+  assert.ok(await state.restore(radiant, true, undefined, 'manual-capture'))
+  assert.equal(await state.restore({}, true, () => false, 'manual-capture', [fish.key]), false)
+  assert.deepEqual(state.marks.value, radiant)
+  assert.ok(await state.restore({}, true, undefined, 'manual-capture', [fish.key]))
+  const reopened = useJournal(() => {})
+  await reopened.ready
+  assert.deepEqual(reopened.marks.value, { 'creatures:41002': 4 })
+})
+
 test('v6 分享码往返焕彩和菜肴四星，显式分享码来源可写入焕彩', async () => {
   let token
   await exportCode(local, async (_, payload) => { token = payload.token; return 'ABC123' })

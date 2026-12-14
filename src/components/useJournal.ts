@@ -105,12 +105,14 @@ export function useJournal(notify: (message: string) => void) {
     return true
   }
 
-  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'share-code'): Promise<boolean> {
+  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'share-code', cleared: readonly string[] = []): Promise<boolean> {
     if (!loaded) return false
     const base = marks.value
     const snapshot = { ...next }
     // 批量写入保护本机焕彩。仅手动识别和用户确认的分享码可新增焕彩。
     for (const [key, value] of Object.entries(base)) {
+      // 只有手动图鉴明确识别为未解锁的条目允许清除，缺项和低星仍保护焕彩。
+      if (source === 'manual-capture' && cleared.includes(key) && !(key in snapshot)) continue
       if (value === 4 && key.startsWith('creatures:')) snapshot[key] = 4
     }
     if (source !== 'manual-capture' && source !== 'share-code' && Object.entries(snapshot).some(([key, value]) =>

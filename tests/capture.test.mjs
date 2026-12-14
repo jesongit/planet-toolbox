@@ -77,12 +77,12 @@ test('同名竹子在植物和杂物图鉴独立保存，全部正式植物均�
   assert.ok(templates.words.get(4).some(x => x.name === '雪丽旗鳉'))
 })
 
-function grid(title, name, x) {
+function grid(title, name, x, centerY = 500) {
   const frame = new ArrayBuffer(8 + 2560*1440*4)
   new Uint32Array(frame, 0, 2).set([2560, 1440])
   const rgba = new Uint8Array(frame, 8)
   rgba.fill(245)
-  const paint = (u, v, rgb) => rgba.set(rgb, ((v+500)*2560+x+u)*4)
+  const paint = (u, v, rgb) => rgba.set(rgb, ((v+centerY)*2560+x+u)*4)
   function label(text, left, top) {
     const n = text.length, w = Math.round(n*34.7)-3
     const pixels = templates.words.get(n).find(p => p.name === text).pixels
@@ -90,16 +90,87 @@ function grid(title, name, x) {
       if (pixels[Math.floor((j+.5)*24/32)*24*n+Math.floor((i+.5)*24*n/w)] > 0) paint(left+i,top+j,[85,70,52])
     }
   }
-  label(title,190-x,-455)
+  label(title,190-x,45-centerY)
   label(name,-Math.floor((Math.round(name.length*34.7)-3)/2),-16)
-  function lock() {
+  function lock(top = title === '菜肴' ? -112 : -94) {
     templates.question.forEach((v,i) => {
       const shade = Math.min(255, Math.max(0,Math.round(235+500*v)))
-      paint(104+i%33, -106+Math.floor(i/33), [shade,shade,shade])
+      paint(104+i%33, top+Math.floor(i/33), [shade,shade,shade])
     })
   }
   return { frame, paint, lock, scan: () => recognize(frame, templates, items) }
 }
+
+test('明确未解锁时只清除当前图鉴对应记录，纯清除也保存并提示，重复扫描不再清除', () => {
+  for (const [title, name, x] of [['家具', '向日葵茶几', 1781], ['菜肴', '满满大烩菜', 1809], ['植物', '竹子', 306], ['服饰', '星野之境礼服裙', 1412]]) {
+    const card = grid(title, name, x)
+    const { key } = card.scan().hits[0]
+    card.lock()
+    const scan = card.scan()
+    assert.deepEqual(scan.locked, [{ name, key }])
+    const other = { 'other:30109': 1, 'creatures:41001': 4 }
+    const current = { ...other, [key]: title === '菜肴' ? 3 : 1 }
+    const result = mergeScan(scan, current)
+    assert.deepEqual(result.marks, other)
+    assert.ok(current[key])
+    assert.equal(result.changed, true)
+    assert.deepEqual(result.removed, [key])
+    assert.match(result.message, /未解锁 1 个，清除 1 个/)
+    assert.ok(result.message.includes(`已清除　${name}`))
+    const repeat = mergeScan(scan, result.marks)
+    assert.equal(repeat.changed, false)
+    assert.match(repeat.message, /无需清除/)
+  }
+})
+
+test('问号错位、被遮挡或同帧有解锁证据时不清除，烹饪熟练度不触发纠错', () => {
+  for (const [y, top] of [[500, -130], [1396, -94], [290, -94]]) {
+    const card = grid('家具', '向日葵茶几', 1781, y)
+    card.lock(top)
+    assert.deepEqual(card.scan(), { kind: 'furniture', hits: [] })
+  }
+  const entry = { key: 'cooking:1', name: '菜肴甲' }, current = { [entry.key]: 4 }
+  for (const scan of [{ hits: [{ ...entry, value: 1 }] }, { hits: [], proficiency: true }]) {
+    const result = mergeScan({ kind: 'cooking', locked: [entry], ...scan }, current)
+    assert.deepEqual(result.marks, current)
+    assert.equal(result.changed, false)
+  }
+})
+
+test('新增、升星和清除在同一份手账中合并，清除名单优先显示', () => {
+  const scan = { kind: 'creatures', hits: [{ key: 'a', name: '银鱼', value: 1 }, { key: 'b', name: '黑鱼', value: 2 }],
+    locked: [{ key: 'c', name: '红衫鱼' }, { key: 'd', name: '写鲤' }] }
+  const result = mergeScan(scan, { b: 1, c: 2, e: 4 })
+  assert.deepEqual(result.marks, { a: 1, b: 2, e: 4 })
+  assert.match(result.message, /新增 1 个，升星 1 个，未解锁 2 个，清除 1 个\n未解锁，已清除　红衫鱼　·　已解锁　银鱼 1星、黑鱼 2星/)
+})
+
+test('图鉴顶栏和底部浮层挡住问号时，即使名称完整也不能录入', () => {
+  for (const [title, name, x, y] of [
+    ['家具', '向日葵茶几', 1781, 1396], ['家具', '星空街展台', 2150, 1396],
+    ['家具', '夜市折叠方桌', 1781, 1410], ['家具', '大理石方桌', 2150, 1410],
+    ['家具', '粉红工具箱', 306, 1396], ['服饰', '栖梦恐龙睡衣', 306, 1396],
+    ['植物', '番茄', 334, 1370], ['菜肴', '炒鲜蔬', 1809, 1396],
+    ['杂物', '竹子', 2150, 1396], ['菜肴', '炒鲜蔬', 1071, 292],
+    ['家具', '粉红工具箱', 1043, 1422],
+  ]) {
+    assert.equal(grid(title, name, x).scan().hits[0]?.name, name)
+    assert.deepEqual(grid(title, name, x, y).scan().hits, [], `${name} @ ${x},${y}`)
+  }
+})
+
+test('底部中间列、无收集度的左列和含单横笔画的完整名称仍可录入', () => {
+  for (const [title, name, x, y] of [
+    ['家具', '画室书桌', 675, 1410], ['家具', '十合一工具架', 306, 791],
+    ['杂物', '碎石', 306, 1285], ['植物', '芒果树', 306, 1285],
+    ['服饰', '小星苗玩偶服', 1412, 1285], ['菜肴', '炒鲜蔬', 1071, 350],
+  ]) {
+    const card = grid(title, name, x, y)
+    assert.equal(card.scan().hits[0]?.name, name)
+    card.lock()
+    assert.deepEqual(card.scan().hits, [])
+  }
+})
 
 test('植物区分两种网格、同名材料、非正式名称和可见名称旁的问号', () => {
   for (const [name, x, kind] of [['番茄',334,'crops'],['白百合',334,'flowers'],['香菇',306,'other'],['竹子',306,'other']]) {
