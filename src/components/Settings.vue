@@ -1,5 +1,39 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onUnmounted, ref } from 'vue'
+import { editProfileField, readLocalProfile, saveProfile, profileError, type LocalProfile, type Profile } from '../shop-publish'
+const personal = ref(readLocalProfile())
+const uidDraft = ref(personal.value?.uid)
+const fields = [['nick', '发布昵称'], ['starCode', '星空码']] as const
+const problem = ref('')
+function refreshProfile() {
+  personal.value = readLocalProfile()
+  uidDraft.value = personal.value?.uid
+  problem.value = ''
+}
+window.addEventListener('shop-profile', refreshProfile)
+onUnmounted(() => window.removeEventListener('shop-profile', refreshProfile))
+function editProfile(key: keyof Profile, event: Event) {
+  const input = event.target as HTMLInputElement
+  if (!personal.value || (event as InputEvent).isComposing) return
+  if (!persist(editProfileField(personal.value, key, input.value))) input.value = personal.value[key]
+  if (key === 'uid') uidDraft.value = personal.value.uid
+}
+function reviewNickname(useRecognition = false) {
+  const profile = personal.value
+  if (!profile?.recognizedNick) return
+  persist({ ...profile, nick: useRecognition ? profile.recognizedNick : profile.nick, reviewed: true })
+}
+function persist(value: LocalProfile) {
+  try {
+    saveProfile(value)
+    personal.value = value
+    problem.value = value.nick && value.starCode && value.uid ? profileError(value) : ''
+    return true
+  } catch {
+    problem.value = '个人信息保存失败，请核对本机存储'
+    return false
+  }
+}
 import BackupPanel from '../BackupPanel.vue'
 import DiagnosticsSettings from './DiagnosticsSettings.vue'
 import { update, checkUpdate, installUpdate, toggleAutomatic } from '../updates'
@@ -20,6 +54,30 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
 </script>
 <template>
   <section class="settings" aria-label="工具箱设置">
+    <h2>个人信息</h2>
+    <div class="group personal">
+      <template v-if="personal">
+        <template v-for="[key,name] in fields" :key="key">
+          <label class="pref">{{ name }}
+            <input type="text" :value="personal[key]" placeholder="未录入"
+              @input="editProfile(key, $event)" @compositionend="editProfile(key, $event)" />
+          </label>
+          <div v-if="key === 'nick' && personal.recognizedNick" class="review">
+            <small role="status">识别「{{ personal.recognizedNick }}」· {{ personal.reviewed ? '已核对' : '待核对' }}</small>
+            <button v-if="!personal.reviewed && personal.nick" class="refresh" @click="reviewNickname()">确认当前昵称</button>
+            <button v-if="personal.nick !== personal.recognizedNick" class="refresh" @click="reviewNickname(true)">采用识别值</button>
+          </div>
+        </template>
+        <label class="pref">UID
+          <input v-model="uidDraft" type="text" inputmode="numeric" placeholder="未录入"
+            @change="editProfile('uid', $event)" @keydown.enter="!$event.isComposing && ($event.target as HTMLInputElement).blur()" />
+        </label>
+        <small v-if="personal.uid && uidDraft !== personal.uid" class="warning" role="alert">更换 UID 会清空昵称和星空码</small>
+        <small v-else>商店 Alt+W 会公开昵称、星空码、UID 和本页商品</small>
+        <small v-if="problem" class="warning" role="alert">{{ problem }}</small>
+      </template>
+      <small v-else class="warning" role="alert">无法读取个人信息，已保留原记录。</small>
+    </div>
     <h2>界面显示</h2>
     <div class="group">
       <div class="pref">主题<div class="pair">
@@ -67,12 +125,12 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
         </template>
         <div v-if="showVersion" class="version-info">
           <p class="capture-result" tabindex="0" aria-label="更新记录">{{ changelog }}</p>
-          <small>烹饪模板来自 MaaPetit v0.2.6-beta.3，采用 AGPL-3.0 许可。</small>
+          <small>烹饪模板 · MaaPetit v0.2.6-beta.3 · AGPL-3.0</small>
           <pre tabindex="0" aria-label="识别模板许可全文">{{ cookingLicense }}</pre>
         </div>
         <div class="pref">后台自动检查<button role="switch" aria-label="后台自动检查更新" :aria-checked="update.automatic" @click="toggleAutomatic" /></div>
         <template v-if="update.release?.available">
-          <small>更新包 {{ mib(update.release.size) }}。更新前会备份本机数据，重启后点击托盘图标打开。</small>
+          <small>更新包 {{ mib(update.release.size) }} · 成功后清理本次回滚备份</small>
           <p class="capture-result">{{ update.release.notes }}</p>
         </template>
         <small v-if="update.checked">上次检查 {{ update.checked }}</small>
@@ -84,11 +142,11 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
     </template>
     <h2>快捷键 · 工具箱收起或在后台</h2>
     <div class="group">
-      <div v-for="[key, text, detail] in backgroundKeys" :key="key" class="pref shortcut">
-        <kbd>{{ key }}</kbd><span>{{ text }}<small v-if="detail">{{ detail }}</small></span>
+      <div v-for="[key, text, detail] in backgroundKeys" :key="key" class="pref" :title="detail">
+        <kbd>{{ key }}</kbd>{{ text }}
       </div>
       <div v-if="native && !screenshotReady" class="warning" role="alert">{{ screenshotWarning }}</div>
-      <div v-if="native && !hotkey" class="warning" role="alert">Alt+Q 不可用，请从托盘打开工具箱，解除快捷键占用后重启。</div>
+      <div v-if="native && !hotkey" class="warning" role="alert">Alt+Q 不可用，可从托盘打开，检查占用后重启</div>
       <div v-if="native && !cookingReady" class="warning" role="alert">{{ cookingWarning }}</div>
       <div v-if="native && !captureReady" class="warning" role="alert">Alt+W 已被占用，请调整后重启工具箱。</div>
       <details v-if="lastCapture" class="last-capture"><summary>上次截图结果</summary><p class="capture-result" tabindex="0" aria-label="完整截图结果，可左右滚动">{{ lastCapture }}</p></details>
@@ -97,17 +155,18 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
     <div class="group">
       <div v-for="[key, text] in foregroundKeys" :key="key" class="pref"><kbd>{{ key }}</kbd>{{ text }}</div>
     </div>
-    <p>设置自动保存在本机</p>
   </section>
 </template>
 <style scoped>
+.review { padding-bottom: 6px; border-bottom: 1px solid var(--line-soft); overflow-wrap: anywhere; }
+.review button { margin: 0 6px 4px 0; }
+.personal input { cursor: text; width: 70%; min-width: 0; height: 29px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 8px; font-size: 13px; }
+.personal small { display: block; padding: 5px 0 10px; line-height: 1.55; }
 .browse .settings { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 0 5px 10px 1px; }
 h2 { font-size: 13px; margin: 12px 5px 6px; color: var(--ink-2); }
 .group { padding: 0 12px; background: color-mix(in srgb, var(--paper-card) 82%, transparent); border: 1px solid var(--line-soft); border-radius: 15px; }
 .pref, .slider, .pair { display: flex; align-items: center; }
 .pref { min-height: 44px; justify-content: space-between; gap: 6px; font-size: 14px; }
-.shortcut { text-align: right; padding: 4px 0; }
-.shortcut small { display: block; font-size: 11px; }
 .pref + .pref { border-top: 1px solid var(--line-soft); }
 .slider { gap: 9px; font-variant-numeric: tabular-nums; }
 input { width: clamp(86px, 29vw, 155px); cursor: pointer; accent-color: var(--blue-book); }
@@ -120,7 +179,6 @@ select { padding: 4px 8px; color: var(--ink); }
 .settings :deep(button[role=switch])::after { content: ''; display: block; background: white; border-radius: 50%; width: 14px; height: 14px; }
 .settings :deep(button[aria-checked=true])::after { transform: translateX(16px); }
 small, p { color: var(--ink-2); font-size: 12px; }
-p { text-align: center; }
 .capture-result { white-space: pre-line; text-align: left; line-height: 1.6; color: var(--ink); }
 .updates { padding-bottom: 9px; overflow-wrap: anywhere; }
 .updates small { display: block; margin: 4px 0; line-height: 1.5; }

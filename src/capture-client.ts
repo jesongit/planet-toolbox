@@ -1,6 +1,8 @@
 import type { Scan, UnlockResult } from './capture.ts'
 
-type Result = UnlockResult
+import type { ShopListingScan } from './shop-listing.ts'
+
+type Result = UnlockResult | ShopListingScan
 type Job = { resolve: (value: Result) => void; reject: (reason: Error) => void }
 let worker: Worker | undefined
 let starting: Promise<Worker | undefined> | undefined
@@ -78,6 +80,6 @@ async function run(frame?: ArrayBuffer, auto = true): Promise<Result> {
 }
 
 export async function warmCapture(): Promise<void> { await run() }
-export function scanFrame(frame: ArrayBuffer, auto: true): Promise<Result>
-export function scanFrame(frame: ArrayBuffer, auto: false): Promise<Scan>
+export function scanFrame(frame: ArrayBuffer, auto: true): Promise<UnlockResult>
+export function scanFrame(frame: ArrayBuffer, auto: false): Promise<Scan | ShopListingScan>
 export function scanFrame(frame: ArrayBuffer, auto: boolean) { return run(frame, auto) }

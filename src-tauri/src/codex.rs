@@ -11,6 +11,7 @@ pub(crate) mod win;
 struct CaptureRequest {
     start: Instant,
     claimed: bool,
+    publish_available: bool,
     #[cfg(windows)]
     anchor: win::NoticeAnchor,
 }
@@ -34,6 +35,7 @@ impl CaptureSlot {
         self.request = Some(CaptureRequest {
             start: now,
             claimed: false,
+            publish_available: false,
             #[cfg(windows)]
             anchor: win::notice_anchor(),
         });
@@ -68,6 +70,17 @@ pub struct CaptureState {
     last_press: Mutex<Option<Instant>>,
 }
 
+impl CaptureState {
+    pub(crate) fn claim_publish(&self, token: u32) -> bool {
+        let mut slot = self.request.lock().unwrap();
+        slot.token == token
+            && slot.request.as_mut().is_some_and(|request| {
+                request.start.elapsed() < Duration::from_secs(20)
+                    && std::mem::take(&mut request.publish_available)
+            })
+    }
+}
+
 pub fn register(app: &AppHandle) {
     #[cfg(windows)]
     {
@@ -94,7 +107,7 @@ pub fn register(app: &AppHandle) {
             let mut last = state.last_press.lock().unwrap();
             if last
                 .replace(Instant::now())
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(800))
+                .is_some_and(|t| t.elapsed() < crate::timing::capture::MANUAL_DEBOUNCE)
             {
                 return;
             }
@@ -155,6 +168,13 @@ pub fn capture_codex(
     #[cfg(windows)]
     {
         let bytes = win::capture(&window)?;
+        let mut slot = state.request.lock().unwrap();
+        if slot.token == token {
+            if let Some(request) = slot.request.as_mut() {
+                request.publish_available = true;
+            }
+        }
+        drop(slot);
         win::capture_progress(anchor, token);
         Ok(tauri::ipc::Response::new(bytes))
     }
@@ -188,6 +208,30 @@ pub fn codex_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_needs_a_successful_capture_and_is_single_use() {
+        let state = CaptureState {
+            ready: true,
+            request: Mutex::default(),
+            last_press: Mutex::default(),
+        };
+        let token = state.request.lock().unwrap().begin(Instant::now()).unwrap();
+        assert!(!state.claim_publish(token));
+        state
+            .request
+            .lock()
+            .unwrap()
+            .request
+            .as_mut()
+            .unwrap()
+            .publish_available = true;
+        assert!(!state.claim_publish(token + 1));
+        assert!(state.claim_publish(token));
+        assert!(!state.claim_publish(token));
+        state.request.lock().unwrap().finish(token);
+        assert!(!state.claim_publish(token));
+    }
 
     #[test]
     fn cancellation_releases_claimed_and_unclaimed_requests() {

@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { editProfileField, publishListing, readLocalProfile, readProfile, recordIdentity, saveProfile } from '../src/shop-publish.ts'
+import { scanProfile } from '../src/profile-scan.ts'
+
+const profile = { nick: '测试', uid: '123456789', starCode: 'ABCD9876' }
+const meat = { itemId: 2000050, price: 10, name: '肉' }
+const shop = { tab: '杂货小物', items: [meat, meat] }
+test('备忘所需、无商品和个人信息不全均不向网站提交', async () => {
+  let calls = 0
+  const post = () => { calls++ }
+  assert.match(await publishListing({ ...shop, tab: '备忘所需' }, profile, post), /无法上架/)
+  assert.match(await publishListing({ ...shop, items: [] }, profile, post), /未识别/)
+  for (const key of Object.keys(profile)) {
+    assert.match(await publishListing(shop, { ...profile, [key]: '' }, post), /无法上架/)
+  }
+  assert.equal(calls, 0)
+})
+test('仅发送商品编号和个人信息，未收到确认时不报成功', async () => {
+  const calls = []
+  assert.match(await publishListing(shop, profile, (...args) => calls.push(args)), /已上架 1 种/)
+  assert.deepEqual(calls, [[profile, [meat.itemId]]])
+  assert.match(await publishListing(shop, profile, async () => { throw Error() }), /未确认/)
+})
+test('上架清单逐一列出所有名称和重复格数，每种只提交一次', async () => {
+  const names = ['小麦种子', '番茄种子', '胡萝卜种子', '土豆种子', '菠萝种子', '玉米种子', '甜瓜种子', '卷心菜种子', '茄子种子']
+  const items = names.map((name, i) => ({ name, itemId: i + 1, slots: i < 3 ? 2 : 1 }))
+  let sent
+  const message = await publishListing({ tab: '缤纷园艺', items }, profile, (_, ids) => { sent = ids })
+  assert.deepEqual(sent, items.map(item => item.itemId))
+  const [title, ...lines] = message.split('\n')
+  assert.match(title, /已上架 9 种商品.*12 格/)
+  assert.ok(lines.length >= 3 && lines.every(line => [...line].length <= 20))
+  assert.deepEqual(lines.join('、').split('、'), names.map((name, i) => i < 3 ? `${name}（2格）` : name))
+})
+function mockStorage() {
+  let raw = null
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => raw, setItem: (_, text) => { raw = text } } })
+  globalThis.window = new EventTarget()
+}
+test('核对前照常发布，重扫保留手填昵称，候选和核对状态不上传', async () => {
+  mockStorage()
+  const { uid, nick, starCode } = profile
+  recordIdentity({ uid, starCode })
+  assert.match(recordIdentity({ uid, nick }), /设置.*核对/)
+  assert.equal(readLocalProfile().reviewed, false)
+  const sent = []
+  await publishListing(shop, readProfile(), p => sent.push(p))
+  saveProfile({ ...readLocalProfile(), reviewed: true })
+  recordIdentity({ uid, nick })
+  assert.equal(readLocalProfile().reviewed, true)
+  saveProfile(editProfileField(readLocalProfile(), 'nick', '手填'))
+  assert.equal(readLocalProfile().reviewed, false)
+  assert.match(recordIdentity({ uid, nick: '候选' }), /保留发布昵称「手填」/)
+  recordIdentity({ uid, starCode })
+  assert.equal(readLocalProfile().recognizedNick, '候选')
+  await publishListing(shop, readProfile(), p => sent.push(p))
+  assert.deepEqual(sent, [profile, { ...profile, nick: '手填' }])
+  saveProfile({ ...readLocalProfile(), reviewed: true })
+  let refreshed
+  window.addEventListener('shop-profile', () => { refreshed = readLocalProfile() })
+  recordIdentity({ uid, nick: '另一候选' })
+  assert.deepEqual(refreshed, { ...profile, nick: '手填', recognizedNick: '另一候选', reviewed: false })
+  refreshed = undefined
+  localStorage.setItem = () => { throw Error() }
+  assert.match(recordIdentity({ uid, nick }), /保存失败/)
+  assert.equal(refreshed, undefined)
+  assert.equal(readLocalProfile().recognizedNick, '另一候选')
+})
+test('旧版昵称不覆盖，手改 UID 或换号识别失败时清空旧关联，延迟结果不回写', () => {
+  mockStorage()
+  const uid = '987654321'
+  saveProfile(profile)
+  recordIdentity({ uid: profile.uid, nick: '新候选' })
+  assert.deepEqual(readProfile(), profile)
+  const empty = { uid, nick: '', starCode: '' }
+  assert.deepEqual(editProfileField(readLocalProfile(), 'uid', uid), empty)
+  assert.deepEqual(editProfileField({ ...profile, uid: '' }, 'uid', profile.uid), profile)
+  assert.match(recordIdentity({ uid, nick: '', failure: 'OCR 失败' }), /仅录入 UID/)
+  assert.equal(readLocalProfile().recognizedNick, undefined)
+  assert.match(recordIdentity({ uid: profile.uid, nick: '过期' }, profile.uid), /已修改/)
+  assert.deepEqual(readProfile(), empty)
+})
+test('个人信息按 UID 合并，换号不沿用旧星空码，存储异常不覆盖', () => {
+  mockStorage()
+  const { uid, starCode, nick } = profile
+  recordIdentity({ uid, starCode })
+  recordIdentity({ uid, nick })
+  assert.deepEqual(readProfile(), profile)
+  recordIdentity({ uid: '987654321', starCode })
+  recordIdentity({ error: '无法确认' })
+  assert.deepEqual(readProfile(), profile)
+  recordIdentity({ uid: '987654321', nick })
+  assert.equal(readProfile().starCode, '')
+  localStorage.setItem('', '{')
+  recordIdentity({ uid, nick })
+  assert.equal(localStorage.getItem(''), '{')
+})
+test('无标题及选中效果不录入个人资料', () => {
+  const buf = new ArrayBuffer(8 + 1920*1080*4)
+  new Uint32Array(buf,0,2).set([1920,1080])
+  assert.equal(scanProfile(buf), undefined)
+})

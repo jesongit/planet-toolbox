@@ -590,7 +590,7 @@ unsafe fn excluded_unlock_result(hwnd: HWND) -> bool {
 }
 
 pub(super) fn capture_progress(anchor: NoticeAnchor, token: u32) {
-    if show_notice(anchor, "图鉴导入中…", 15000) {
+    if show_notice(anchor, "正在识别…", 15000) {
         CAPTURE_NOTICE.set(Some(token));
     }
 }
@@ -684,7 +684,7 @@ unsafe extern "system" fn paint_notice(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     let mut buf = [0u16; 1025];
     let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
     let lines = &buf[..len as usize];
-    let count = if lines.contains(&10) { 2 } else { 1 };
+    let count = 1 + lines.iter().filter(|&&c| c == 10).count() as i32;
     let line_height = (rect.bottom - rect.top) / count;
     for line in lines.split(|&c| c == 10) {
         rect.bottom = rect.top + line_height;
@@ -802,7 +802,7 @@ unsafe fn separate_notices() {
 // surrogate pairs; the full result stays available in the toolbox settings.
 fn notice_text(message: &str) -> Vec<u16> {
     let mut text = String::new();
-    let mut body = false;
+    let mut breaks = 0;
     for (index, c) in message
         .chars()
         .filter(|c| !matches!(c, '\0' | '\r'))
@@ -813,8 +813,9 @@ fn notice_text(message: &str) -> Vec<u16> {
             break;
         }
         if c == '\n' {
-            text.push(if body { ' ' } else { '\n' });
-            body = true;
+            // Keep the full shop receipt while bounding arbitrary notice height.
+            text.push(if breaks < 16 { '\n' } else { ' ' });
+            breaks += 1;
         } else {
             text.push(c);
         }
@@ -1174,9 +1175,9 @@ mod tests {
     }
 
     #[test]
-    fn notification_text_keeps_one_body_line_and_marks_truncation() {
+    fn notification_text_preserves_receipt_lines_and_marks_truncation() {
         let text = notice_text("标题\r\n甲\n乙\0");
-        assert_eq!(String::from_utf16(&text).unwrap(), "标题\n甲 乙\0");
+        assert_eq!(String::from_utf16(&text).unwrap(), "标题\n甲\n乙\0");
         let long = notice_text(&format!("标题\n{}", "🌱".repeat(600)));
         assert!(long.len() <= 1025);
         assert!(String::from_utf16(&long).unwrap().ends_with("…\0"));

@@ -4,6 +4,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { mergeScan } from './capture'
 import { createAutoUnlock } from './autoUnlock'
+import { scanProfile } from './profile-scan'
+import { publishListing, readProfile, recordIdentity } from './shop-publish'
 import { scanFrame, stopCapture } from './capture-client'
 import { scopes, type Item, type Scope } from './catalog-core'
 import { createManualCapture } from './manual-capture'
@@ -221,11 +223,27 @@ const manual = createManualCapture({
     autoUnlock.cancel()
     const frame = await invoke<ArrayBuffer>('capture_codex', { token })
     if (!current()) return ''
+    const identity = scanProfile(frame)
+    if (identity) {
+      if (!('pixels' in identity)) return recordIdentity(identity)
+      const { width, pixels, uid } = identity
+      const previous = readProfile()
+      if (!previous) return '发布资料读取失败，已保留原记录'
+      let nick = '', failure: string | undefined
+      try {
+        nick = await invoke<string>('recognize_nickname', { width, pixels })
+      } catch (error) {
+        failure = typeof error === 'string' ? error : '昵称识别失败，请在设置页填写'
+      }
+      return current() ? recordIdentity({ uid, nick, failure }, previous.uid) : ''
+    }
+    const scan = await scanFrame(frame, false)
+    if (!current()) return ''
+    if ('tab' in scan) return publishListing(scan, readProfile(), (profile, ids) =>
+      invoke('publish_shop', { token, profile, ids }))
     const readable = await journalReady
     if (!current()) return ''
     if (!readable) throw Error(warning.value || '手账读取失败')
-    const scan = await scanFrame(frame, false)
-    if (!current()) return ''
     const result = mergeScan(scan, marks.value)
     if (result.changed && !await restore(result.marks, true, current, 'manual-capture')) throw Error(warning.value || '手账保存失败')
     return result.message
@@ -387,14 +405,13 @@ onUnmounted(() => {
             </template>
             <template v-else-if="quick && scope === 'all' && !shortcuts.length && filter === 'all'">
               <img src="/brand/hyg-favicon-48.webp" width="48" height="48" alt="" />
-              <strong>把常查的图鉴放在这里</strong>
-              <p>搜索名称或选择分类，点图钉固定。<br>{{ prefs.showRecent ? '最近查看和标记的条目会排在下方。' : '可在设置中开启最近查看。' }}</p>
+              <strong>点图钉固定常查条目</strong>
             </template>
             <template v-else-if="tab === 'market'">
               <p>{{ refreshing ? '正在获取最新行情…' : '本期暂无可显示的记录。' }}</p>
             </template>
             <template v-else>
-              <p>{{ quick && scope !== 'all' ? `暂无${scopes[scope]}记录，输入关键词开始搜索。` : query.trim() ? '没找到匹配项，试试名称或拼音。' : '当前筛选下没有条目。' }}</p>
+              <p>{{ quick && scope !== 'all' ? `暂无${scopes[scope]}记录` : query.trim() ? '未找到匹配项' : '没有符合筛选条件的条目' }}</p>
               <button class="soft" @click="reset">清空搜索和筛选</button>
             </template>
           </div>
