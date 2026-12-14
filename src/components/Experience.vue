@@ -2,6 +2,8 @@
 import { watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { features, useExperience } from '../experience'
+import { warmCapture } from '../capture-client'
+import { update } from '../updates'
 
 const hints: Partial<Record<typeof features[number][0], string>> = {
   catching: '在光标位置连点鼠标左键，直到捕抓图标消失',
@@ -12,6 +14,10 @@ const hints: Partial<Record<typeof features[number][0], string>> = {
 }
 const props = defineProps<{ visible: boolean }>()
 const { state, ready, saving, warning, refresh, toggle } = useExperience(invoke)
+if (isTauri()) void refresh()
+watch(() => state.value.unlock && !update.installing, enabled => {
+  if (enabled) void warmCapture().catch(() => {})
+})
 watch(() => props.visible, (visible, _, cleanup) => {
   if (!visible || !isTauri()) return
   function sync() { if (!document.hidden) void refresh() }

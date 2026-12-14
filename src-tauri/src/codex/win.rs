@@ -464,6 +464,7 @@ enum Reminder {
 thread_local! {
     static CONFIRM: OnceCell<Box<dyn Fn(u64) -> bool>> = const { OnceCell::new() };
     static NOTICE: Cell<HWND> = const { Cell::new(null_mut()) };
+    static CAPTURE_NOTICE: Cell<Option<u32>> = const { Cell::new(None) };
     static REMINDER: Cell<Option<Reminder>> = const { Cell::new(None) };
 }
 
@@ -550,7 +551,20 @@ fn confirm_reminder(hwnd: HWND) {
 
 static AUTO_TOAST: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(null_mut());
+pub(super) fn capture_progress(anchor: NoticeAnchor, token: u32) {
+    if show_notice(anchor, "图鉴导入中…", 15000) {
+        CAPTURE_NOTICE.set(Some(token));
+    }
+}
+
+pub(super) fn dismiss_capture(token: u32) {
+    if CAPTURE_NOTICE.get() == Some(token) {
+        unsafe { dismiss() };
+    }
+}
+
 unsafe fn dismiss() {
+    CAPTURE_NOTICE.set(None);
     AUTO_TOAST.store(null_mut(), std::sync::atomic::Ordering::Release);
     let hwnd = NOTICE.replace(null_mut());
     if !hwnd.is_null() {
@@ -1113,6 +1127,20 @@ mod tests {
         let long = notice_text(&format!("标题\n{}", "🌱".repeat(600)));
         assert!(long.len() <= 1025);
         assert!(String::from_utf16(&long).unwrap().ends_with("…\0"));
+    }
+
+    #[test]
+    fn cancelling_capture_only_dismisses_its_own_progress() {
+        capture_progress(notice_anchor(), 12);
+        dismiss_capture(11);
+        assert_eq!(CAPTURE_NOTICE.get(), Some(12));
+        dismiss_capture(12);
+        assert!(NOTICE.get().is_null());
+        capture_progress(notice_anchor(), 13);
+        notice("更新提示", 2300);
+        dismiss_capture(13);
+        assert!(!NOTICE.get().is_null());
+        unsafe { dismiss() };
     }
 
     #[test]

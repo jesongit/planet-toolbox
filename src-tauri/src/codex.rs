@@ -15,10 +15,56 @@ struct CaptureRequest {
     anchor: win::NoticeAnchor,
 }
 
+#[derive(Default)]
+struct CaptureSlot {
+    token: u32,
+    request: Option<CaptureRequest>,
+}
+
+impl CaptureSlot {
+    fn begin(&mut self, now: Instant) -> Option<u32> {
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|r| now.saturating_duration_since(r.start) < Duration::from_secs(60))
+        {
+            return None;
+        }
+        self.token = self.token.wrapping_add(1).max(1);
+        self.request = Some(CaptureRequest {
+            start: now,
+            claimed: false,
+            #[cfg(windows)]
+            anchor: win::notice_anchor(),
+        });
+        Some(self.token)
+    }
+
+    fn claim(&mut self, token: u32, now: Instant) -> Option<&CaptureRequest> {
+        let request = self.request.as_mut()?;
+        if token != self.token
+            || request.claimed
+            || now.saturating_duration_since(request.start) > Duration::from_secs(5)
+        {
+            return None;
+        }
+        request.claimed = true;
+        Some(request)
+    }
+
+    // A cancelled or expired event can finish after the next key press.
+    fn finish(&mut self, token: u32) -> Option<CaptureRequest> {
+        if token != self.token {
+            return None;
+        }
+        self.request.take()
+    }
+}
+
 pub struct CaptureState {
     ready: bool,
     // Claim each global key press once. Recover if a listener reloads mid-request.
-    request: Mutex<Option<CaptureRequest>>,
+    request: Mutex<CaptureSlot>,
     last_press: Mutex<Option<Instant>>,
 }
 
@@ -53,22 +99,12 @@ pub fn register(app: &AppHandle) {
                 return;
             }
             drop(last);
-            let mut request = state.request.lock().unwrap();
-            if request
-                .as_ref()
-                .is_some_and(|r| r.start.elapsed() < Duration::from_secs(60))
-            {
+            let Some(token) = state.request.lock().unwrap().begin(Instant::now()) else {
                 return;
-            }
-            *request = Some(CaptureRequest {
-                start: Instant::now(),
-                claimed: false,
-                #[cfg(windows)]
-                anchor: win::notice_anchor(),
-            });
+            };
             crate::experience::unlock::manual_request(app);
-            if let Err(err) = main.emit_to("main", "codex-capture", ()) {
-                *request = None;
+            if let Err(err) = main.emit_to("main", "codex-capture", token) {
+                state.request.lock().unwrap().finish(token);
                 eprintln!("无法发送图鉴截图事件: {err}");
             }
         });
@@ -98,6 +134,7 @@ pub fn codex_hotkey_ready(state: State<'_, CaptureState>) -> bool {
 #[tauri::command]
 pub fn capture_codex(
     window: WebviewWindow,
+    token: u32,
     state: State<'_, CaptureState>,
 ) -> Result<tauri::ipc::Response, String> {
     if window.label() != "main" {
@@ -107,13 +144,9 @@ pub fn capture_codex(
     let anchor;
     {
         let mut request = state.request.lock().unwrap();
-        let Some(r) = request.as_mut() else {
-            return Err("请按 Alt+W 截图".into());
-        };
-        if r.claimed || r.start.elapsed() > Duration::from_secs(5) {
+        let Some(r) = request.claim(token, Instant::now()) else {
             return Err("截图请求已处理或过期，请重试".into());
-        }
-        r.claimed = true;
+        };
         #[cfg(windows)]
         {
             anchor = r.anchor;
@@ -122,7 +155,7 @@ pub fn capture_codex(
     #[cfg(windows)]
     {
         let bytes = win::capture(&window)?;
-        win::notice_at(anchor, "图鉴导入中…", 15000);
+        win::capture_progress(anchor, token);
         Ok(tauri::ipc::Response::new(bytes))
     }
     #[cfg(not(windows))]
@@ -130,13 +163,62 @@ pub fn capture_codex(
 }
 
 #[tauri::command]
-pub fn codex_notice(window: WebviewWindow, message: String, state: State<'_, CaptureState>) {
+pub fn codex_notice(
+    window: WebviewWindow,
+    token: u32,
+    message: String,
+    state: State<'_, CaptureState>,
+) -> bool {
     if window.label() != "main" {
-        return;
+        return false;
     }
-    let request = state.request.lock().unwrap().take();
+    let Some(request) = state.request.lock().unwrap().finish(token) else {
+        return false;
+    };
     #[cfg(windows)]
-    if let Some(request) = request {
-        win::notice_at(request.anchor, &message, 5500);
+    {
+        win::dismiss_capture(token);
+        if !message.is_empty() {
+            win::notice_at(request.anchor, &message, 5500);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_releases_claimed_and_unclaimed_requests() {
+        let mut slot = CaptureSlot::default();
+        let now = Instant::now();
+        let first = slot.begin(now).unwrap();
+        assert!(slot.finish(first).is_some());
+        let next = slot.begin(now).unwrap();
+        assert!(slot.claim(first, now).is_none());
+        assert!(slot.claim(next, now).is_some());
+        assert!(slot.claim(next, now).is_none());
+        assert!(slot.finish(first).is_none());
+        assert!(slot.begin(now).is_none());
+        assert!(slot.finish(next).is_some());
+        assert!(slot.finish(next).is_none());
+        assert!(slot.begin(now).is_some());
+    }
+
+    #[test]
+    fn manual_deadlines_and_late_completion_are_scoped_to_one_request() {
+        let mut slot = CaptureSlot::default();
+        let now = Instant::now();
+        let first = slot.begin(now).unwrap();
+        assert!(slot.claim(first, now + Duration::from_secs(5)).is_some());
+        assert!(slot.begin(now + Duration::from_secs(59)).is_none());
+        let later = now + Duration::from_secs(60);
+        let next = slot.begin(later).unwrap();
+        assert!(slot.finish(first).is_none());
+        assert!(slot
+            .claim(next, later + Duration::from_millis(5001))
+            .is_none());
+        assert!(slot.finish(next).is_some());
     }
 }

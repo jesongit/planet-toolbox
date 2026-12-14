@@ -165,6 +165,28 @@ fn toggle_panel(app: &AppHandle) {
     }
 }
 
+static QUIT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn finish_exit(app: AppHandle) {
+    if QUIT_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) && !update::busy() {
+        app.exit(0);
+    }
+}
+
+fn request_exit(app: &AppHandle) {
+    if update::busy() || QUIT_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    // Allow queued record writes to finish, even when the panel is hidden.
+    let app = app.clone();
+    let _ = app.emit("toolbox-before-exit", ());
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        finish_exit(app);
+    });
+}
+
 fn main() {
     // The temporary worker must run before the single-instance plugin or any WebView.
     let context = tauri::generate_context!();
@@ -186,6 +208,7 @@ fn main() {
             storage::storage_usage,
             storage::clear_disk_cache,
             toolbox_visible,
+            finish_exit,
             open_website,
             hide_window,
             set_pinned,
@@ -257,7 +280,7 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => activate(app),
-                    "quit" if !update::busy() => app.exit(0),
+                    "quit" => request_exit(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {

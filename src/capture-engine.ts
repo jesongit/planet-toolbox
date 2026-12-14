@@ -1,0 +1,26 @@
+import { decodeTemplates, recognize, recognizeUnlock } from './capture.ts'
+import { decodeCooking } from './proficiency.ts'
+import { items } from './recognition-items.ts'
+import templateUrl from './capture-templates.bin?url'
+import cookingUrl from './proficiency.bin?url'
+
+function loader<T>(url: string, decode: (data: ArrayBuffer) => T, message: string) {
+  let loading: Promise<T> | undefined
+  return () => loading ??= fetch(url).then(async response => {
+    if (!response.ok) throw Error(message)
+    return decode(await response.arrayBuffer())
+  }).catch(error => {
+    loading = undefined
+    throw error
+  })
+}
+
+const atlas = loader(templateUrl, decodeTemplates, '无法读取本地图鉴模板')
+const recipes = loader(cookingUrl, decodeCooking, '无法读取本地熟练度模板')
+
+export async function scan(frame?: ArrayBuffer, auto = true) {
+  if (!frame) { await atlas(); return }
+  if (auto) return recognizeUnlock(frame, await atlas(), items)
+  const [templates, cooking] = await Promise.all([atlas(), recipes()])
+  return recognize(frame, templates, items, cooking)
+}

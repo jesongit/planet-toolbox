@@ -2,14 +2,13 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { decodeTemplates, recognize, recognizeUnlock, mergeScan } from './capture'
+import { mergeScan } from './capture'
 import { createAutoUnlock } from './autoUnlock'
-import { decodeCooking } from './proficiency'
-import cookingUrl from './proficiency.bin?url'
-import templateUrl from './capture-templates.bin?url'
-import { items } from './recognition-items'
+import { scanFrame, stopCapture } from './capture-client'
 import { scopes, type Item, type Scope } from './catalog-core'
+import { createManualCapture } from './manual-capture'
 import { useWindowVisible } from './window-visible'
+import { flushRecords } from './records'
 import { useBrowse, pages as tabs, channels, books, filters, labelOf } from './components/useBrowse'
 import Tools from './components/Tools.vue'
 import Daily from './components/Daily.vue'
@@ -68,7 +67,7 @@ watch(prefs, value => {
   try { localStorage.setItem(preferencesKey, JSON.stringify(value)) }
   catch { notify('偏好仅在本次运行生效') }
 }, { deep: true })
-const { ready, marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
+const { ready, journalReady, marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
 const { navigate, islandView, query, scope, tab, book, channel, filter, rows, shortcuts, quick, changeScope, cycle,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
@@ -202,23 +201,14 @@ const cookingReady = ref(true)
 const captureReady = ref(true)
 const screenshotReady = ref(true)
 const lastCapture = ref('')
-let templates: ReturnType<typeof decodeTemplates> | undefined
-let recipes: ReturnType<typeof decodeCooking> | undefined
-let importing = false
-async function loadTemplates() {
-  if (!templates) {
-    const response = await fetch(templateUrl)
-    if (!response.ok) throw Error('无法读取本地图鉴模板')
-    templates = decodeTemplates(await response.arrayBuffer())
-  }
-  return templates
-}
+let disposed = false
+let exiting = false
+const availableForCapture = () => !disposed && !exiting && !update.installing
 const autoUnlock = createAutoUnlock({
-  available: () => !disposed && !importing && !update.installing,
+  available: () => availableForCapture() && !manual.busy(),
   take: token => invoke<ArrayBuffer>('auto_unlock_take', { token }),
   scan: async (frame, current) => {
-    const atlas = await loadTemplates()
-    if (current()) return recognizeUnlock(frame, atlas, items)
+    if (await journalReady && current()) return scanFrame(frame, true)
   },
   valid: token => invoke<boolean>('auto_unlock_valid', { token }),
   finish: (token, message) => invoke<boolean>('auto_unlock_finish', { token, message }),
@@ -229,32 +219,40 @@ const autoUnlock = createAutoUnlock({
     return true
   },
 })
-watch(() => update.installing, installing => { if (installing) autoUnlock.cancel() }, { flush: 'sync' })
-async function importScreen() {
-  if (importing || update.installing) return
-  importing = true
-  try {
+const manual = createManualCapture({
+  available: availableForCapture,
+  run: async (token, current) => {
     autoUnlock.cancel()
-    const frame = await invoke<ArrayBuffer>('capture_codex')
-    const atlas = await loadTemplates()
-    if (!recipes) {
-      const response = await fetch(cookingUrl)
-      if (!response.ok) throw Error('无法读取本地熟练度模板')
-      recipes = decodeCooking(await response.arrayBuffer())
-    }
-    const result = mergeScan(recognize(frame, atlas, items, recipes), marks.value)
-    if (result.changed && !await restore(result.marks, true)) throw Error(warning.value || '手账保存失败')
-    lastCapture.value = result.message
-  } catch (error) {
-    const reason = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
-    lastCapture.value = '图鉴未导入\n' + (reason.replace(/\s+/g, ' ').trim() || '请重试')
-  } finally {
-    importing = false
-    if (!disposed && !update.installing) await notify(lastCapture.value, 'codex_notice')
-  }
+    const frame = await invoke<ArrayBuffer>('capture_codex', { token })
+    if (!current()) return ''
+    const readable = await journalReady
+    if (!current()) return ''
+    if (!readable) throw Error(warning.value || '手账读取失败')
+    const scan = await scanFrame(frame, false)
+    if (!current()) return ''
+    const result = mergeScan(scan, marks.value)
+    if (result.changed && !await restore(result.marks, true, current, 'manual-capture')) throw Error(warning.value || '手账保存失败')
+    return result.message
+  },
+  report: text => { lastCapture.value = text },
+  finish: (token, message) => invoke('codex_notice', { token, message }),
+  fallback: text => { void notify(text) },
+})
+function cancelCaptures() {
+  manual.cancel()
+  autoUnlock.cancel()
+  stopCapture()
+}
+watch(() => update.installing, installing => { if (installing) cancelCaptures() }, { flush: 'sync' })
+async function beforeExit() {
+  exiting = true
+  cancelCaptures()
+  try {
+    await flushRecords()
+    await invoke('finish_exit')
+  } catch { notify('退出前无法确认保存状态') }
 }
 const unlisten: (() => void)[] = []
-let disposed = false
 onMounted(() => {
   focusSearch()
   window.addEventListener('keydown', keys)
@@ -276,7 +274,8 @@ onMounted(() => {
     }).catch(() => notify('无法接收工具箱事件，请重启工具箱'))
   }
   subscribe('toolbox-focus', reveal)
-  subscribe('codex-capture', importScreen)
+  subscribe('toolbox-before-exit', beforeExit)
+  subscribe<number>('codex-capture', manual.receive)
   subscribe<number>('auto-unlock', autoUnlock.receive)
   invoke<boolean>('codex_hotkey_ready').then(ready => {
     captureReady.value = ready
@@ -287,7 +286,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   disposed = true
-  autoUnlock.cancel()
+  cancelCaptures()
   unlisten.forEach(stop => stop())
   window.removeEventListener('keydown', keys)
   void notify('')
