@@ -5,7 +5,7 @@ import { warmCapture } from '../capture-client'
 import { update } from '../updates'
 
 const hints: Partial<Record<typeof features[number][0], string>> = {
-  feeding: '剩余体力为 0 至 5 时按住 Z 50 ms，松开后至少间隔 50 ms，吃饭动画期间暂停喂食',
+  feeding: '剩余体力为 0 至 5 时按住 Z 50 ms，松开后至少间隔 300 ms，出现「当前状态无法打开界面」时暂停喂食',
   catching: '在光标位置连点鼠标左键，直到捕抓图标消失',
   vault: '连按空格键，直到越障图标消失',
   unlock: '录入右侧「图鉴解锁」和「破纪录！星级提升」弹窗',

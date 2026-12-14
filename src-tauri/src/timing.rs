@@ -22,7 +22,7 @@ pub(crate) mod assist {
     pub(crate) const PULSE_POLL: Duration = Duration::from_millis(4);
     // The interval starts after Z is released. Both values also appear in diagnostics.
     pub(crate) const FEED_HOLD_MS: u64 = 50;
-    pub(crate) const FEED_INTERVAL_MS: u64 = 50;
+    pub(crate) const FEED_INTERVAL_MS: u64 = 300;
     pub(crate) const TREE_POLL: Duration = Duration::from_millis(8);
     pub(crate) const TREE_NO_FRAME: Duration = Duration::from_secs(5);
 }

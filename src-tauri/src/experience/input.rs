@@ -1060,8 +1060,8 @@ mod tests {
         assert!(!state.z_down.load(SeqCst));
         let mut feed = super::super::Feeding::default();
         feed.finish(result, at.get());
-        assert!(!feed.repeat.ready(at.get() + Duration::from_millis(49)));
-        assert!(feed.repeat.ready(at.get() + Duration::from_millis(50)));
+        assert!(!feed.repeat.ready(at.get() + Duration::from_millis(299)));
+        assert!(feed.repeat.ready(at.get() + Duration::from_millis(300)));
     }
     #[test]
     fn invalidated_lease_defers_feed_before_key_down() {

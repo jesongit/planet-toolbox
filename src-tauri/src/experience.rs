@@ -1218,13 +1218,15 @@ mod tests {
         f.finish(input::FeedResult::Handled, start);
         let mut other = Repeat::default();
         other.sent(start);
-        let now = start + Duration::from_millis(50);
+        assert!(other.ready(start + Duration::from_millis(50)));
         assert_eq!(
-            f.observe(true, false, true, start + Duration::from_millis(49)),
+            f.observe(true, false, true, start + Duration::from_millis(299)),
             FeedAction::None
         );
-        assert_eq!(f.observe(true, false, true, now), FeedAction::Press);
-        assert!(other.ready(now));
+        assert_eq!(
+            f.observe(true, false, true, start + Duration::from_millis(300)),
+            FeedAction::Press
+        );
     }
 
     #[test]
@@ -1675,16 +1677,16 @@ mod tests {
         let origin = Instant::now();
         let at = |ms| origin + Duration::from_millis(ms);
         let mut pressed = Vec::new();
-        for ms in [0, 1, 49, 50, 51, 52, 103, 104, 2025, 2026, 2076, 2077] {
+        for ms in [0, 1, 50, 300, 301, 302, 603, 604, 2025, 2026, 2326, 2327] {
             if f.observe(true, false, true, at(ms)) == FeedAction::Press {
                 pressed.push(ms);
                 f.repeat.finish(input::FeedResult::Handled, at(ms + 2));
             }
         }
-        assert_eq!(pressed, [0, 52, 104, 2025, 2077]);
+        assert_eq!(pressed, [0, 302, 604, 2025, 2327]);
         assert_eq!(
-            f.repeat.wait(at(2079), Duration::from_millis(9)),
-            Duration::from_millis(41)
+            f.repeat.wait(at(2329), Duration::from_millis(9)),
+            Duration::from_millis(291)
         );
         assert_eq!(f.observe(false, false, true, at(3028)), FeedAction::None);
         assert_eq!(f.observe(true, false, true, at(3029)), FeedAction::Press);
