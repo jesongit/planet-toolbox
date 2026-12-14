@@ -1,7 +1,57 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { items } from '../src/model.ts'
-import { indexGifts } from '../src/gifts.ts'
+import { indexGifts, recommendGifts } from '../src/gifts.ts'
+import tags from '../offline/data/gift-tags.json' with { type: 'json' }
+
+const recommend = name => recommendGifts(items.find(i => i.name === name && i.friend).friend, items, tags, resolve)
+
+test('偏爱按已知好感优先，词条再按不同命中数降序，排除反感与重复物品', () => {
+  const gifts = recommend('云果')
+  assert.deepEqual(gifts.slice(0, 5).map(g => [g.name, g.affinity]), [
+    ['外婆菜饭', 4], ['竹子', 3], ['苹果', 3], ['竹香苹果冰', 3], ['听丰年种植架', 4],
+  ])
+  assert.ok(!gifts.some(g => g.name === '收获蔬果堆'))
+  assert.equal(recommend('萨飞里')[4].affinity, undefined)
+  assert.ok(recommend('多杰朗').some(g => g.name === '海岸风情烤串' && g.affinity === 2))
+  assert.ok(!recommend('绵朵莉').some(g => g.name === '条纹沙滩躺椅'))
+  assert.deepEqual(recommend('格连'), [])
+})
+
+test('逐位核对所有候选的好感、排除项、顺序及礼物详情', () => {
+  const catalog = new Map(items.map(i => [i.key, i]))
+  for (const key of Object.keys(tags)) assert.ok(catalog.has(key), key)
+  for (const { friend, name } of items.filter(i => i.friend)) {
+    const list = recommend(name)
+    assert.equal(new Set(list.map(g => g.name)).size, list.length)
+    assert.deepEqual(list.slice(0, friend.like.length), [...friend.like].sort((a, b) => (b.affinity ?? 0) - (a.affinity ?? 0)))
+    const excluded = new Set([...friend.like, ...friend.dislike].map(g => resolve(g).key))
+    const expected = new Map()
+    for (const [key, labels] of Object.entries(tags)) {
+      if (excluded.has(key) || friend.dislikeTags.some(t => labels.includes(t))) continue
+      const hits = new Set(labels.filter(t => friend.likeTags.includes(t)))
+      const title = catalog.get(key).name
+      if (hits.size >= 2) expected.set(title, Math.max(hits.size, expected.get(title) ?? 0))
+    }
+    const extra = list.slice(friend.like.length)
+    assert.equal(extra.length, expected.size)
+    for (const [i, gift] of extra.entries()) {
+      assert.equal(gift.affinity, expected.get(gift.name))
+      assert.ok(!i || extra[i - 1].affinity >= gift.affinity)
+      const item = resolve(gift)
+      assert.equal(item.name, gift.name)
+      assert.deepEqual(gift.matched, friend.likeTags.filter(t => tags[item.key].includes(t)))
+    }
+  }
+})
+
+test('重复词条只计一次，具名反感和仅命中一项的物品不进入推荐', () => {
+  const candidates = items.filter(i => i.kind === 'furniture').slice(0, 3)
+  const [a, b, c] = candidates
+  const friend = { like: [], dislike: [b], likeTags: ['绿色', '绿色', '竹制'], dislikeTags: [] }
+  const labels = { [a.key]: ['绿色', '绿色'], [b.key]: ['绿色', '竹制'], [c.key]: ['竹制', '绿色', '绿色'] }
+  assert.deepEqual(recommendGifts(friend, candidates, labels, resolve).map(g => [g.name, g.affinity]), [[c.name, 2]])
+})
 
 const resolve = indexGifts(items, 'seed.webp')
 test('偏爱和反感礼物都有对应卡片，重名时匹配编号', () => {

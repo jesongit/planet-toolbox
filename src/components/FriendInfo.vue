@@ -1,22 +1,26 @@
 <script lang="ts">
 import { items, type Item } from '../model'
-import { indexGifts, type Gift } from '../gifts'
+import { indexGifts, recommendGifts, type Recommendation } from '../gifts'
+import tags from '../../offline/data/gift-tags.json'
 import seedIcon from '../../offline/seed-50367.webp'
 
 const findGift = indexGifts(items, seedIcon)
 </script>
 <script setup lang="ts">
-import { ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { giftGuideSource } from '../../offline/lib/neighbor-gift-affinity'
 import RecipeSlots from './RecipeSlots.vue'
 import ItemIcon from './ItemIcon.vue'
 
-defineProps<{ friend: NonNullable<Item['friend']>; marks: Record<string, number> }>()
+const props = defineProps<{ friend: NonNullable<Item['friend']>; marks: Record<string, number> }>()
 const dialog = ref<HTMLDialogElement>()
 const selected = shallowRef<Item>()
-const gift = ref<Gift>()
-const groups = ['like', 'dislike'] as const
-function show(value: Gift) {
+const gift = ref<Recommendation>()
+const expanded = ref(false)
+const recommendations = computed(() => recommendGifts(props.friend, items, tags, findGift))
+const preview = 8
+const shown = computed(() => expanded.value ? recommendations.value : recommendations.value.slice(0, preview))
+function show(value: Recommendation) {
   gift.value = value
   selected.value = findGift(value)
   dialog.value?.showModal()
@@ -25,32 +29,31 @@ function show(value: Gift) {
 
 <template>
   <div class="friend-info">
-    <template v-if="friend.like.length || friend.dislike.length || friend.likeTags.length || friend.dislikeTags.length">
-      <template v-for="group in groups" :key="group">
-        <strong :class="group">{{ group === 'like' ? '偏爱' : '反感' }}礼物</strong>
-        <div class="gifts" :class="group">
-          <button v-for="entry in friend[group]" :key="entry.id" aria-haspopup="dialog" @click="show(entry)">
-            {{ entry.name }}<b v-if="'affinity' in entry && entry.affinity" :title="giftGuideSource" :aria-label="`好感 +${entry.affinity}`">+{{ entry.affinity }}</b>
-          </button>
-          <span v-if="!friend[group].length" class="unknown">暂无具名礼物</span>
-        </div>
-      </template>
-      <template v-if="friend.likeTags.length">
-        <strong class="like">偏爱词条</strong><span>{{ friend.likeTags.join('、') }}</span>
-      </template>
-      <template v-if="friend.dislikeTags.length">
-        <strong class="dislike">反感词条</strong><span>{{ friend.dislikeTags.join('、') }}</span>
-      </template>
+    <template v-if="recommendations.length">
+      <div class="heading">
+        <strong>推荐送礼</strong>
+        <button v-if="recommendations.length > preview" :aria-expanded="expanded" @click="expanded = !expanded">
+          {{ expanded ? '收起' : `查看全部 ${recommendations.length} 件` }}
+        </button>
+      </div>
+      <div class="gifts">
+        <button v-for="entry in shown" :key="entry.id" aria-haspopup="dialog" @click="show(entry)"
+          :class="{ favorite: !entry.matched }"
+          :title="entry.matched ? `按词条估算 · ${entry.matched.join('、')}` : entry.affinity ? `偏爱礼物 · ${giftGuideSource}` : '偏爱礼物'">
+          {{ entry.name }}<b v-if="entry.affinity" :aria-label="`好感 +${entry.affinity}`">+{{ entry.affinity }}</b>
+        </button>
+      </div>
     </template>
-    <span v-else class="unknown">暂无礼物偏好记录</span>
+    <span v-else class="unknown">暂无推荐礼物</span>
     <dialog ref="dialog" :aria-label="gift?.name" @close="selected = undefined" @click.self="dialog?.close()">
       <div class="detail">
         <div class="title">
           <ItemIcon v-if="selected" :item="selected" />
           <strong>{{ gift?.name }}</strong>
-          <b v-if="gift?.affinity">好感 +{{ gift.affinity }}</b>
+          <b v-if="gift?.affinity" :class="{ favorite: !gift.matched }">{{ gift.matched ? '预计好感' : '好感' }} +{{ gift.affinity }}</b>
           <button aria-label="关闭礼物卡片" @click="dialog?.close()">×</button>
         </div>
+        <p v-if="gift?.matched">命中词条　{{ gift.matched.join('、') }}</p>
         <template v-if="selected">
           <p v-for="line in selected.kind === 'cooking' ? selected.info.slice(0, 1) : selected.info" :key="line">{{ line }}</p>
           <RecipeSlots v-if="selected.kind === 'cooking'" :item="selected" :star="marks[selected.key]" />
@@ -62,12 +65,14 @@ function show(value: Gift) {
 </template>
 
 <style scoped>
-.friend-info { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 7px; margin: 0 9px 9px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.friend-info > strong { padding-top: 2px; }
-.like, b { color: var(--green-dark); --tint: var(--green-soft); }
-.dislike { color: var(--coral-ink); --tint: var(--coral-soft); }
+.friend-info { margin: 0 9px 9px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+.heading button { color: var(--blue-book); font-size: 12px; padding: 3px 5px; }
 .gifts { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-.gifts button { background: var(--tint); min-height: 24px; font-size: 12px; padding: 2px 8px; }
+.gifts button { color: var(--green-dark); background: var(--green-soft); min-height: 26px; font-size: 12px; padding: 2px 8px; max-width: 100%; }
+.title b { color: var(--green-dark); }
+.gifts button.favorite { background: var(--coral-soft); }
+.gifts button.favorite, .title b.favorite { color: var(--coral-ink); }
 .gifts button:hover { box-shadow: inset 0 0 0 1px currentColor; }
 b { margin-left: 4px; white-space: nowrap; }
 .unknown { color: var(--ink-2); grid-column: 1 / -1; }
