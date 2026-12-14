@@ -1,6 +1,41 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readDaily, addDaily, toggleDaily, presets } from '../src/daily.ts'
+import { readDaily, addDaily, toggleDaily, removeDaily, dailyTasks, presets } from '../src/daily.ts'
+
+test('删除自定义与预设仅清除该项，重启和换日不回填，加号同名恢复预设原位', () => {
+  const initial = addDaily(addDaily(readDaily(null, six), '整理仓库'), '散步')
+  const before = { ...initial, done: ['整理仓库', '提升厨艺', '散步', '星锚购买'] }
+  const hidden = toggleDaily(before, '提升厨艺', true)
+  assert.deepEqual(hidden.done, before.done)
+  const deleted = removeDaily(removeDaily(hidden, '提升厨艺'), '整理仓库')
+  const keep = name => !['提升厨艺', '整理仓库'].includes(name)
+  assert.deepEqual(dailyTasks(deleted), dailyTasks(before).filter(keep))
+  assert.deepEqual(deleted.visible, before.visible.filter(keep))
+  assert.deepEqual(deleted.done, ['散步', '星锚购买'])
+  assert.deepEqual(removeDaily(deleted, '提升厨艺'), deleted)
+  const raw = JSON.stringify(deleted)
+  assert.deepEqual(readDaily(raw, six), deleted)
+  assert.deepEqual(readDaily(raw, six + 86400000), { ...deleted, period: '2026-12-15', done: [] })
+  const restored = addDaily(readDaily(raw, six), ' 提升厨艺 ')
+  assert.deepEqual(dailyTasks(restored), ['散步', ...presets])
+  assert.ok(restored.visible.includes('提升厨艺'))
+  assert.deepEqual(restored.done, deleted.done)
+  assert.throws(() => addDaily(restored, '提升厨艺'))
+  assert.deepEqual(addDaily(restored, '整理仓库').custom, ['散步', '整理仓库'])
+})
+
+test('兼容旧版每日记录，移除名单损坏时拒绝写入，允许移除全部预设', () => {
+  const state = readDaily(null, six)
+  for (const removedPresets of [null, {}, [3], [' ']]) {
+    assert.throws(() => readDaily(JSON.stringify({ ...state, removedPresets }), six))
+  }
+  const empty = presets.reduce(removeDaily, state)
+  const persisted = readDaily(JSON.stringify({ ...empty, visible: state.visible, done: state.visible }), six)
+  assert.deepEqual(dailyTasks(persisted), [])
+  assert.deepEqual(persisted.visible, [])
+  assert.deepEqual(persisted.done, [])
+  assert.deepEqual(dailyTasks(addDaily(persisted, '提升厨艺')), ['提升厨艺'])
+})
 
 const six = Date.parse('2026-12-14T06:00:00+08:00')
 test('每日展示选择独立于完成状态，换日只重置完成记录', () => {
