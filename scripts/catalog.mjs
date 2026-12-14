@@ -148,7 +148,17 @@ for (const { kind, id, key, max, info } of rows) {
   if (kind === 'furniture' && furnitureAliases[key] && furnitureAliases[key] !== key &&
     info.every(line => ['家具与装饰', '家具与装饰 · 家具', '家具'].includes(line))) categoryAliases.push(key)
 }
-writeFileSync(join(output, 'journal.json'), JSON.stringify({ limits, furnitureAliases, categoryAliases }))
+// 分享码里的拾光收藏使用果实、花材或采集物 ID，本机植物沿用植株键。
+const codexAliases = {}
+for (const kind of ['crops', 'flowers', 'other']) {
+  for (const { id, codexId } of extras[kind]) {
+    if (!limits[kind][id]) continue
+    const alias = codexId ?? id
+    if (Object.hasOwn(codexAliases, alias)) throw Error(`重复的拾光收藏编号 ${alias}`)
+    codexAliases[alias] = `${kind}:${id}`
+  }
+}
+writeFileSync(join(output, 'journal.json'), JSON.stringify({ limits, furnitureAliases, categoryAliases, codexAliases }))
 // 识别按原顺序保留所有候选，不能按名称去重。
 // 「竹子」等材料和植物同名，保留分区以便按截图所属图鉴区分。
 writeFileSync(join(output, 'recognition.json'), JSON.stringify(rows.map(({ key, name, section }) =>

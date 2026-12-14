@@ -40,12 +40,12 @@ import { update, checkUpdate, installUpdate, toggleAutomatic } from '../updates'
 import changelog from '../../CHANGELOG.md?raw'
 import cookingLicense from '../../offline/maapetit/v0.2.6-beta.3/LICENSE?raw'
 const mib = (bytes: number) => (bytes / 1048576).toFixed(1) + ' MiB'
-import type { Marks } from '../backup'
+import type { Marks, ShareRestore } from '../backup'
 import { scopes } from '../catalog-core'
 import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
 
-defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: (marks: Marks, silent?: boolean) => Promise<boolean>; warning: string; native: boolean; pinned: boolean; busy: boolean; night: boolean; status: string; refreshing: boolean }>()
+defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: ShareRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; night: boolean; status: string; refreshing: boolean }>()
 const showVersion = ref(false)
 const prefs = defineModel<Preferences>({ required: true })
 const opacity = defineModel<number>('opacity', { required: true })
@@ -104,7 +104,7 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
     <h2>导入导出</h2>
     <div class="group">
       <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
-      <BackupPanel :marks="marks" :restore="restore" />
+      <BackupPanel :marks="marks" :restore="restore" :personal="personal" :visible="visible" />
     </div>
     <template v-if="native">
       <h2>版本与更新</h2>

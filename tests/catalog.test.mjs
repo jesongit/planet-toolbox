@@ -43,7 +43,7 @@ test('备选食材、成品 ID 和别名均能查到菜谱，礼物反查区分�
   assert.match(search('不喜欢 果蔬沙拉').find(x => x.name === '萨飞里').info[0], /^不喜欢/)
 })
 
-test('网页可识别的四类手账往返，菜谱键使用配方 ID', async () => {
+test('网页可识别的八类手账往返，菜谱键使用配方 ID', async () => {
   const marks = Object.fromEntries(items.filter(x => x.max).map(x => [x.key, x.max]))
   let uploaded
   const code = await exportCode(marks, async (cmd, { token }) => {
@@ -55,7 +55,7 @@ test('网页可识别的四类手账往返，菜谱键使用配方 ID', async ()
   const web = await decodeBackup(uploaded)
   assert.equal(web.version, JOURNAL_VERSION)
   assert.equal(web.cookingStars['2110024'], 4)
-  assert.equal(web.creatureStars['41001'], 3)
+  assert.equal(web.creatureStars['41001'], 4)
   const ref = '@' + 'abc0'.repeat(8)
   const calls = []
   const preview = await readMarks(` ${code} `, async (cmd, { value }) => {
@@ -66,15 +66,14 @@ test('网页可识别的四类手账往返，菜谱键使用配方 ID', async ()
   assert.deepEqual(calls, [code, ref])
   assert.equal(web.collected.achievements, undefined)
   assert.equal(web.collected.other, undefined)
-  assert.equal(shareCount({ 'other:30109': 1 }), 0)
   assert.equal(web.collected.crops, undefined)
-  assert.equal(web.collected.flowers, undefined)
-  const shared = Object.fromEntries(Object.entries(marks)
-    .filter(([key]) => /^(creatures|furniture|cooking|appearance):/.test(key))
-    .map(([key, level]) => [key, key.startsWith('creatures:') ? Math.min(3, level) : level]))
-  assert.equal(shareCount(marks), Object.keys(shared).length)
+  assert.deepEqual(web.scope, ['creatures', 'cooking', 'furniture', 'appearance', 'achievement-tiers', 'crop-variants', 'flowers', 'gathering'])
+  assert.deepEqual(web.mergeOnly, ['crop-variants', 'flowers', 'gathering'])
+  assert.deepEqual(web.collected['achievement-tiers'].slice(0, 5), ['100-1', '100-2', '100-3', '100-4', '100-5'])
+  assert.equal(shareCount(marks), Object.keys(marks).length)
   assert.equal(shareCount({ 'achievements:1': 1 }), 0)
-  assert.deepEqual(preview, {incoming: shared, skipped: 0})
+  assert.equal(preview.skipped, 0)
+  assert.deepEqual(preview.incoming, marks)
 })
 
 test('导入旧手账只合并支持的条目并保留较高星级', async () => {

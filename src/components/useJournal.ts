@@ -105,15 +105,15 @@ export function useJournal(notify: (message: string) => void) {
     return true
   }
 
-  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture'): Promise<boolean> {
+  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'share-code'): Promise<boolean> {
     if (!loaded) return false
     const base = marks.value
     const snapshot = { ...next }
-    // Bulk imports cannot clear local radiance. Only manual capture can add it in bulk.
+    // 批量写入保护本机焕彩。仅手动识别和用户确认的分享码可新增焕彩。
     for (const [key, value] of Object.entries(base)) {
       if (value === 4 && key.startsWith('creatures:')) snapshot[key] = 4
     }
-    if (source !== 'manual-capture' && Object.entries(snapshot).some(([key, value]) =>
+    if (source !== 'manual-capture' && source !== 'share-code' && Object.entries(snapshot).some(([key, value]) =>
       value === 4 && key.startsWith('creatures:') && base[key] !== 4)) return false
     if (!await persist(() => {
       // A manual edit may have completed between recognition/preview and this queued write.

@@ -40,37 +40,46 @@ test('本机焕彩按 4 保存，重开保留其他进度、固定和最近，�
   }
 })
 
-test('v5 分享码按三星导出生物焕彩，菜肴四星独立，导回不授予焕彩', async () => {
+test('v6 分享码往返焕彩和菜肴四星，显式分享码来源可写入焕彩', async () => {
   let token
   await exportCode(local, async (_, payload) => { token = payload.token; return 'ABC123' })
   const web = await decodeBackup(token)
-  assert.equal(web.version, 5)
-  assert.deepEqual(web.creatureStars, { 41001: 3, 41002: 3, 41003: 2 })
+  assert.equal(web.version, 6)
+  assert.deepEqual(web.creatureStars, { 41001: 4, 41002: 4, 41003: 2 })
   assert.equal(web.cookingStars['2110024'], 4)
   const { incoming } = await readMarks('ABC123', async () => token)
-  assert.deepEqual(incoming, { ...local, [fish.key]: 3, 'creatures:41002': 3 })
+  assert.deepEqual(incoming, local)
   assert.deepEqual(importMarks(local, incoming), { next: local, removed: 0, lowered: 0 })
   assert.deepEqual(mergeMarks(local, incoming), local)
   assert.equal(local[fish.key], 4)
-  const forged = await encodeBackup({ ...web, creatureStars: { 41001: 4 } })
+  const forged = await encodeBackup({ ...web, version: 5 })
   await assert.rejects(readMarks('ABC123', async () => forged), /无效/)
-  assert.throws(() => importMarks({}, radiant))
-  assert.throws(() => mergeMarks({}, radiant))
+  assert.deepEqual(importMarks({}, radiant).next, radiant)
+  assert.deepEqual(mergeMarks({ [fish.key]: 3 }, radiant), radiant)
+  storage.clear()
+  const state = useJournal(() => {})
+  assert.equal(await state.ready, true)
+  assert.equal(await state.restore(incoming, true), false)
+  assert.equal(await state.restore(incoming, true, undefined, 'share-code'), true)
+  assert.equal(await state.restore({ [fish.key]: 2 }, true, undefined, 'share-code'), true)
+  assert.deepEqual(state.marks.value, radiant)
 })
 
 test('替换预览排除已有焕彩，缺项、低星、仅包含焕彩对应的三星时均保留本机焕彩', () => {
   const incoming = { [fish.key]: 1, 'creatures:41003': 1 }
-  assert.deepEqual(importMarks(local, incoming), { next: { ...radiant, 'creatures:41003': 1 }, removed: 1, lowered: 1 })
+  assert.deepEqual(importMarks(local, incoming), { next: { ...local, 'creatures:41003': 1 }, removed: 0, lowered: 1 })
   assert.deepEqual(importMarks(radiant, { [fish.key]: 3 }), { next: radiant, removed: 0, lowered: 0 })
   assert.deepEqual(mergeMarks(local, incoming), local)
 })
 
-test('作物、花卉和其他植物仅保存在本机，网页导入替换保留原标记', async () => {
+test('作物、花卉和采集以仅合并模式导出，未涉及这些分组时保留原标记', async () => {
   const plants = Object.fromEntries(journalEntries().filter(x => ['crops', 'flowers', 'other'].includes(x.kind) && x.max === 1).map(x => [x.key, 1]))
   assert.ok(Object.keys(plants).length > 0)
-  assert.equal(shareCount(plants), 0)
+  assert.equal(shareCount(plants), Object.keys(plants).length)
   await exportCode({ ...plants, ...radiant }, async (_, { token }) => {
-    assert.deepEqual(Object.keys((await decodeBackup(token)).collected), ['creatures'])
+    const backup = await decodeBackup(token)
+    assert.deepEqual(backup.mergeOnly, ['crop-variants', 'flowers', 'gathering'])
+    assert.deepEqual(Object.keys(backup.collected), ['creatures', ...backup.mergeOnly])
     return 'ABC123'
   })
   assert.deepEqual(importMarks(plants, { [fish.key]: 3 }).next, { ...plants, [fish.key]: 3 })
