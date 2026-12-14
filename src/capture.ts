@@ -284,7 +284,22 @@ const recordMask = normalize(recordTitle.slice()), promotionMask = normalize(sta
 // The exclamation mark leaves a gap before 星级提升. Verify both gold text runs independently.
 function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, items: Entry[], stride = W, offset = 0, onTitle?: () => void): Scan | undefined {
   const strip = { x: 1970, y: 140, w: 480, h: 1100 }
-  const headings = boxes(gray, strip, false, 194, 12, stride, offset).filter(b => b.w >= 109 && b.w <= 144 && b.h >= 28 && b.h <= 37)
+  const regions = boxes(gray, strip, false, 194, 12, stride, offset)
+  const isHeading = (b: Box) => b.w >= 109 && b.w <= 144 && b.h >= 28 && b.h <= 37
+  const headings = regions.filter(isHeading)
+  // Wide wings can join the title across the character gap. Re-segment only
+  // the affected rows at the text column, retaining the original moving banners.
+  const textLeft = 2044
+  const joined = regions.filter(b => b.x < textLeft && b.x + b.w >= textLeft + 109 && b.w > 144 && b.h >= 28)
+  if (joined.length) {
+    const column = { ...strip, x: textLeft, w: strip.x + strip.w - textLeft }
+    for (const b of boxes(gray, column, false, 194, 12, stride, offset)) {
+      if (isHeading(b) && b.x > textLeft && b.x <= textLeft + 10 &&
+        joined.some(r => r.y <= b.y && b.y+b.h <= r.y+r.h && b.x+b.w <= r.x+r.w) &&
+        !headings.some(h => h.x === b.x && h.y === b.y)) headings.push(b)
+    }
+    headings.sort((a, b) => a.y - b.y || a.x - b.x)
+  }
   function matchesTitle(box: Box, mask: Float32Array) {
     let yellow = 0
     for (let y = box.y; y < box.y+box.h; y += 2) for (let x = box.x; x < box.x+box.w; x += 2) {

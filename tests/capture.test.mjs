@@ -257,6 +257,16 @@ function crop(frame) {
   return packet
 }
 
+test('纱钩蛾翅膀与解锁标题相连时仍识别一星，星标缺失不录入', () => {
+  const { frame, rgba, drawStar } = banner(undefined, '纱钩蛾')
+  for (let y = 400; y < 518; y++) rgba.fill(75, (y*2560+1970)*4, (y*2560+2040)*4)
+  assert.equal(inspectUnlock(crop(frame), templates, items), 'unresolved')
+  drawStar(0)
+  const expected = { kind: 'creatures', hits: [{ name: '纱钩蛾', key: 'creatures:44078', value: 1 }] }
+  assert.deepEqual(inspectUnlock(crop(frame), templates, items), expected)
+  assert.deepEqual(recognize(frame, templates, items), expected)
+})
+
 test('无星标植物弹窗按唯一正式条目解锁，保留原植株键，拒绝升星和跨类重名', () => {
   for (const name of ['瘦小水稻', '白百合', '银杏树', '香菇']) {
     const item = items.find(i => i.name === name)
