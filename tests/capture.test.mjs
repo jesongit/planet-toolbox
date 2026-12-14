@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { decodeTemplates, mergeScan, recognize, recognizeUnlock } from '../src/capture.ts'
 import { items } from '../src/model.ts'
 import { recordTitle, starTitle } from '../src/starTitle.ts'
@@ -19,6 +20,16 @@ test('单字模板可完整拼回全部名称，含窄标点、字母和数字',
     assert.ok(Math.abs(pixels.reduce((sum, x) => sum + x*x, 0) - 1) < 1e-5)
   }
   assert.throws(() => decodeTemplates(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength - 1)), /不完整/)
+})
+
+test('按需合成复用同一向量，全部名称、顺序和 Float32 像素与原始整表解码一致', () => {
+  const digest = createHash('sha256')
+  for (const list of templates.words.values()) for (const pattern of list) {
+    const pixels = pattern.pixels
+    assert.equal(pattern.pixels, pixels)
+    digest.update(pattern.name).update(pixels)
+  }
+  assert.equal(digest.digest('hex'), 'a49fcc1cdc23c4a28c8e8ca618c38f75fe435afabddb21c76e4732806e6c819b')
 })
 
 test('截图导入只增加进度，重复截图不计新增，不降低星级', () => {

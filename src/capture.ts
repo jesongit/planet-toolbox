@@ -12,7 +12,10 @@ const W = 2560, H = 1440
 
 function normalize(a: Float32Array) {
   let sum = 0, square = 0
-  for (const v of a) { sum += v; square += v * v }
+  for (let i = 0; i < a.length; i++) { const v = a[i]; sum += v; square += v * v }
+  return center(a, sum, square)
+}
+function center(a: Float32Array, sum: number, square: number) {
   const mean = sum / a.length, scale = 1 / Math.sqrt(Math.max(1, square - sum * mean))
   for (let i = 0; i < a.length; i++) a[i] = (a[i] - mean) * scale
   return a
@@ -46,18 +49,27 @@ function compose(chars: string[], glyphs: Map<string, Glyph>) {
   if (right < left) throw Error('图鉴模板为空')
   // Same half-pixel bilinear sampling as the original offline whole-name resize.
   const width = chars.length * 24, out = new Float32Array(width * 24)
+  let sum = 0, square = 0
+  const columns = new Uint16Array(width), weights = new Float64Array(width)
+  for (let i = 0; i < width; i++) {
+    const x = Math.max(left, Math.min(right, left + (i+.5)*(right-left+1)/width - .5))
+    columns[i] = Math.floor(x)
+    weights[i] = x - columns[i]
+  }
   for (let j = 0; j < 24; j++) {
     const y = Math.max(top, Math.min(bottom, top + (j+.5)*(bottom-top+1)/24 - .5))
-    const dy = y - Math.floor(y)
+    const dy = y - Math.floor(y), row = Math.floor(y)*stride
     for (let i = 0; i < width; i++) {
-      const x = Math.max(left, Math.min(right, left + (i+.5)*(right-left+1)/width - .5))
-      const dx = x - Math.floor(x), p = Math.floor(y)*stride + Math.floor(x)
+      const dx = weights[i], p = row + columns[i]
       const a = image[p]*(1-dx) + image[p+1]*dx
       const b = image[p+stride]*(1-dx) + image[p+stride+1]*dx
-      out[j*width+i] = Math.round(a*(1-dy) + b*dy)
+      const value = Math.round(a*(1-dy) + b*dy)
+      out[j*width+i] = value
+      sum += value
+      square += value*value
     }
   }
-  return normalize(out)
+  return center(out, sum, square)
 }
 
 export function decodeTemplates(data: ArrayBuffer) {
@@ -72,10 +84,13 @@ export function decodeTemplates(data: ArrayBuffer) {
   if (offset + 33 * 51 + 96 * 24 + 24 * 24 !== data.byteLength) throw Error('图鉴模板不完整')
   const words = new Map<number, Pattern[]>()
   for (const name of names) {
-    const chars = Array.from(name), n = chars.length
+    const n = Array.from(name).length
     if (n > 10) continue
     if (!words.has(n)) words.set(n, [])
-    words.get(n)!.push({ name, pixels: compose(chars, glyphs) })
+    // Page titles touch only their own pixels. Name matching still compares every
+    // candidate of the observed length, including runners-up in other categories.
+    let pixels: Float32Array | undefined
+    words.get(n)!.push({ name, get pixels() { return pixels ??= compose(Array.from(name), glyphs) } })
   }
   function readMask(size: number) {
     const values = new Uint8Array(data, offset, size)
@@ -89,28 +104,9 @@ type Templates = ReturnType<typeof decodeTemplates>
 function frame(buffer: ArrayBuffer) {
   const header = new DataView(buffer), width = header.getUint32(0, true), height = header.getUint32(4, true)
   if (width < 800 || height < 450 || buffer.byteLength !== 8 + width * height * 4) throw Error('请放大游戏窗口后重试')
-  const rgba = new Uint8Array(buffer, 8), gray = new Uint8Array(W * H), gold = new Int16Array(W * H)
-  // Preserve aspect ratio. Extra margins are excluded on wider/taller windows.
-  const scale = Math.min(width / W, height / H)
-  const source = new Uint8Array(width * height)
-  const color = new Int16Array(width * height)
-  for (let i = 0; i < source.length; i++) {
-    const r = rgba[4*i], g = rgba[4*i+1], b = rgba[4*i+2]
-    source[i] = (77 * r + 150 * g + 29 * b) >> 8
-    color[i] = Math.min(r, g) - b
-  }
-  if (width === W && height === H) return { gray: source, gold: color }
-  for (let y = 0, i = 0; y < H; y++) {
-    const sy = Math.max(0, Math.min(height - 1.001, (y + .5 - H / 2) * scale + height / 2 - .5))
-    const v = sy % 1, row = Math.floor(sy) * width
-    for (let x = 0; x < W; x++, i++) {
-      const sx = Math.max(0, Math.min(width - 1.001, (x + .5 - W / 2) * scale + width / 2 - .5))
-      const u = sx % 1, k = row + Math.floor(sx)
-      gray[i] = (source[k] * (1-u) + source[k+1] * u) * (1-v) + (source[k+width] * (1-u) + source[k+width+1] * u) * v
-      gold[i] = color[k + (u >= .5 ? 1 : 0) + (v >= .5 ? width : 0)]
-    }
-  }
-  return { gray, gold }
+  const area = { x: 0, y: 0, w: W, h: H }
+  const source = { x: 0, y: 0, w: width, h: height }
+  return sampleFrame(new Uint8Array(buffer, 8), width, height, source, area)!
 }
 
 // Merge horizontal ink runs separated by small character gaps, then adjacent rows.
@@ -275,11 +271,10 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
 // Keep the full client's pixel centres even though the native buffer contains only the banner.
 // The scan is synchronous and never returns the scratch planes. Reuse them across polling ticks.
 const unlockArea = { x: 1940, y: 110, w: 620, h: 1290 }
-function unlockScratch() {
-  const { w, h } = unlockArea
+function planes({ w, h }: Box) {
   return { gray: new Uint8Array(w*h), gold: new Int16Array(w*h), columns: new Int32Array(w), weights: new Float64Array(w) }
 }
-let scratch: ReturnType<typeof unlockScratch> | undefined
+let scratch: ReturnType<typeof planes> | undefined
 function luma(p: Uint8Array, k: number) {
   return (77*p[k] + 150*p[k+1] + 29*p[k+2]) >> 8
 }
@@ -292,7 +287,18 @@ export function recognizeUnlock(buffer: ArrayBuffer, templates: Templates, items
   const cw = header.getUint32(16, true), ch = header.getUint32(20, true)
   if (width < 800 || height < 450 || width*height > 33_554_432 || left+cw > width || top+ch > height ||
       !cw || !ch || buffer.byteLength !== 24 + cw*ch*4) return
-  const { x, y, w, h } = unlockArea
+  const source = { x: left, y: top, w: cw, h: ch }
+  const pixels = sampleFrame(new Uint8Array(buffer, 24), width, height, source, unlockArea, scratch ??= planes(unlockArea))
+  if (!pixels) return
+  const { x, y, w } = unlockArea
+  return unlockScan(pixels.gray, pixels.gold, templates, items, w, y*w+x)
+}
+
+// Read bilinear luma and nearest gold directly from RGBA. Only the target planes
+// and one row of interpolation coordinates are allocated, even for a 4K source.
+function sampleFrame(rgba: Uint8Array, width: number, height: number, source: Box, area: Box, target = planes(area)) {
+  const { x, y, w, h } = area
+  const { x: left, y: top, w: cw, h: ch } = source
   const scale = Math.min(width/W, height/H)
   const sx = (i: number) => Math.max(0, Math.min(width - 1.001, (i + .5 - W/2) * scale + width/2 - .5))
   const sy = (i: number) => Math.max(0, Math.min(height - 1.001, (i + .5 - H/2) * scale + height/2 - .5))
@@ -302,8 +308,7 @@ export function recognizeUnlock(buffer: ArrayBuffer, templates: Templates, items
     if (left > x || top > y || left+cw < x+w || top+ch < y+h) return
   } else if (left > Math.floor(sx(x)) || top > Math.floor(sy(y)) ||
       left+cw < Math.floor(sx(x+w-1))+2 || top+ch < Math.floor(sy(y+h-1))+2) return
-  const { gray, gold, columns, weights } = scratch ??= unlockScratch()
-  const rgba = new Uint8Array(buffer, 24), pitch = cw*4
+  const { gray, gold, columns, weights } = target, pitch = cw*4
   if (direct) {
     for (let j = 0, i = 0; j < h; j++) {
       let k = (y+j-top)*pitch + (x-left)*4
@@ -329,7 +334,7 @@ export function recognizeUnlock(buffer: ArrayBuffer, templates: Templates, items
       }
     }
   }
-  return unlockScan(gray, gold, templates, items, w, y*w+x)
+  return target
 }
 
 export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entry[], recipes?: ReturnType<typeof decodeCooking>): Scan {
