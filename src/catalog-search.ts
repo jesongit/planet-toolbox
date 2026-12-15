@@ -1,5 +1,5 @@
 import pinyin from 'tiny-pinyin'
-import { inScope, type Item, type Scope } from './catalog-core.ts'
+import { type Item } from './catalog-core.ts'
 
 export type Entry = Item & { initials: string; spelling: string; words: string; dislikes?: string }
 // tiny-pinyin 默认将「茄」读作 jiā，食材和菜名使用 qié。
@@ -30,15 +30,14 @@ export function indexMarket(rows: Item[]) {
     return { ...item, words, initials: parts.map(s => s[0]).join('').toLowerCase(), spelling: parts.join('').toLowerCase() }
   })
 }
-export function search(query: string, scope: Scope, market: Entry[], entries: Entry[] = []): Item[] {
+export function search(query: string, market: Entry[], entries: Entry[] = []): Item[] {
   const text = query.normalize('NFKC').toLowerCase().trim()
-  const pool = scope === 'market' ? market : scope === 'all' && market.length ? entries.concat(market) : entries
-  if (!text) return pool.filter(item => inScope(item, scope))
+  const pool = market.length ? entries.concat(market) : entries
+  if (!text) return pool.slice()
   const terms = text.split(/\s+/)
   const ranked: { item: Item; rank: number }[] = []
   const negative = /不喜欢|反感/.test(text)
   for (const item of pool) {
-    if (!inScope(item, scope)) continue
     let rank = 0
     for (const term of terms) {
       const points = score(item, term, negative)

@@ -37,16 +37,16 @@ test('生物三星已满星，焕彩按四星保留，菜肴仍须四星', async
   assert.ok(!isPartial(items.find(item => item.kind === 'crops' && item.max), 0))
 })
 
-test('独立市场目录保留每项图标和价格，专搜与完整搜索结果相同', () => {
+test('独立市场目录保留每项图标和价格，报价参与全局搜索', () => {
   for (const [section, entries] of Object.entries(directory)) {
     for (const [id, product] of Object.entries(entries)) assert.deepEqual(marketItem(section, id), product)
     assert.equal(marketItem(section, '__proto__'), undefined)
   }
   const offers = indexMarket([{ kind: 'market', section: 'crops', name: '茄子', info: ['菜价 12'], extra: '77553', id: '1', key: 'market:crops:1:a' }])
   for (const term of ['茄子', 'qiezi', 'qz', '77553', '菜市 12']) {
-    const hits = searchMarket(term, 'market', offers)
+    const hits = searchMarket(term, offers)
     assert.equal(hits.length, 1)
-    assert.deepEqual(hits, search(term, 'market', offers))
+    assert.deepEqual(hits, search(term, offers).filter(row => row.kind === 'market'))
   }
 })
 

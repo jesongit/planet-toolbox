@@ -99,17 +99,16 @@ test('首次异步加载市场期间收起到托盘，目录返回后不发请�
   assert.equal(s.calls.length, 0)
 })
 
-test('真实速查中本地范围不触发行情，全局搜索、市场范围及市场固定项恢复按需刷新', async t => {
+test('全局搜索、市场页及市场固定项按需刷新，隐藏的最近记录不触发空搜索刷新', async t => {
   const { useBrowse } = await import('../src/components/useBrowse.ts')
   const fixed = ref([]), recent = ref(['market:crops:7'])
   const s = mount(t, null, visible => useBrowse({ fixed, recent }, () => 0,
     { startup: 'life', showRecent: false, minutes: 5 }, visible))
-  const { query, changeScope, navigate } = s.market
+  const { query, navigate } = s.market
   s.query.resolve(true)
-  query.value = '小麦'
   await settle()
   assert.equal(s.calls.length, 0)
-  changeScope('all')
+  query.value = '小麦'
   await settle()
   assert.equal(s.calls.length, 3)
   query.value = ''
@@ -123,7 +122,42 @@ test('真实速查中本地范围不触发行情，全局搜索、市场范围�
   await settle()
   t.mock.timers.tick(600000)
   assert.equal(s.calls.length, 6)
-  changeScope('market')
+  navigate('market')
   await settle()
   assert.equal(s.calls.length, 9)
+})
+
+
+test('Tab 循环主页面，Shift+Tab 仅在图鉴循环子页，星屿页也可全局搜索', async t => {
+  const { useBrowse, pages, books } = await import('../src/components/useBrowse.ts')
+  const fixed = ref([]), recent = ref([])
+  const s = mount(t, null, visible => useBrowse({ fixed, recent }, () => 0, { showRecent: true, minutes: 5 }, visible))
+  const b = s.market
+  b.cycleBook()
+  assert.equal(b.tab.value, 'daily')
+  assert.equal(b.book.value, 'creatures')
+  for (const page of [...Object.keys(pages).slice(1), 'daily']) {
+    b.cyclePage()
+    assert.equal(b.tab.value, page)
+  }
+  b.navigate('atlas')
+  for (const book of [...Object.keys(books).slice(1), 'creatures']) {
+    b.cycleBook()
+    assert.equal(b.tab.value, 'atlas')
+    assert.equal(b.book.value, book)
+  }
+  b.navigate('atlas', 'islands')
+  b.query.value = '鱼'
+  assert.equal(b.tab.value, 'quick')
+  await import('../src/model.ts')
+  await settle()
+  const hits = b.rows.value
+  assert.ok(hits.length > 3)
+  fixed.value = [hits[1].key, hits[2].key]
+  recent.value = ['missing:key', hits[3].key, hits[2].key]
+  assert.deepEqual(b.rows.value.slice(0, 4).map(x => x.key), [hits[3].key, hits[2].key, hits[1].key, hits[0].key])
+  assert.equal(b.rows.value.length, hits.length)
+  b.cyclePage()
+  assert.equal(b.tab.value, 'daily')
+  assert.equal(b.query.value, '')
 })

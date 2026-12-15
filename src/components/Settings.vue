@@ -41,7 +41,6 @@ import changelog from '../../CHANGELOG.md?raw'
 import cookingLicense from '../../offline/maapetit/v0.2.6-beta.3/LICENSE?raw'
 const mib = (bytes: number) => (bytes / 1048576).toFixed(1) + ' MiB'
 import type { Marks, ShareRestore } from '../backup'
-import { scopes } from '../catalog-core'
 import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
 
@@ -89,9 +88,6 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
     </div>
     <h2>速查</h2>
     <div class="group">
-      <label class="pref">启动搜索范围<select v-model="prefs.startup" aria-label="启动搜索范围">
-        <option v-for="(name,id) in scopes" :key="id" :value="id">{{ name }}</option>
-      </select></label>
       <div class="pref">显示最近查看<button role="switch" aria-label="显示最近查看" :aria-checked="prefs.showRecent" @click="prefs.showRecent = !prefs.showRecent" /></div>
     </div>
     <h2>市场</h2>

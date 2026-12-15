@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { findIslands, islands, unknownZone, zones } from './islands.ts'
+import { mappedIslands, islands, unknownZone, zones } from './islands.ts'
 
-const props = defineProps<{ explore: boolean; query: string }>()
+const props = defineProps<{ explore: boolean; resultId?: string; showSeeds?: boolean }>()
 const images = import.meta.glob<string>('../offline/islands/*.webp', { eager: true, query: '?url', import: 'default' })
 const image = (hash: string) => images[`../offline/islands/${hash}.webp`]
 const panel = ref<HTMLElement>()
@@ -25,7 +25,10 @@ const placement: Record<number, string> = {
 }
 const kinds = [...new Set(islands.map(i => i.kind).filter(Boolean))]
 const regions = [...new Set(islands.map(i => i.region))]
-const matches = computed(() => findIslands(props.query, props.explore))
+const matches = computed(() => {
+  if (props.resultId) return islands.filter(i => String(i.id) === props.resultId)
+  return props.explore ? mappedIslands : islands
+})
 const available = computed(() => zones.filter(z => matches.value.some(i => i.area === z.name)))
 const zone = computed(() => available.value.find(z => z.name === area.value) ?? available.value[0])
 const results = computed(() => matches.value.filter(i => props.explore
@@ -54,14 +57,14 @@ const cards = computed(() => {
   })
 })
 watch(() => props.explore, () => { area.value = ''; kind.value = '' })
-watch([area, kind, () => props.query, () => props.explore], () => {
+watch([area, kind, () => props.explore], () => {
   selected.value = 0
   if (panel.value) panel.value.scrollTop = 0
 })
 </script>
 
 <template>
-  <section ref="panel" class="results islands" :class="{ exploring: explore }" :aria-label="explore ? '星海探索' : '星屿图鉴'">
+  <section ref="panel" class="islands" :class="{ results: !resultId, inline: resultId, exploring: explore }" :aria-label="explore ? '星海探索' : '星屿图鉴'">
     <template v-if="explore && zone">
       <div class="zones" role="group" aria-label="地图星域">
         <button v-for="z in zones" :key="z.name" :aria-pressed="zone.name === z.name" :disabled="!available.includes(z)" @click="area = z.name">{{ z.name }}</button>
@@ -83,7 +86,7 @@ watch([area, kind, () => props.query, () => props.explore], () => {
         </button>
       </div>
     </template>
-    <div v-else-if="!explore" class="tools">
+    <div v-else-if="!explore && !resultId" class="tools">
       <select v-model="area" aria-label="区域或星域">
         <option value="">全部区域</option>
         <optgroup label="区域"><option v-for="r in regions" :key="r">{{ r }}</option></optgroup>
@@ -103,6 +106,7 @@ watch([area, kind, () => props.query, () => props.explore], () => {
             <strong>{{ i.name }}</strong>
             <small>{{ i.area }} · {{ i.region }}</small>
           </div>
+          <slot v-if="resultId" />
           <form v-if="explore" method="dialog"><button autofocus aria-label="关闭">×</button></form>
         </div>
         <div class="meta">
@@ -121,7 +125,7 @@ watch([area, kind, () => props.query, () => props.explore], () => {
             </span>
           </div>
         </div>
-        <details v-if="i.otherSeeds.length" class="group relatedSeeds" :open="query.includes('种子')">
+        <details v-if="i.otherSeeds.length" class="group relatedSeeds" :open="showSeeds">
           <summary>花卉与灌木关联种子 · {{ i.otherSeeds.length }} 种</summary>
           <div class="label"><small>园艺关联，未确认本岛掉落</small></div>
           <div class="resources">
@@ -138,6 +142,7 @@ watch([area, kind, () => props.query, () => props.explore], () => {
 
 <style scoped>
 .islands { font-size: 13px; }
+.inline article { background: none; border: 0; margin: 0; }
 .islands.exploring { display: block; }
 .islands > :is(.tools, .hint), .island-cards > .hint { grid-column: 1 / -1; }
 .tools select { flex: 1; width: 0; text-overflow: ellipsis; }

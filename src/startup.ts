@@ -20,7 +20,8 @@ export const backgroundKeys = [
 ]
 export const foregroundKeys = [
   ['Alt + Q', '收起工具箱到托盘'],
-  ['Tab / Shift + Tab', '双向切换搜索范围'],
+  ['Tab', '切换主页面'],
+  ['Shift + Tab', '在图鉴内切换子页签'],
   ['Ctrl + K', '选中搜索词'],
   ['↑ / ↓', '选择上一项或下一项'],
   ['Esc', '清空搜索，搜索为空时收起'],

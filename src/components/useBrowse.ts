@@ -1,5 +1,5 @@
 import { computed, ref, watch, type Ref } from 'vue'
-import { displayKey, groupOffers, quickCards, inScope, pinsFirst, scopeOrder, type Scope, type Item } from '../catalog-core.ts'
+import { displayKey, groupOffers, quickCards, pinsFirst, type Item } from '../catalog-core.ts'
 import type { Preferences } from '../preferences.ts'
 import { useMarket } from '../market.ts'
 import { useOfflineData } from './useOfflineData.ts'
@@ -23,7 +23,6 @@ export function labelOf(item: Item) {
 export function useBrowse(journal: { fixed: { value: string[] }; recent: { value: string[] } }, valueOf: (item: Item) => number, prefs: Preferences, visible: Ref<boolean>) {
   const { fixed, recent } = journal
   const query = ref('')
-  const scope = ref<Scope>(prefs.startup)
   const tab = ref<keyof typeof pages | 'quick'>('daily')
   const book = ref<keyof typeof books>('creatures')
   const islandView = computed(() => tab.value === 'explore' || (tab.value === 'atlas' && book.value === 'islands'))
@@ -36,33 +35,27 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   const filter = ref<keyof typeof filters>('all')
   const quick = computed(() => tab.value === 'quick' && !query.value.trim())
   const shortcutKeys = computed(() => [...new Set([...fixed.value, ...(prefs.showRecent ? recent.value : [])])])
-  const demand = computed(() => tab.value === 'market' || (tab.value === 'quick' && (scope.value === 'market' ||
-    (scope.value === 'all' && (!quick.value || shortcutKeys.value.some(key => key.startsWith('market:')))))))
+  const demand = computed(() => tab.value === 'market' || (tab.value === 'quick' &&
+    (!quick.value || shortcutKeys.value.some(key => key.startsWith('market:')))))
   const { rows: listings, busy: refreshing, status, refresh } = useMarket(prefs, demand, visible)
-  // 空搜索只在有固定或最近记录时解析本地键。市场专搜可独立使用拼音索引。
-  const needsCatalog = computed(() => (tab.value === 'atlas' && !islandView.value) || (tab.value === 'quick' &&
-    (quick.value ? shortcutKeys.value.length > 0 : scope.value !== 'market')))
+  const needsCatalog = computed(() => (tab.value === 'atlas' && !islandView.value) ||
+    (tab.value === 'quick' && (!quick.value || shortcutKeys.value.length > 0)))
   const catalog = useOfflineData(needsCatalog, () => import('../model.ts'))
-  const marketOnly = useOfflineData(computed(() => tab.value === 'quick' && !quick.value && scope.value === 'market'),
-    () => import('../catalog-search.ts'))
-  const catalogStatus = computed(() => catalog.status.value || marketOnly.status.value)
-  function retryCatalog() { void catalog.retry(); void marketOnly.retry() }
-  const searchIndex = computed(() => scope.value === 'market' ? marketOnly.data.value : catalog.data.value)
-  const marketIndex = computed(() => searchIndex.value?.indexMarket(listings.value) ?? [])
+  const marketIndex = computed(() => catalog.data.value?.indexMarket(listings.value) ?? [])
   const products = computed(() => groupOffers(listings.value))
-  const displayItems = computed(() => catalog.data.value?.displayItems ?? [])
+  const displayItems = computed(() => catalog.data.value?.searchableItems ?? [])
   const byKey = computed(() => new Map([...displayItems.value, ...products.value].map(item => [item.key, item])))
   const shortcuts = computed(() => shortcutKeys.value.map(key => byKey.value.get(key)).filter((item): item is Item => !!item))
   const source = computed(() => {
     if (islandView.value || tab.value === 'settings' || tab.value === 'daily' || tab.value === 'tools') return []
     if (quick.value) {
       const names = new Set(shortcuts.value.map(item => item.name))
-      const related = [...byKey.value.values()].filter(item => names.has(item.name) && inScope(item, scope.value))
+      const related = [...byKey.value.values()].filter(item => names.has(item.name))
       const order = new Map([...names].map((name, i) => [name, i]))
       return related.sort((a, b) => order.get(a.name)! - order.get(b.name)!)
     }
     if (tab.value === 'quick') {
-      const matches = searchIndex.value?.search(query.value, scope.value, ['all', 'market'].includes(scope.value) ? marketIndex.value : []) ?? []
+      const matches = catalog.data.value?.search(query.value, marketIndex.value) ?? []
       return groupOffers([...new Set(matches.map(item => displayKey(item.key) === item.key ? item : byKey.value.get(displayKey(item.key)) ?? item))])
     }
     if (tab.value === 'market') return products.value.filter(item => item.section === channel.value)
@@ -75,26 +68,30 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
       if (filter.value === 'missing') return item.max > 0 && !valueOf(item)
       return isPartial(item, valueOf(item))
     })
-    const ordered = pinsFirst(result, fixed.value)
+    // Only promote matches. Empty search and ordinary browsing keep their pin order.
+    const priority = tab.value === 'quick' && !quick.value ? [...new Set([...recent.value, ...fixed.value])] : fixed.value
+    const ordered = pinsFirst(result, priority)
     return tab.value === 'quick' ? quickCards(ordered) : ordered
   })
   const canFilter = computed(() => filter.value !== 'all' || source.value.some(item => item.max))
-  const marketVisible = computed(() => tab.value === 'market' || (tab.value === 'quick' &&
-    (scope.value === 'market' || source.value.some(item => item.kind === 'market'))))
-  function changeScope(next: Scope) {
-    scope.value = next
+  const marketVisible = computed(() => tab.value === 'market' ||
+    (tab.value === 'quick' && source.value.some(item => item.kind === 'market')))
+  function openSearch() {
     tab.value = 'quick'
     filter.value = 'all'
   }
-  function cycle(step: number) {
-    changeScope(scopeOrder[(scopeOrder.indexOf(scope.value) + step + scopeOrder.length) % scopeOrder.length])
+  function cyclePage() {
+    const order = Object.keys(pages) as (keyof typeof pages)[]
+    const current = tab.value === 'quick' ? -1 : order.indexOf(tab.value)
+    navigate(order[(current + 1) % order.length])
   }
-  // 文字变化只保留明确选中的搜索范围，菜单与进度不应隐式限制搜索。
-  watch(query, () => {
-    if (!islandView.value) tab.value = 'quick'
-    filter.value = 'all'
-  }, { flush: 'sync' })
+  function cycleBook() {
+    if (tab.value !== 'atlas') return
+    const order = Object.keys(books) as (keyof typeof books)[]
+    navigate('atlas', order[(order.indexOf(book.value) + 1) % order.length])
+  }
+  watch(query, openSearch, { flush: 'sync' })
   watch([tab, channel, book], () => { filter.value = 'all' }, { flush: 'sync' })
-  return { navigate, islandView, query, scope, tab, book, channel, filter, rows, shortcuts, quick, changeScope, cycle,
-    canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog }
+  return { navigate, islandView, query, tab, book, channel, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+    canFilter, refreshing, marketVisible, status, refresh, catalogStatus: catalog.status, retryCatalog: catalog.retry }
 }

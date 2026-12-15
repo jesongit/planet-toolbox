@@ -40,9 +40,9 @@ header .website { display: flex; align-items: center; gap: 5px; color: var(--blu
 .soft[aria-pressed=true], .recorded { color: var(--green-dark); background: var(--green-soft); border-color: transparent; }
 header .soft { min-height: 30px; font-size: 12px; }
 header .hide { width: 30px; padding: 0; font-size: 18px; display: grid; place-items: center; }
-.search { gap: 8px; height: 42px; padding: 0 12px 0 5px; background: var(--paper-card); border: 2px solid var(--line-strong); border-radius: var(--radius-pill); color: var(--ink-2); }
+.search { gap: 8px; height: 42px; padding: 0 12px; background: var(--paper-card); border: 2px solid var(--line-strong); border-radius: var(--radius-pill); color: var(--ink-2); }
 .search:focus-within { border-color: var(--yellow); }
-.search input { flex: 1; height: 100%; outline: none; padding: 0; color: var(--ink); }
+.search input { flex: 1; min-width: 0; height: 100%; outline: none; padding: 0; color: var(--ink); }
 .search input::placeholder { color: var(--ink-muted); }
 .search button { font-size: 17px; }
 kbd { border-radius: 6px; padding: 2px 5px; background: var(--paper-warm); color: var(--ink-2); font: 11px/1.3 Consolas, monospace; white-space: nowrap; }
@@ -98,7 +98,7 @@ article.selected { background: color-mix(in srgb, var(--yellow-soft) 88%, transp
   .empty { grid-column: 1 / -1; }
 }
 
-.scope { flex: none; width: 70px; height: 30px; background: var(--paper-warm); color: var(--ink); padding: 0 7px; font-size: 13px; font-weight: 700; }
+article.clickable { cursor: pointer; }
 .subnav { display: flex; padding: 3px; gap: 2px; margin: 0 0 7px; background: color-mix(in srgb, var(--paper-warm) 80%, transparent); border-radius: 12px; }
 .subnav.atlas { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
 @container (min-width: 560px) {

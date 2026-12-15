@@ -7,7 +7,7 @@ import { createAutoUnlock } from './autoUnlock'
 import { scanProfile } from './profile-scan'
 import { publishListing, readProfile, recordIdentity } from './shop-publish'
 import { scanFrame, stopCapture } from './capture-client'
-import { scopes, type Item, type Scope } from './catalog-core'
+import type { Item } from './catalog-core'
 import { createManualCapture } from './manual-capture'
 import { useWindowVisible } from './window-visible'
 import { flushRecords } from './records'
@@ -71,18 +71,13 @@ watch(prefs, value => {
 }, { deep: true })
 const { ready, journalReady, marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
-const { navigate, islandView, query, scope, tab, book, channel, filter, rows, shortcuts, quick, changeScope, cycle,
+const { navigate, islandView, query, tab, book, channel, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
 const settingsLoaded = ref(false)
 watch(tab, (next, previous) => {
   if (next === 'settings') settingsLoaded.value = true
   if (previous === 'settings' && next !== previous) document.querySelector<HTMLDialogElement>('.backup-panel dialog[open]')?.close()
 })
-const scopeHint = computed(() => ({ all: '名称、拼音、材料、玩家号…', market: '商品、作物或玩家号…', life: '动植物、天气、栖息地…', cooking: '菜名、食材或厨具…', furniture: '家具名、套装或材料…' })[scope.value])
-function selectScope(event: Event) {
-  changeScope((event.target as HTMLSelectElement).value as Scope)
-  focusSearch()
-}
 async function copyContact(item: Item, { label, value }: { label: string; value: string }) {
   try {
     await navigator.clipboard.writeText(value)
@@ -105,7 +100,7 @@ function move(to: number) {
   index.value = Math.max(0, Math.min(to, rows.value.length - 1))
   nextTick(() => results.value?.querySelector('.selected')?.scrollIntoView({ block: 'nearest' }))
 }
-watch([rows, query, tab, scope, book, channel, filter], ([next, ...params], [before, ...old]) => {
+watch([rows, query, tab, book, channel, filter], ([next, ...params], [before, ...old]) => {
   if (params.some((value, i) => value !== old[i])) {
     move(0)
     results.value?.scrollTo(0, 0)
@@ -119,20 +114,16 @@ watch([rows, query, tab, scope, book, channel, filter], ([next, ...params], [bef
 })
 function reset() {
   query.value = ''
-  changeScope('all')
+  openSearch()
   focusSearch()
 }
-// 只记录停留过的精确搜索，卡片本身不响应点击。
-let recentTimer: number
-watch([query, tab, scope], () => {
-  clearTimeout(recentTimer)
-  const term = query.value.trim()
-  if (!term || tab.value !== 'quick') return
-  recentTimer = window.setTimeout(() => {
-    const hit = rows.value.find(item => item.name === term)
-    if (hit && recent.value[0] !== hit.key) remember(hit)
-  }, 650)
-})
+function selectResult(event: MouseEvent, card: Item, position: number) {
+  if (tab.value !== 'quick' || !(event.target instanceof Element)) return
+  // Controls handle their own actions, including confirmation and persistence.
+  if (event.target.closest('button, input, select, textarea, a, dialog') || window.getSelection()?.toString()) return
+  index.value = position
+  if (recent.value[0] !== card.key) void remember(card)
+}
 function mark(item: Item, value: number, fromIcon = false) {
   if (!item.max || value > item.max || value === valueOf(item)) return
   if (item.kind === 'creatures' && value === 4 && !fromIcon) return
@@ -179,14 +170,18 @@ function keys(event: KeyboardEvent) {
     }
     return
   }
-  if (key === 'tab' && !event.ctrlKey && !event.altKey && event.target === input.value) {
-    event.preventDefault()
-    cycle(event.shiftKey ? -1 : 1)
-    focusSearch()
-    return
-  }
   if (event.target instanceof HTMLSelectElement && !(event.ctrlKey && key === 'k')) return
   const editing = event.target instanceof HTMLTextAreaElement || (event.target instanceof HTMLInputElement && event.target !== input.value)
+    || (event.target instanceof HTMLElement && event.target.isContentEditable)
+  if (key === 'tab' && !editing && !event.ctrlKey && !event.altKey && !event.metaKey && (!event.shiftKey || tab.value === 'atlas')) {
+    event.preventDefault()
+    if (!event.repeat) {
+      if (event.shiftKey) cycleBook()
+      else cyclePage()
+      focusSearch()
+    }
+    return
+  }
   if (event.ctrlKey && key === 'k') {
     event.preventDefault()
     reveal()
@@ -317,7 +312,6 @@ onUnmounted(() => {
   unlisten.forEach(stop => stop())
   window.removeEventListener('keydown', keys)
   void notify('')
-  clearTimeout(recentTimer)
 })
 </script>
 
@@ -333,13 +327,9 @@ onUnmounted(() => {
     <StartupNotice :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" />
     <div class="browse">
       <div class="search">
-        <select class="scope" aria-label="搜索范围" :value="islandView ? 'islands' : scope" title="Tab 切换搜索范围，Shift+Tab 反向切换" @change="selectScope">
-          <option v-if="islandView" value="islands" disabled>星屿</option>
-          <option v-for="(label, id) in scopes" :key="id" :value="id">{{ label }}</option>
-        </select>
-        <input ref="input" v-model="query" autocomplete="off" spellcheck="false" aria-label="搜索" :placeholder="islandView ? '搜索星屿…' : scopeHint" @click="!islandView && tab !== 'quick' && changeScope(scope)" />
+        <input ref="input" v-model="query" autocomplete="off" spellcheck="false" aria-label="搜索" placeholder="搜索全部 · 名称、拼音、材料、玩家号…" @click="tab !== 'quick' && openSearch()" />
         <button v-if="query" aria-label="清空搜索" @click="query = ''; focusSearch()">×</button>
-        <kbd v-else title="切换搜索范围">Tab</kbd>
+        <kbd v-else title="聚焦搜索框">Ctrl+K</kbd>
       </div>
       <nav aria-label="主菜单">
         <button v-for="(label, id) in tabs" :key="id" :aria-pressed="tab === id" @click="navigate(id); focusSearch()">{{ label }}<span v-if="id === 'settings' && available" aria-label="有新版本" style="color:var(--blue-ink)"> •</span></button>
@@ -352,7 +342,7 @@ onUnmounted(() => {
         <div v-if="tab === 'atlas'" class="subnav atlas" role="group" aria-label="图鉴分类">
           <button v-for="(label, id) in books" :key="id" :aria-pressed="book === id" @click="navigate('atlas', id); focusSearch()">{{ label }}</button>
         </div>
-        <Islands v-if="islandView" :explore="tab === 'explore'" :query="query" />
+        <Islands v-if="islandView" :explore="tab === 'explore'" />
         <template v-else>
         <div v-if="tab === 'market'" class="subnav" role="group" aria-label="市场分类">
           <button v-for="(label, id) in channels" :key="id" :aria-pressed="channel === id" @click="channel = id; focusSearch()">{{ label }}</button>
@@ -360,7 +350,7 @@ onUnmounted(() => {
         <div class="tools">
           <span v-if="quick">{{ prefs.showRecent ? '固定优先 · 最近查看' : '仅显示固定' }}</span>
           <span v-else-if="tab === 'market' && channel === 'consignments'">{{ rows.length }} 种 · 最近 200 条寄售</span>
-          <span v-else>{{ rows.length }} {{ tab === 'market' ? '种商品' : '项' }}<template v-if="tab === 'quick' && query.trim()"> · {{ scopes[scope] }}</template></span>
+          <span v-else>{{ rows.length }} {{ tab === 'market' ? '种商品' : '项' }}</span>
           <div v-if="marketVisible" class="market-status" role="status" :title="status">{{ status }}</div>
           <select v-if="canFilter" v-model="filter" aria-label="标记进度" :class="{ active: filter !== 'all' }">
             <option v-for="(label, id) in filters" :key="id" :value="id">{{ tab === 'atlas' && book === 'achievements' && id === 'partial' ? '未完成' : label }}</option>
@@ -374,9 +364,12 @@ onUnmounted(() => {
         </div>
         <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
         <section class="results" ref="results" aria-label="搜索结果">
-          <article v-for="(card, i) in visible" :key="card.key" :class="{ selected: selected?.key === card.key }">
+          <article v-for="(card, i) in visible" :key="card.key" :class="{ selected: selected?.key === card.key, clickable: tab === 'quick' }" @click="selectResult($event, card, page * pageSize + i)">
             <template v-for="(item, part) in card.parts ?? [card]" :key="item.key">
-              <div v-if="item.offers" class="market-line">
+              <Islands v-if="item.kind === 'islands'" :explore="false" :result-id="item.id" :show-seeds="query.includes('种子')">
+                <PinButton v-if="!part" :active="(card.parts ?? [card]).some(x => fixed.includes(x.key))" :name="card.name" @click="index = page * pageSize + i; toggleFixed(card)" />
+              </Islands>
+              <div v-else-if="item.offers" class="market-line">
                 <ItemIcon v-if="!part" :item="item" />
                 <Offers :item="item" :label="tab === 'quick' ? labelOf(item) : undefined" @copy="copyContact(item, $event)" />
                 <PinButton v-if="!part" :active="(card.parts ?? [card]).some(x => fixed.includes(x.key))" :name="card.name" @click="index = page * pageSize + i; toggleFixed(card)" />
@@ -403,7 +396,7 @@ onUnmounted(() => {
               <p>{{ catalogStatus }}</p>
               <button v-if="catalogStatus.includes('失败')" class="soft" @click="retryCatalog">重试</button>
             </template>
-            <template v-else-if="quick && scope === 'all' && !shortcuts.length && filter === 'all'">
+            <template v-else-if="quick && !shortcuts.length && filter === 'all'">
               <img src="/brand/hyg-favicon-48.webp" width="48" height="48" alt="" />
               <strong>点图钉固定常查条目</strong>
             </template>
@@ -411,7 +404,7 @@ onUnmounted(() => {
               <p>{{ refreshing ? '正在获取最新行情…' : '本期暂无可显示的记录。' }}</p>
             </template>
             <template v-else>
-              <p>{{ quick && scope !== 'all' ? `暂无${scopes[scope]}记录` : query.trim() ? '未找到匹配项' : '没有符合筛选条件的条目' }}</p>
+              <p>{{ query.trim() ? '未找到匹配项' : '没有符合筛选条件的条目' }}</p>
               <button class="soft" @click="reset">清空搜索和筛选</button>
             </template>
           </div>

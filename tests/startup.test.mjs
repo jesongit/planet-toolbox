@@ -23,9 +23,9 @@ test('Alt+C 再按停止烹饪，Alt+Q 独立呼出搜索', () => {
   assert.ok(!bindings.has('Alt + 1'))
 })
 
-test('工具箱前台 Alt+Q 收起到托盘，只有 Tab 双向切换搜索范围，保留聚焦与上下选择', () => {
+test('工具箱前台 Alt+Q 收起到托盘，Tab 切换主页面、Shift+Tab 切换图鉴子页，保留聚焦与上下选择', () => {
   assert.deepEqual(foregroundKeys.filter(([key]) => key.includes('Alt')), [['Alt + Q', '收起工具箱到托盘']])
-  assert.deepEqual(foregroundKeys.filter(([, text]) => text.includes('范围')).map(([key]) => key), ['Tab / Shift + Tab'])
+  assert.deepEqual(foregroundKeys.filter(([, text]) => text.includes('页')).map(([key]) => key), ['Tab', 'Shift + Tab'])
   assert.ok(foregroundKeys.some(([key]) => key === 'Ctrl + K'))
   assert.ok(foregroundKeys.some(([key]) => key === '↑ / ↓'))
 })

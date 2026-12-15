@@ -12,7 +12,7 @@ export type RecipeSlot = {
 }
 
 export type Item = {
-  kind: 'creatures' | 'cooking' | 'neighbors' | 'furniture' | 'appearance' | 'achievements' | 'crops' | 'flowers' | 'other' | 'market'
+  kind: 'creatures' | 'cooking' | 'neighbors' | 'furniture' | 'appearance' | 'achievements' | 'crops' | 'flowers' | 'other' | 'islands' | 'market'
   section?: 'plants' | 'clothing' | 'appearance' | 'crops' | 'consignments' | 'shop'
   extra?: string
   uid?: string
@@ -70,13 +70,6 @@ export function normalizeFurnitureMarks(marks: Record<string, number>) {
   return next
 }
 
-export const scopes = { all: '全部', market: '市场', life: '生物', cooking: '菜肴', furniture: '家具' } as const
-export type Scope = keyof typeof scopes
-export const scopeOrder = Object.keys(scopes) as Scope[]
-export function inScope(item: Item, scope: Scope) {
-  if (scope === 'life') return item.section === 'plants' || ['creatures', 'crops', 'flowers'].includes(item.kind)
-  return scope === 'all' || scope === item.kind
-}
 export function pinsFirst(rows: Item[], fixed: string[]) {
   if (!fixed.length) return rows
   const keys = new Set(fixed)

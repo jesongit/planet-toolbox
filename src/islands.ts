@@ -56,7 +56,4 @@ export const islands = atlas.islands.map(island => {
   return { ...island, region, area, pin, encounter, groups, relatedSeeds, words }
 })
 
-export function findIslands(query: string, explore: boolean) {
-  const terms = query.normalize('NFKC').trim().toLowerCase().split(/\s+/)
-  return islands.filter(i => (!explore || (i.pin && !i.encounter)) && terms.every(term => i.words.includes(term)))
-}
+export const mappedIslands = islands.filter(i => i.pin && !i.encounter)

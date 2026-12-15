@@ -1,5 +1,6 @@
+import { islands } from './islands.ts'
 import catalog from '../.catalog/items.json' with { type: 'json' }
-import { displayKey, type Item, type RecipeSlot, type Scope } from './catalog-core.ts'
+import { displayKey, type Item, type RecipeSlot } from './catalog-core.ts'
 import { search as searchEntries, syllablesOf, type Entry } from './catalog-search.ts'
 
 export * from './catalog-core.ts'
@@ -28,6 +29,13 @@ const entries: Entry[] = catalog.rows.map(({slots: rawSlots, ...row}) => {
 })
 export const items: Item[] = entries
 export const displayItems = items.filter(item => displayKey(item.key) === item.key)
-export function search(query: string, scope: Scope = 'all', market: Entry[] = []): Item[] {
-  return searchEntries(query, scope, market, entries)
+// 星屿参与全局搜索与固定清单，不写入图鉴识别词表或星级手账。
+const islandEntries: Entry[] = islands.map(({ id, name, words, area, region }) => ({
+  key: `islands:${id}`, id: String(id), name, words, kind: 'islands', max: 0,
+  info: [area, region], icon: '', initials: '', spelling: '',
+}))
+export const searchableItems = [...displayItems, ...islandEntries]
+const allEntries = [...entries, ...islandEntries]
+export function search(query: string, market: Entry[] = []): Item[] {
+  return searchEntries(query, market, allEntries)
 }

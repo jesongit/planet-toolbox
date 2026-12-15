@@ -3,7 +3,13 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import atlas from '../offline/islands/atlas.json' with { type: 'json' }
 import { createHash } from 'node:crypto'
-import { islands, zones, findIslands } from '../src/islands.ts'
+import { islands, zones, mappedIslands } from '../src/islands.ts'
+import { search } from '../src/model.ts'
+
+function findIslands(term, mapped) {
+  const matches = new Set(search(term).filter(row => row.kind === 'islands').map(row => row.id))
+  return (mapped ? mappedIslands : islands).filter(row => matches.has(String(row.id)))
+}
 
 test('星屿快照保留全部岛屿与五类资源，特产及宝箱数量可读', () => {
   assert.equal(new Set(islands.map(i => i.id)).size, 85)
