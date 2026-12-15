@@ -412,16 +412,11 @@ impl Session {
     // The session progresses exactly once for a first click. Only a successfully
     // sent action can authorize a repeat, and only while every fresh frame agrees.
     fn sent(&mut self, now: Instant) {
-        // Both kinds of skip share one delayed retry. Unlike other buttons,
-        // never repeat at the short-press rate or move the original anchor.
+        // Re-arm from the actual send time. Keep the original target and
+        // step deadline so retries cannot drift or prolong a stuck step.
         if self.previous.is_skip() {
-            let retried = self
-                .skip_retry
-                .take()
-                .is_some_and(|(anchor, _)| Self::same_target(anchor, self.previous));
-            if !retried {
-                self.skip_retry = Some((self.previous, now + timing::SKIP_RETRY));
-            }
+            let anchor = self.skip_retry.map_or(self.previous, |(anchor, _)| anchor);
+            self.skip_retry = Some((anchor, now + timing::SKIP_RETRY));
         } else {
             self.repeating.get_or_insert(self.previous);
             self.skip_retry = None;
@@ -816,7 +811,29 @@ mod tests {
         }
     }
     #[test]
-    fn skip_rechecks_after_one_miss_without_repeating_or_extending_deadline() {
+    fn persistent_skip_and_feast_retry_until_reward_or_original_timeout() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for (signal, x, y) in [(SKIP, 1218, 49), (Feast, 600, 660)] {
+            let mut s = burst(&frame, START);
+            assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, signal), Ok(Action::Click(x, y)));
+            let first = s.ms;
+            let deadline = s.session.deadline;
+            for i in 1..=74 {
+                let due = first + i * 600;
+                assert_eq!(s.at(&frame, signal, due - 1), Ok(Action::Wait));
+                assert_eq!(s.at(&frame, signal, due), Ok(Action::Click(x, y)));
+                assert_eq!(s.session.deadline, deadline);
+                assert_eq!(s.session.done, 0);
+            }
+            assert!(s
+                .at(&frame, signal, first + 45000)
+                .unwrap_err()
+                .contains("超时"));
+        }
+    }
+    #[test]
+    fn skip_rechecks_after_one_miss_without_moving_anchor_or_extending_deadline() {
         let frame = vec![0; 1280 * 720 * 4];
         for pause in [Wait, Skip(1221, 49), SKIP] {
             let mut s = burst(&frame, START);
@@ -827,10 +844,22 @@ mod tests {
             assert_eq!(s.at(&frame, pause, t + 570), Ok(Action::Wait));
             assert_eq!(s.at(&frame, SKIP, t + 599), Ok(Action::Wait));
             assert_eq!(s.at(&frame, SKIP, t + 600), Ok(Action::Click(1218, 49)));
-            for i in 1..=50 {
-                assert_eq!(s.at(&frame, SKIP, t + 600 + i * 80), Ok(Action::Wait));
+            // Still inside the original 1219 ± 2 anchor, even after clicking 1218.
+            let edge = Skip(1220, 49);
+            assert_eq!(s.at(&frame, edge, t + 1199), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, edge, t + 1220), Ok(Action::Click(1220, 49)));
+            assert_eq!(s.at(&frame, edge, t + 1800), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, edge, t + 1820), Ok(Action::Click(1220, 49)));
+            // Drifting beyond the first anchor revokes the retry.
+            for _ in 0..3 {
+                assert_eq!(s.at(&frame, Skip(1222, 49), s.ms + 650), Ok(Action::Wait));
             }
+            assert_eq!(s.step(&frame, REWARD), Ok(Action::Wait));
             assert_eq!(s.session.deadline, deadline);
+            assert_eq!(s.step(&frame, REWARD), Ok(Action::Click(640, 680)));
+            assert_eq!(s.step(&frame, START), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, START), Ok(Action::Complete));
+            assert_eq!(s.session.done, 1);
         }
         for signal in [Wait, Skip(1221, 49)] {
             let mut s = burst(&frame, SKIP);
