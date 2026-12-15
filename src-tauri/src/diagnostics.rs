@@ -69,8 +69,20 @@ pub(crate) fn feed_press(press: FeedPress) {
     metrics().record_feed(press);
 }
 
+pub(crate) fn reel_event(event: &str, reason: &str, interval: Duration, age: Duration) {
+    if is_enabled() {
+        if let Ok(mut events) = metrics().reel_events.try_lock() {
+            if events.len() < 4096 {
+                events.push(json!({"event": event, "reason": reason,
+                    "since_input_ms": interval.as_millis(), "frame_age_ms": age.as_millis()}));
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Metrics {
+    reel_events: Mutex<Vec<Value>>,
     feed_presses: Mutex<Vec<FeedPress>>,
     active: AtomicBool,
     switches: AtomicU64,
@@ -156,6 +168,18 @@ impl Metrics {
                 let n = t / ONE;
                 out[name] = json!({"hit":hit,"sent":sent,"blocked":reasons,"samples":n,"mean_us":(t%ONE).checked_div(n)});
             }
+        }
+        let events = std::mem::take(&mut *self.reel_events.lock().unwrap());
+        if !events.is_empty() {
+            let phases = |reason: &str| {
+                events
+                    .iter()
+                    .filter(|e| e["event"] == "signal" && e["reason"] == reason)
+                    .count()
+            };
+            out["reel"]["red_phases"] = json!(phases("red"));
+            out["reel"]["unknown_phases"] = json!(phases("unknown"));
+            out["reel"]["events"] = Value::Array(events);
         }
         let presses = std::mem::take(&mut *self.feed_presses.lock().unwrap());
         if !presses.is_empty() {

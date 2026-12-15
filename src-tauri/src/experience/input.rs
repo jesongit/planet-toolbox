@@ -1,5 +1,6 @@
 //! Only the capture worker calls these functions. The two low-level hooks are
-//! installed for the lifetime of a reel hold, never during capture or sleep.
+//! installed for the entire reel, including its brief release intervals.
+use super::reel::{Action, Camera, Frame, Reel};
 use super::{
     Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, FEED_HOLD_MS,
     FEED_INTERVAL_MS, MAX_AGE,
@@ -20,6 +21,9 @@ use windows_sys::Win32::{
 };
 
 const TAG: usize = 0x584A455850;
+// Keep the mouse marker intact even if a hook forwards only the low DWORD.
+// Use a positive 32-bit value so sign extension cannot change the comparison.
+const MOUSE_TAG: usize = 0x4A455850;
 const CANCEL: &str = "";
 pub(super) const OUTSIDE: &str = "请将鼠标移到游戏窗口内";
 pub(super) const OCCUPIED: &str = "请松开鼠标或组合键";
@@ -28,7 +32,14 @@ pub(super) fn emergency_up() {
     let _ = send(&[MOUSEEVENTF_LEFTUP]);
 }
 pub(super) const FAILED: &str = "系统未接受鼠标输入";
-thread_local! {static STOP:Cell<bool>=const{Cell::new(false)};}
+thread_local! {static STOP:Cell<Option<&'static str>>=const{Cell::new(None)};}
+
+fn stop_reel(reason: &'static str) {
+    // Keep the first cause. Do not log key codes or perform I/O in a hook.
+    if STOP.get().is_none() {
+        STOP.set(Some(reason));
+    }
+}
 
 pub(super) fn last_input() -> Option<u32> {
     let mut info = LASTINPUTINFO {
@@ -37,22 +48,33 @@ pub(super) fn last_input() -> Option<u32> {
     };
     (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
 }
-fn interrupts_reel(msg: u32, flags: u32, tag: usize) -> bool {
-    // The hold loop independently checks that the pointer stays inside the game.
-    msg != WM_MOUSEMOVE && (flags & LLMHF_INJECTED == 0 || tag != TAG)
+fn mouse_stop(msg: u32, flags: u32, tag: usize) -> Option<&'static str> {
+    // Pointer bounds are checked independently. Only our own injected left
+    // transitions are exempt, even during the very first SendInput call.
+    let injected = flags & LLMHF_INJECTED != 0;
+    match msg {
+        WM_MOUSEMOVE => None,
+        WM_LBUTTONDOWN | WM_LBUTTONUP if injected && tag == MOUSE_TAG => None,
+        WM_LBUTTONDOWN if injected => Some("foreign_left_down"),
+        WM_LBUTTONUP if injected => Some("foreign_left_up"),
+        WM_LBUTTONDOWN => Some("left_down"),
+        WM_LBUTTONUP => Some("left_up"),
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some("wheel"),
+        _ => Some("mouse_button"),
+    }
 }
 unsafe extern "system" fn mouse(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let e = &*(data as *const MSLLHOOKSTRUCT);
-        if interrupts_reel(msg as u32, e.flags, e.dwExtraInfo) {
-            STOP.set(true)
+        if let Some(reason) = mouse_stop(msg as u32, e.flags, e.dwExtraInfo) {
+            stop_reel(reason);
         }
     }
     CallNextHookEx(null_mut(), code, msg, data)
 }
 unsafe extern "system" fn keyboard(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        STOP.set(true)
+        stop_reel("keyboard");
     }
     CallNextHookEx(null_mut(), code, msg, data)
 }
@@ -61,7 +83,7 @@ impl Hooks {
     fn new() -> Result<Self, &'static str> {
         unsafe {
             let err = "无法监听手动操作，未按住鼠标";
-            STOP.set(false);
+            STOP.set(None);
             let module = GetModuleHandleW(null_mut());
             let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
             if keys.is_null() {
@@ -75,13 +97,13 @@ impl Hooks {
             Ok(Self(keys, pointer))
         }
     }
-    fn interrupted(&self) -> bool {
+    fn interruption(&self) -> Option<&'static str> {
         // LL callbacks are delivered as sent messages, not queued WM_INPUT.
         let mut msg = MSG::default();
         if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0
             && msg.message == WM_QUIT
         {
-            STOP.set(true)
+            stop_reel("quit");
         }
         STOP.get()
     }
@@ -95,18 +117,24 @@ impl Drop for Hooks {
     }
 }
 
+fn mouse_input(flag: u32) -> INPUT {
+    let mut event = INPUT::default();
+    event.r#type = INPUT_MOUSE;
+    event.Anonymous.mi = MOUSEINPUT {
+        dwFlags: flag,
+        dwExtraInfo: MOUSE_TAG,
+        ..Default::default()
+    };
+    event
+}
+
 pub(super) fn send(flags: &[u32]) -> u32 {
     let mut batch = [INPUT::default(); 2];
     if flags.len() > batch.len() {
         return 0;
     }
     for (event, &flag) in batch.iter_mut().zip(flags) {
-        event.r#type = INPUT_MOUSE;
-        event.Anonymous.mi = MOUSEINPUT {
-            dwFlags: flag,
-            dwExtraInfo: TAG,
-            ..Default::default()
-        };
+        *event = mouse_input(flag);
     }
     unsafe {
         SendInput(
@@ -124,6 +152,16 @@ pub(super) struct Button<'a, F: FnMut(&[u32]) -> u32> {
     pub(super) down: bool,
 }
 impl<F: FnMut(&[u32]) -> u32> Button<'_, F> {
+    fn release(&mut self) -> Result<(), &'static str> {
+        if self.down {
+            if (self.send)(&[MOUSEEVENTF_LEFTUP]) != 1 {
+                return Err(FAILED);
+            }
+            self.down = false;
+            self.state.down.store(false, SeqCst);
+        }
+        Ok(())
+    }
     pub(super) fn press(&mut self, hold: bool) -> Result<(), &'static str> {
         let pair = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP];
         let count = if hold { 1 } else { 2 };
@@ -143,8 +181,7 @@ impl<F: FnMut(&[u32]) -> u32> Drop for Button<'_, F> {
             return;
         }
         for _ in 0..UP_ATTEMPTS {
-            if (self.send)(&[MOUSEEVENTF_LEFTUP]) == 1 {
-                self.state.down.store(false, SeqCst);
+            if self.release().is_ok() {
                 return;
             }
             thread::sleep(Duration::from_millis(8));
@@ -585,7 +622,7 @@ pub(super) fn reel(
     if !pointer_in_game(game) {
         return Err(OUTSIDE);
     }
-    if before.is_none() || before != last_input() || listener.interrupted() {
+    if before.is_none() || before != last_input() || listener.interruption().is_some() {
         return Err(CANCEL);
     }
     if !pointer_in_game(game) {
@@ -598,15 +635,104 @@ pub(super) fn reel(
         return Err(CANCEL);
     }
     button.press(true)?;
+    let start = Instant::now();
     diag::sent(Feature::Reel);
-    // No capture, vision, UI callbacks or frame waits between DOWN and UP.
-    while lease.valid() && !listener.interrupted() && game.valid() && pointer_in_game(game) {
-        thread::park_timeout(REEL_POLL);
-    }
-    drop(listener);
+    diag::reel_event("down", "lift", Duration::ZERO, captured.elapsed());
+    let mut camera = Camera::start(game, start)?;
+    control_reel(
+        &mut button,
+        start,
+        |now| camera.poll(now),
+        |down| {
+            if !lease.valid() {
+                Some("cancelled")
+            } else if let Some(reason) = listener.interruption() {
+                Some(reason)
+            } else if !game.valid() || !pointer_in_game(game) {
+                Some("window")
+            } else if !down && occupied() {
+                Some("occupied")
+            } else if !down && !lease.valid() {
+                Some("cancelled")
+            } else if !down {
+                listener.interruption()
+            } else {
+                None
+            }
+        },
+        Instant::now,
+        thread::park_timeout,
+    )
+}
+
+fn control_reel(
+    button: &mut Button<'_, impl FnMut(&[u32]) -> u32>,
+    start: Instant,
+    mut poll: impl FnMut(Instant) -> Result<Option<Frame>, &'static str>,
+    mut interrupt: impl FnMut(bool) -> Option<&'static str>,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(Duration),
+) -> Result<(), &'static str> {
+    let mut reel = Reel::new(start);
+    let reason = loop {
+        if let Some(reason) = interrupt(button.down).or_else(|| reel.expired(now())) {
+            break reason;
+        }
+        let frame = match poll(now()) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                wait(REEL_POLL);
+                continue;
+            }
+            Err(reason) => break reason,
+        };
+        let previous = reel.signal;
+        let action = reel.observe(now(), button.down, frame);
+        let label = reel.signal.label();
+        if previous != reel.signal {
+            diag::reel_event(
+                "signal",
+                label,
+                now().duration_since(reel.changed),
+                now().duration_since(reel.latest),
+            );
+        }
+        let event = match action {
+            Action::End(reason) => break reason,
+            Action::Keep => continue,
+            Action::Up => {
+                button.release()?;
+                "up"
+            }
+            Action::Down => {
+                if let Some(reason) = interrupt(false).or_else(|| reel.expired(now())) {
+                    break reason;
+                }
+                button.press(true)?;
+                "down"
+            }
+        };
+        let changed = now();
+        diag::reel_event(
+            event,
+            label,
+            changed.duration_since(reel.changed),
+            changed.duration_since(reel.latest),
+        );
+        reel.changed = changed;
+    };
+    button.release()?;
+    diag::reel_event(
+        "end",
+        reason,
+        now().duration_since(reel.changed),
+        now().duration_since(reel.latest),
+    );
     Ok(())
 }
 
+#[cfg(test)]
+mod reel_tests;
 #[cfg(test)]
 mod tests {
     use super::super::{can_feed, dialogue, feed, vision, Edges, Prompt, CATCHING, SHELL, UNLOCK};
@@ -887,9 +1013,33 @@ mod tests {
     }
 
     #[test]
+    fn own_reel_input_survives_dword_hook_roundtrip() {
+        STOP.set(None);
+        for (flag, msg) in [
+            (MOUSEEVENTF_LEFTDOWN, WM_LBUTTONDOWN),
+            (MOUSEEVENTF_LEFTUP, WM_LBUTTONUP),
+        ] {
+            let event = mouse_input(flag);
+            let sent = unsafe { event.Anonymous.mi };
+            assert_eq!(sent.dwFlags, flag);
+            for tag in [sent.dwExtraInfo, sent.dwExtraInfo as u32 as usize] {
+                assert_eq!(mouse_stop(msg, LLMHF_INJECTED, tag), None);
+                assert!(mouse_stop(msg, 0, tag).is_some());
+            }
+        }
+        assert_eq!(
+            mouse_stop(WM_LBUTTONDOWN, LLMHF_INJECTED, 0),
+            Some("foreign_left_down")
+        );
+        stop_reel("keyboard");
+        stop_reel("wheel");
+        assert_eq!(STOP.replace(None), Some("keyboard"));
+    }
+
+    #[test]
     fn reel_ignores_motion_but_stops_on_buttons_and_wheels() {
-        assert!(!interrupts_reel(WM_MOUSEMOVE, 0, 0));
-        assert!(!interrupts_reel(WM_MOUSEMOVE, LLMHF_INJECTED, 0));
+        assert_eq!(mouse_stop(WM_MOUSEMOVE, 0, 0), None);
+        assert_eq!(mouse_stop(WM_MOUSEMOVE, LLMHF_INJECTED, 0), None);
         for msg in [
             WM_LBUTTONDOWN,
             WM_LBUTTONUP,
@@ -902,10 +1052,13 @@ mod tests {
             WM_MOUSEWHEEL,
             WM_MOUSEHWHEEL,
         ] {
-            assert!(interrupts_reel(msg, 0, 0));
-            assert!(interrupts_reel(msg, 0, TAG));
-            assert!(interrupts_reel(msg, LLMHF_INJECTED, 0));
-            assert!(!interrupts_reel(msg, LLMHF_INJECTED, TAG));
+            assert!(mouse_stop(msg, 0, 0).is_some());
+            assert!(mouse_stop(msg, 0, MOUSE_TAG).is_some());
+            assert!(mouse_stop(msg, LLMHF_INJECTED, 0).is_some());
+            assert_eq!(
+                mouse_stop(msg, LLMHF_INJECTED, MOUSE_TAG).is_none(),
+                matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP)
+            );
         }
     }
     #[test]

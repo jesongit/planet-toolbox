@@ -18,6 +18,18 @@ pub(crate) mod assist {
     pub(crate) const MAX_AGE: Duration = Duration::from_millis(300);
     pub(crate) const ABSENCE: Duration = Duration::from_millis(120);
     pub(crate) const REEL_POLL: Duration = Duration::from_millis(8);
+    pub(crate) mod reel {
+        use super::Duration;
+        pub const FRAME: Duration = Duration::from_millis(40);
+        pub const STALE: Duration = Duration::from_millis(180);
+        pub const BACKGROUND: std::ops::RangeInclusive<Duration> =
+            Duration::from_millis(350)..=Duration::from_millis(950);
+        pub const IDLE: Duration = Duration::from_millis(800);
+        pub const LIFT: Duration = Duration::from_millis(1100);
+        pub const HOLD: Duration = Duration::from_millis(160);
+        pub const RELEASE: Duration = Duration::from_millis(45);
+        pub const LIMIT: Duration = Duration::from_secs(45);
+    }
     pub(crate) const PULSE_DURATION: Duration = Duration::from_millis(20);
     pub(crate) const PULSE_POLL: Duration = Duration::from_millis(4);
     // The interval starts after Z is released. Both values also appear in diagnostics.

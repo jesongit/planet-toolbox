@@ -4,6 +4,7 @@ mod dialog_click;
 mod dialogue;
 mod feed;
 mod input;
+mod reel;
 mod skip;
 mod tree;
 pub(crate) use tree::{start_tree, stop_tree};
