@@ -1,5 +1,4 @@
-//! Buttonless cooking showcases. Match repeated words within the frame,
-//! independent of the dish, character and background.
+//! Buttonless cooking showcases. Match the complete fixed title and check the landing.
 use super::STRIDE;
 
 fn pixels(frame: &[u8], x: usize, y: usize, w: usize, h: usize) -> impl Iterator<Item = &[u8]> {
@@ -12,25 +11,48 @@ fn ivory(p: &&[u8]) -> bool {
     let [b, g, r] = [p[0], p[1], p[2]];
     r > 220 && g > 215 && b > 170 && (9..=74).contains(&r.saturating_sub(b))
 }
-fn gold(p: &&[u8]) -> bool {
-    let [b, g, r] = [p[0], p[1], p[2]];
-    r > 212 && g > 158 && r.saturating_sub(b) > 78 && g.saturating_sub(b) > 36
-}
-// Pool each pair of characters on the same grid, clipping the background
-// below the text and its shadow. Preserve the spacing between strokes.
-fn text(frame: &[u8], x: usize, y: usize, w: usize, h: usize) -> [f64; 128] {
-    std::array::from_fn(|i| {
-        let (col, row) = (i % 16, i / 16);
-        let (l, t) = (col * w / 16, row * h / 8);
-        let (bw, bh) = ((col + 1) * w / 16 - l, (row + 1) * h / 8 - t);
-        let sum: usize = pixels(frame, x + l, y + t, bw, bh)
-            .map(|p| p[1].saturating_sub(172).min(60) as usize)
-            .sum();
-        sum as f64 / (bw * bh) as f64
+// Each glyph is an 8 × 8 grid of pooled stroke brightness (units of ten).
+// From lossless captures normalized by the same Scaler used at runtime.
+pub(super) type Title = [&'static [u8; 64]; 5];
+pub(super) const PERFECT: Title = [
+    b"0002100025566661241111410344442012222221235454310161422115202441", // 完
+    b"0030030014655651023443200114311024455441233554410026610024411441", // 美
+    b"0120110004413420254453512304203125544241241413412414004014431450", // 的
+    b"0002200034444432032112300122221014445650002341000312303023232131", // 烹
+    b"0200000006325661345216003441161104036663040006000451060003114442", // 饪
+];
+pub(super) const MIRACLE: Title = [
+    b"0002200025565551023543201652245123333351033330400422404001222440", // 奇
+    b"0100210014145542021244203423345104423432041325211512120022444442", // 迹
+    b"0120110004413420254453512304203125544141242413412414004014431450", // 的
+    b"0000302004556562052242300514362024345542143334600413404024444342", // 盛
+    b"0002100035444451142223400421133003342320344534410262250014443440", // 宴
+];
+
+fn matches_title(frame: &[u8], left: usize, bang: usize, title: &Title) -> bool {
+    let white = |x, y, w, h| pixels(frame, x, y, w, h).filter(ivory).count();
+    if white(bang, 37, 11, 24) < 35 || white(bang, 51, 11, 5) > 16 {
+        return false;
+    }
+    title.iter().enumerate().all(|(i, reference)| {
+        let x = left + 29 * i;
+        if !(120..=480).contains(&white(x, 35, 29, 27)) {
+            return false;
+        }
+        let observed = std::array::from_fn(|j| {
+            let (col, row) = (j % 8, j / 8);
+            let (l, t) = (col * 29 / 8, row * 27 / 8);
+            let (w, h) = ((col + 1) * 29 / 8 - l, (row + 1) * 27 / 8 - t);
+            let sum: usize = pixels(frame, x + l, 35 + t, w, h)
+                .map(|p| p[1].saturating_sub(172).min(60) as usize)
+                .sum();
+            sum as f64 / (w * h) as f64
+        });
+        agrees(&reference.map(|v| (v - b'0') as f64 * 10.), &observed)
     })
 }
-fn agrees(a: &[f64; 128], b: &[f64; 128]) -> bool {
-    let mean = |v: &[f64; 128]| v.iter().sum::<f64>() / v.len() as f64;
+fn agrees(a: &[f64; 64], b: &[f64; 64]) -> bool {
+    let mean = |v: &[f64; 64]| v.iter().sum::<f64>() / v.len() as f64;
     let (ma, mb) = (mean(a), mean(b));
     let (mut aa, mut ab, mut bb) = (0., 0., 0.);
     for (x, y) in a.iter().zip(b) {
@@ -41,54 +63,8 @@ fn agrees(a: &[f64; 128], b: &[f64; 128]) -> bool {
     }
     aa > 0. && bb > 0. && ab >= super::MATCH * (aa * bb).sqrt()
 }
-// Pooled strokes of 完美 only (16 × 8, brightness in tens), without scene pixels.
-pub(super) const PERFECT: &[u8; 128] = b"0002200000200310\
-3556666314655652\
-3411114202245330\
-0344443001124000\
-1222222124455442\
-2354443213345332\
-0161331300165200\
-1520144224420342";
-
-fn perfect(frame: &[u8]) -> bool {
-    let reference = PERFECT.map(|v| (v - b'0') as f64 * 10.);
-    if !agrees(&reference, &text(frame, 44, 35, 57, 27)) {
-        return false;
-    }
-    // 完美的烹饪！ / 此味难得，厨运来到！成功烹饪出——
-    let heading = text(frame, 131, 35, 57, 27);
-    (81..=83).any(|y| (293..=295).any(|x| agrees(&heading, &text(frame, x, y, 42, 20))))
-}
-
 pub(super) fn visible(frame: &[u8]) -> bool {
-    let white = |x, y, w, h| pixels(frame, x, y, w, h).filter(ivory).count();
-    let bang = |x| white(x, 37, 11, 24) >= 35 && white(x, 51, 11, 5) <= 16;
-    // Distinguish the shifted title with cutlery from the plain perfect title.
-    let miracle = bang(236)
-        && (180..=420).contains(&white(42, 28, 32, 44))
-        && (190..=430).contains(&white(260, 28, 32, 44))
-        && white(47, 33, 17, 14) >= 55
-        && white(58, 54, 11, 14) >= 38
-        && white(274, 34, 13, 14) >= 65
-        && white(266, 53, 12, 15) >= 38;
-    let left = if miracle {
-        90
-    } else if bang(191) {
-        43
-    } else {
-        return false;
-    };
-    // Title, success caption, golden dish name, level badge and profession.
-    if !(0..5).all(|i| {
-        (120..=480).contains(&white(left + 29 * i, 35, 28, 27))
-            && (75..=350).contains(&white(124 + 25 * i, 602, 25, 25))
-    }) || !(0..3).all(|i| (200..=1100).contains(&white(43 + 116 * i, 80, 116, 25)))
-        || !(0..3).all(|i| {
-            (170..=750).contains(&pixels(frame, 43 + 58 * i, 120, 58, 32).filter(gold).count())
-        })
-        || !(1500..=3500).contains(&pixels(frame, 40, 609, 72, 70).filter(gold).count())
-    {
+    if !matches_title(frame, 44, 191, &PERFECT) && !matches_title(frame, 90, 236, &MIRACLE) {
         return false;
     }
     // Reject solid overlays or high-contrast controls at the dismissal point.
@@ -100,12 +76,5 @@ pub(super) fn visible(frame: &[u8]) -> bool {
         16,
     );
     let (lo, hi) = landing.fold((255, 0), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
-    if !(3..=65).contains(&(hi - lo)) {
-        return false;
-    }
-    if !miracle {
-        return perfect(frame);
-    }
-    let heading = text(frame, 176, 35, 57, 27);
-    (601..=605).any(|y| (121..=125).any(|x| agrees(&heading, &text(frame, x, y, 49, 23))))
+    (3..=65).contains(&(hi - lo))
 }

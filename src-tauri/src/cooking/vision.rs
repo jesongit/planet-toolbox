@@ -760,10 +760,14 @@ mod tests {
         }
         frame
     }
-    // Synthetic shapes only. The same checkered strokes are rendered at two
-    // sizes so no reference screenshot or dish-specific template is needed.
-    fn showcase(keys: &[usize], matching: bool) -> Vec<u8> {
+    // Render only the fixed title. No dish, badge, caption or profession.
+    fn showcase(keys: &[usize], miracle: bool) -> Vec<u8> {
         let mut frame = scene(keys, 35);
+        let (left, bang, title) = if miracle {
+            (90, 239, feast::MIRACLE)
+        } else {
+            (44, 194, feast::PERFECT)
+        };
         let mut paint = |x: usize, y: usize, w: usize, h: usize, bgr: [u8; 3]| {
             for row in y..y + h {
                 for col in x..x + w {
@@ -773,146 +777,81 @@ mod tests {
             }
         };
         let white = [210, 245, 255];
-        let yellow = [60, 195, 245];
-        for (x, y, w, h) in [
-            (48, 34, 15, 12),
-            (58, 48, 8, 18),
-            (274, 34, 12, 13),
-            (267, 49, 7, 18),
-            (239, 37, 4, 14),
-            (239, 57, 4, 4),
-            (43, 84, 345, 5),
-        ] {
-            paint(x, y, w, h, white);
-        }
-        for i in 0..3 {
-            paint(93 + 29 * i, 37, 10, 22, white);
-            paint(177 + 25 * i, 605, 9, 18, white);
-        }
-        for (x, y, w, h) in [(176, 35, 57, 27), (123, 603, 49, 23)] {
-            for row in 0..8 {
-                for col in 0..16 {
-                    if (row + col) % 2 == 0 && (matching || y == 35)
-                        || (!matching && y == 603 && row < 4)
-                    {
-                        paint(
-                            x + col * w / 16,
-                            y + row * h / 8,
-                            (col + 1) * w / 16 - col * w / 16,
-                            (row + 1) * h / 8 - row * h / 8,
-                            white,
-                        );
-                    }
-                }
+        paint(bang, 37, 4, 14, white);
+        paint(bang, 57, 4, 4, white);
+        for (i, glyph) in title.iter().enumerate() {
+            for (j, v) in glyph.iter().enumerate() {
+                let (col, row) = (j % 8, j / 8);
+                let (l, t) = (col * 29 / 8, row * 27 / 8);
+                let level = v - b'0';
+                let color = if level >= 5 {
+                    white
+                } else if level == 4 {
+                    [190, 218, 245]
+                } else {
+                    [172 + 10 * level; 3]
+                };
+                paint(
+                    left + i * 29 + l,
+                    35 + t,
+                    (col + 1) * 29 / 8 - l,
+                    (row + 1) * 27 / 8 - t,
+                    color,
+                );
             }
         }
-        paint(44, 124, 173, 8, yellow);
-        paint(50, 619, 50, 50, yellow);
         paint(590, 655, 16, 8, [50; 3]);
         frame
     }
     #[test]
-    fn showcase_needs_matching_titles_clear_landing_and_no_other_controls() {
-        assert_eq!(detect(&showcase(&[], true)), Feast);
-        assert_eq!(detect(&showcase(&[], false)), Wait);
-        for (x, y, w, h) in [
-            (40, 26, 32, 44),
-            (260, 26, 32, 44),
-            (90, 35, 30, 27),
-            (43, 80, 300, 25),
-            (43, 120, 200, 32),
-            (40, 609, 72, 70),
-            (124, 602, 120, 25),
-            (580, 650, 40, 20),
-        ] {
-            let mut frame = showcase(&[], true);
-            for row in y..y + h {
-                frame[row * STRIDE + x * 4..row * STRIDE + (x + w) * 4].fill(35);
+    fn showcase_only_needs_full_title_and_clear_landing_in_both_paths() {
+        use crate::realtime::scaler::{Area, Scaler};
+        let plan = Scaler::assists(1280, 720, false, false, true);
+        let mut sampled = vec![0; FRAME];
+        for (miracle, left, bang) in [(true, 90, 239), (false, 44, 194)] {
+            let frame = showcase(&[], miracle);
+            assert_eq!(detect(&frame), Feast);
+            plan.render(&frame, Area(0, 0, 1280, 720), &mut sampled);
+            assert_eq!(skip_prompt(&sampled), Some(Feast));
+            for (x, y, w, h) in (0..5)
+                .map(|i| (left + i * 29, 35, 29, 27))
+                .chain([(bang, 35, 5, 27), (580, 650, 40, 20)])
+            {
+                let mut altered = frame.clone();
+                for row in y..y + h {
+                    altered[row * STRIDE + x * 4..row * STRIDE + (x + w) * 4].fill(35);
+                }
+                assert_eq!(detect(&altered), Wait, "{x},{y}");
+                assert_eq!(skip_prompt(&altered), None);
             }
-            assert_eq!(detect(&frame), Wait, "{x},{y}");
+            // Another valid white character in the same position must not pass.
+            let mut wrong = frame.clone();
+            for y in 35..62 {
+                let pos = y * STRIDE + left * 4;
+                wrong.copy_within(pos..pos + 29 * 4, pos + 29 * 4);
+            }
+            assert_eq!(detect(&wrong), Wait);
+            assert_eq!(skip_prompt(&wrong), None);
         }
+    }
+    #[test]
+    fn showcase_rejects_other_controls() {
         for (key, expected) in [
             (0, Quality),
             (1, Quality),
             (2, Missing),
             (3, Missing),
             (4, Conflict),
-            (5, Wait), // Continue alone obscures the showcase landing.
+            (5, Wait),
             (6, Conflict),
             (7, Conflict),
             (8, Conflict),
         ] {
-            assert_eq!(detect(&showcase(&[key], true)), expected, "{key}");
-        }
-    }
-    fn perfect_showcase(keys: &[usize]) -> Vec<u8> {
-        let mut frame = showcase(keys, true);
-        let mut paint = |x: usize, y: usize, w: usize, h: usize, bgr: [u8; 3]| {
-            for row in y..y + h {
-                for col in x..x + w {
-                    let i = row * STRIDE + col * 4;
-                    frame[i..i + 3].copy_from_slice(&bgr);
-                }
+            for miracle in [true, false] {
+                let frame = showcase(&[key], miracle);
+                assert_eq!(detect(&frame), expected, "{key}");
+                assert!(!skip_prompt(&frame).is_some_and(Signal::is_skip), "{key}");
             }
-        };
-        let white = [210, 245, 255];
-        paint(40, 26, 260, 50, [35; 3]);
-        paint(293, 80, 44, 25, [35; 3]);
-        paint(104, 37, 10, 22, white);
-        paint(194, 37, 4, 14, white);
-        paint(194, 57, 4, 4, white);
-        for (x, y, w, h) in [(44, 35, 57, 27), (131, 35, 57, 27), (294, 82, 42, 20)] {
-            for row in 0..8 {
-                for col in 0..16 {
-                    let level = if x == 44 {
-                        feast::PERFECT[row * 16 + col] - b'0'
-                    } else if (row + col) % 2 == 0 {
-                        6
-                    } else {
-                        0
-                    };
-                    let color = if level >= 5 {
-                        white
-                    } else if level == 4 {
-                        [190, 218, 245]
-                    } else {
-                        [172 + 10 * level; 3]
-                    };
-                    paint(
-                        x + col * w / 16,
-                        y + row * h / 8,
-                        (col + 1) * w / 16 - col * w / 16,
-                        (row + 1) * h / 8 - row * h / 8,
-                        color,
-                    );
-                }
-            }
-        }
-        frame
-    }
-    #[test]
-    fn perfect_cooking_needs_both_words_clear_landing_and_no_controls() {
-        let f = perfect_showcase(&[]);
-        assert_eq!(detect(&f), Feast);
-        assert_eq!(skip_prompt(&f), Some(Feast));
-        for (x, y, w, h) in [
-            (44, 35, 57, 27),
-            (194, 36, 5, 26),
-            (294, 82, 42, 20),
-            (43, 120, 200, 32),
-            (40, 609, 72, 70),
-            (580, 650, 40, 20),
-        ] {
-            let mut altered = f.clone();
-            for row in y..y + h {
-                altered[row * STRIDE + x * 4..row * STRIDE + (x + w) * 4].fill(35);
-            }
-            assert_eq!(skip_prompt(&altered), None, "{x},{y}");
-        }
-        for key in 0..=8 {
-            let frame = perfect_showcase(&[key]);
-            assert!(!detect(&frame).is_skip(), "{key}");
-            assert!(!skip_prompt(&frame).is_some_and(Signal::is_skip), "{key}");
         }
     }
     #[test]

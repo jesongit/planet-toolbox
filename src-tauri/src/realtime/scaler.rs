@@ -83,8 +83,7 @@ impl Scaler {
             // additional controls and conflict regions when skip is enabled.
             areas.extend([
                 Area(1060, 4, W, 95),       // masked skip icon
-                Area(40, 28, 391, 152),     // showcase heading
-                Area(40, 601, 255, 679),    // profession and badge
+                Area(44, 35, 247, 62),      // both showcase titles and punctuation
                 Area(370, 530, 850, 645),   // quality dialog
                 Area(495, 600, 785, 705),   // continue and showcase landing
                 Area(1020, 620, 1270, 715), // start, missing, explore
