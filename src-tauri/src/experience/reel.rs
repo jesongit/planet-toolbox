@@ -15,6 +15,7 @@ use std::{
 pub(super) enum Signal {
     Lift,
     White,
+    Yellow,
     Red,
     Unknown,
     Idle,
@@ -27,6 +28,7 @@ impl Signal {
         match self {
             Self::Lift => "lift",
             Self::White => "white",
+            Self::Yellow => "yellow",
             Self::Red => "red",
             Self::Unknown => "unknown",
             Self::Idle => "idle",
@@ -55,6 +57,7 @@ pub(super) struct Reel {
     seq: u64,
     pub(super) latest: Instant,
     pub(super) changed: Instant,
+    hold_line_lost: Option<Instant>,
     pub(super) signal: Signal,
 }
 impl Reel {
@@ -63,6 +66,7 @@ impl Reel {
             start,
             latest: start,
             changed: start,
+            hold_line_lost: None,
             seq: 0,
             signal: Signal::Lift,
         }
@@ -87,14 +91,90 @@ impl Reel {
         self.latest = frame.captured;
         self.seq = frame.seq;
         let previous = std::mem::replace(&mut self.signal, frame.signal);
+        // A short white or yellow line can disappear near landing. Measure the gap from
+        // the first missing frame, independently of how long the button was held.
+        // One hold interval bounds the grace period even if visibility never returns.
+        if !down || frame.signal != Unknown {
+            self.hold_line_lost = None;
+        } else if matches!(previous, White | Yellow) {
+            self.hold_line_lost = Some(frame.captured);
+        }
         match frame.signal {
             Dialogue | Blocked => Action::End(frame.signal.label()),
             Idle | Caught if !down || previous == frame.signal => Action::End(frame.signal.label()),
             Idle | Caught | Lift => Action::Keep,
-            _ if !down && frame.captured >= self.changed + RELEASE => Action::Down,
+            White | Yellow | Red if !down && frame.captured >= self.changed + RELEASE => {
+                Action::Down
+            }
+            Unknown
+                if self
+                    .hold_line_lost
+                    .is_some_and(|at| frame.captured < at + HOLD) =>
+            {
+                Action::Keep
+            }
+            // Unknown may release once for safety, but cannot initiate another press.
             Red | Unknown if down && now >= self.changed + HOLD => Action::Up,
             _ => Action::Keep,
         }
+    }
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::{Action::*, Signal::*, *};
+
+    fn held() -> Reel {
+        let mut reel = Reel::new(Instant::now());
+        reel.latest = reel.start + Duration::from_millis(1990);
+        assert_eq!(step(&mut reel, 1990, White), Keep);
+        reel
+    }
+
+    fn step(reel: &mut Reel, ms: u64, signal: Signal) -> Action {
+        let captured = reel.start + Duration::from_millis(ms);
+        let frame = Frame {
+            seq: reel.seq + 1,
+            captured,
+            signal,
+        };
+        reel.observe(captured, true, frame)
+    }
+
+    #[test]
+    fn brief_white_gaps_do_not_release_a_long_hold() {
+        let mut reel = held();
+        for (ms, signal) in [
+            (2039, Unknown),
+            (2084, White),
+            (2130, Unknown),
+            (2223, White),
+        ] {
+            assert_eq!(step(&mut reel, ms, signal), Keep);
+        }
+        assert_eq!(step(&mut reel, 2270, Caught), Keep);
+        assert_eq!(step(&mut reel, 2318, Caught), End("caught"));
+    }
+
+    #[test]
+    fn sustained_loss_is_bounded_and_does_not_delay_red_or_safety_stops() {
+        let mut reel = held();
+        for ms in [2039, 2085, 2130, 2198] {
+            assert_eq!(step(&mut reel, ms, Unknown), Keep);
+        }
+        assert_eq!(step(&mut reel, 2199, Unknown), Up);
+        for (signal, expected) in [
+            (Red, Up),
+            (Blocked, End("blocked")),
+            (Dialogue, End("dialogue")),
+        ] {
+            let mut reel = held();
+            assert_eq!(step(&mut reel, 2039, Unknown), Keep);
+            assert_eq!(step(&mut reel, 2085, signal), expected);
+        }
+        let mut reel = held();
+        assert_eq!(step(&mut reel, 2039, Unknown), Keep);
+        assert_eq!(step(&mut reel, 2220, Unknown), End("stale"));
     }
 }
 
@@ -122,7 +202,7 @@ impl Camera {
                 if !bound.valid() {
                     return;
                 }
-                let Ok(mut source) = Source::new(bound.hwnd, rect) else {
+                let Ok(mut source) = Source::reel(bound.hwnd, rect) else {
                     return;
                 };
                 let mut detector = Detector::default();

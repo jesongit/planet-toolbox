@@ -251,3 +251,24 @@ fn replay_bites() {
     }
     assert_eq!(passed, 5);
 }
+
+#[test]
+fn sunset_long_lines_need_two_clear_flanks_and_a_slope() {
+    let mut detector = lines::Detector::default();
+    let water = [60, 85, 152, 255].repeat(1280 * 720);
+    for (color, expected) in [
+        ([226, 242, 253], Signal::White),
+        ([42, 208, 251], Signal::Yellow),
+    ] {
+        let mut image = water.clone();
+        stroke(&mut image, (390, 375), (780, 362), 1, color);
+        assert_eq!(detector.color(&image), expected);
+        for (y, radius) in [(375, 1), (362, 9)] {
+            let mut scene = water.clone();
+            stroke(&mut scene, (390, 375), (780, y), radius, color);
+            assert_eq!(detector.color(&scene), Signal::Unknown);
+        }
+        stroke(&mut image, (400, 250), (840, 470), 1, [20, 25, 245]);
+        assert_eq!(detector.color(&image), Signal::Red);
+    }
+}

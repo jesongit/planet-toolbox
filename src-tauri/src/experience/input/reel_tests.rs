@@ -86,14 +86,75 @@ fn uninterrupted_white_and_timeout() {
     assert_eq!(simulate(|_| Ok(Some(White)), None)[1].0, 45000);
 }
 #[test]
-fn danger_repeats_and_recovery_holds() {
-    for danger in [Red, Unknown] {
+fn white_and_yellow_switch_without_pulses() {
+    let events = simulate(
+        |t| {
+            Ok(Some(match t {
+                0..1000 => Yellow,
+                1000..2000 => White,
+                2000..3000 => Yellow,
+                3000..3120 => Unknown,
+                3120..4000 => Yellow,
+                4000..5000 => White,
+                _ => Caught,
+            }))
+        },
+        None,
+    );
+    assert_eq!(
+        events,
+        [(0, MOUSEEVENTF_LEFTDOWN), (5040, MOUSEEVENTF_LEFTUP)]
+    );
+}
+#[test]
+fn unknown_releases_once_and_only_known_color_can_repress() {
+    for color in [White, Yellow] {
         let events = simulate(
             |t| {
                 Ok(Some(match t {
-                    0..1400 => White,
-                    1400..2600 => danger,
-                    2600..6000 => White,
+                    0..1400 => color,
+                    1400..2600 => Unknown,
+                    2600..6000 => color,
+                    _ => Idle,
+                }))
+            },
+            None,
+        );
+        assert_eq!(
+            events,
+            [
+                (0, MOUSEEVENTF_LEFTDOWN),
+                (1560, MOUSEEVENTF_LEFTUP),
+                (2600, MOUSEEVENTF_LEFTDOWN),
+                (6040, MOUSEEVENTF_LEFTUP)
+            ]
+        );
+    }
+    let events = simulate(
+        |t| {
+            Ok(Some(match t {
+                0..1200 => Yellow,
+                1200..1240 => Red,
+                1240..2800 => Unknown,
+                _ => Caught,
+            }))
+        },
+        None,
+    );
+    assert_eq!(
+        events,
+        [(0, MOUSEEVENTF_LEFTDOWN), (1200, MOUSEEVENTF_LEFTUP)]
+    );
+}
+#[test]
+fn red_repeats_and_recovery_holds() {
+    for color in [White, Yellow] {
+        let events = simulate(
+            |t| {
+                Ok(Some(match t {
+                    0..1400 => color,
+                    1400..2600 => Red,
+                    2600..6000 => color,
                     _ => Idle,
                 }))
             },

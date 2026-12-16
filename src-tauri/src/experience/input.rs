@@ -639,10 +639,33 @@ pub(super) fn reel(
     diag::sent(Feature::Reel);
     diag::reel_event("down", "lift", Duration::ZERO, captured.elapsed());
     let mut camera = Camera::start(game, start)?;
+    use crate::codex::win::island::Task;
+    let _status = Task::Reel.begin();
+    Task::Reel.update("提竿控线".into(), "白黄按住 · 红线拉扯".into());
+    let mut shown = super::reel::Signal::Lift;
     control_reel(
         &mut button,
         start,
-        |now| camera.poll(now),
+        |now| {
+            let frame = camera.poll(now)?;
+            if let Some(frame) = &frame {
+                use super::reel::Signal;
+                if shown != frame.signal {
+                    shown = frame.signal;
+                    let stage = match shown {
+                        Signal::White => "白线 · 持续收线",
+                        Signal::Yellow => "黄线 · 持续收线",
+                        Signal::Red => "红线 · 调整拉力",
+                        Signal::Unknown => "等待确认线色",
+                        Signal::Lift => "提竿控线",
+                        Signal::Caught | Signal::Idle => "核对收杆结果",
+                        Signal::Dialogue | Signal::Blocked => "画面已切换",
+                    };
+                    Task::Reel.update(stage.into(), "白黄按住 · 红线拉扯".into());
+                }
+            }
+            Ok(frame)
+        },
         |down| {
             if !lease.valid() {
                 Some("cancelled")

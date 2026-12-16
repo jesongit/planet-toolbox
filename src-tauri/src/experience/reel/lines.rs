@@ -77,8 +77,69 @@ impl Detector {
         {
             Signal::White
         } else {
-            Signal::Unknown
+            self.long_line(image).unwrap_or(Signal::Unknown)
         }
+    }
+    // At sunset the water itself passes the wood test. Require an unbroken
+    // long filament with independent contrast against both banks of samples.
+    fn long_line(&self, image: &[u8]) -> Option<Signal> {
+        const SPAN: i32 = 224;
+        let at = |x: i32, y: i32| pixel(image, (y * 1280 + x) as usize);
+        let hue = |p: &[u8]| {
+            if matches::<false>(p) && p[0] >= 165 && p[1] >= 190 {
+                Some(Signal::White)
+            } else if p[2] >= 210 && p[1] >= 140 && p[1].saturating_sub(p[0]) >= 80 {
+                Some(Signal::Yellow)
+            } else {
+                None
+            }
+        };
+        for x in (248..824).step_by(24) {
+            let strong = |y: i32| {
+                let p = at(x, y);
+                let color = hue(p)?;
+                let contrast = |q: &[u8]| {
+                    p[1].saturating_sub(q[1]) >= 50
+                        && (color == Signal::Yellow || p[0].saturating_sub(q[0]) >= 55)
+                };
+                (contrast(at(x, y - 5)) && contrast(at(x, y + 5))).then_some(color)
+            };
+            for y in 205..460 {
+                let Some(color) = strong(y) else { continue };
+                for end in (y - 125).max(155)..=(y + 125).min(470) {
+                    if (end - y).abs() < 5 || hue(at(x + SPAN, end)) != Some(color) {
+                        continue;
+                    }
+                    let mut hits = 0;
+                    let mut gap = 0;
+                    for n in 0..=56 {
+                        let u = x + 4 * n;
+                        let v = y + ((end - y) * n + 28).div_euclid(56);
+                        let l = at(u, v - 5);
+                        let r = at(u, v + 5);
+                        if (-1..=1).any(|d| {
+                            let p = at(u, v + d);
+                            hue(p) == Some(color)
+                                && p[1].saturating_sub(l[1].max(r[1])) >= 50
+                                && (color == Signal::Yellow
+                                    || p[0].saturating_sub(l[0].max(r[0])) >= 55)
+                        }) {
+                            hits += 1;
+                            gap = 0;
+                        } else {
+                            gap += 1;
+                            if gap > 3 {
+                                break;
+                            }
+                        }
+                    }
+                    if hits >= 50 && gap <= 3 {
+                        return Some(color);
+                    }
+                }
+            }
+        }
+        None
     }
     fn find<const RED: bool, const SPAN: i32>(&mut self, image: &[u8]) -> bool {
         let short = SPAN < 48;
