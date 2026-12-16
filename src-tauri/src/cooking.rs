@@ -1,9 +1,10 @@
 //! Fixed-recipe cooking. Only the foreground game hotkey can start a session.
 pub(crate) mod desktop;
+mod ingredients;
 mod input;
 pub(crate) mod vision;
 use crate::{
-    codex::win,
+    codex::win::{self, island::Task},
     diagnostics::{self as diag, Feature, Reason},
     repeat::Repeat,
     timing::{self, cook},
@@ -167,12 +168,16 @@ pub fn request_start(app: &AppHandle, id: usize, pid: u32) {
     let _ = app.run_on_main_thread(move || start(handle, id, pid));
 }
 // The timer belongs to the UI thread. The worker never waits on the UI.
+type CookResult = Result<(), (&'static str, std::borrow::Cow<'static, str>)>;
+fn failure(reason: &'static str) -> (&'static str, std::borrow::Cow<'static, str>) {
+    (reason, win::explain(reason))
+}
 struct Worker {
     timer: usize,
     app: AppHandle,
     hidden: bool,
     anchor: win::NoticeAnchor,
-    task: thread::JoinHandle<Result<(), &'static str>>,
+    task: thread::JoinHandle<CookResult>,
 }
 thread_local! {
     static ACTIVE:RefCell<Option<Worker>>=const{RefCell::new(None)};
@@ -187,7 +192,13 @@ pub fn join() {
         unsafe {
             KillTimer(std::ptr::null_mut(), worker.timer);
         }
-        record_outcome(worker.task.join().unwrap_or(Err("烹饪线程异常退出")));
+        record_outcome(
+            worker
+                .task
+                .join()
+                .unwrap_or_else(|_| Err(failure("烹饪线程异常退出")))
+                .map_err(|e| e.0),
+        );
     }
 }
 unsafe extern "system" fn completed(_: HWND, _: u32, timer: usize, _: u32) {
@@ -198,7 +209,10 @@ unsafe extern "system" fn completed(_: HWND, _: u32, timer: usize, _: u32) {
     if ready && !EXITING.get() {
         if let Some(worker) = ACTIVE.take() {
             KillTimer(std::ptr::null_mut(), timer);
-            let outcome = worker.task.join().unwrap_or(Err("烹饪线程异常退出"));
+            let outcome = worker
+                .task
+                .join()
+                .unwrap_or_else(|_| Err(failure("烹饪线程异常退出")));
             finish(&worker.app, worker.anchor, worker.hidden, true, outcome);
         }
     }
@@ -215,7 +229,7 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         }
         if job.input_fault {
             drop(job);
-            win::notice(
+            win::island::Notice::Cooking.notify(
                 "自动输入已停用\n请手动按下再松开左键并重启工具箱",
                 cook::FAULT_NOTICE_MS,
             );
@@ -240,7 +254,7 @@ fn start(app: AppHandle, id: usize, pid: u32) {
             anchor,
             false,
             false,
-            Err("体验优化正在释放输入，请稍后重试"),
+            Err(failure("体验优化正在释放输入，请稍后重试")),
         );
         return;
     }
@@ -253,7 +267,13 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         )
     };
     if timer == 0 {
-        finish(&app, anchor, false, true, Err("无法启动烹饪计时器"));
+        finish(
+            &app,
+            anchor,
+            false,
+            true,
+            Err(failure("无法启动烹饪计时器")),
+        );
         return;
     }
     let hidden = win::hide_for_cooking(&app);
@@ -261,6 +281,11 @@ fn start(app: AppHandle, id: usize, pid: u32) {
     match thread::Builder::new()
         .name("cooking".into())
         .spawn(move || {
+            let _status = Task::Cooking.begin();
+            Task::Cooking.update(
+                "准备中 · 核对游戏窗口".into(),
+                ingredient_settings(confirm_quality, continue_on_ingredient_change),
+            );
             desktop::run(
                 &handle.state::<Control>(),
                 &handle.state::<std::sync::Arc<crate::experience::Control>>(),
@@ -270,6 +295,7 @@ fn start(app: AppHandle, id: usize, pid: u32) {
                 id,
                 pid,
             )
+            .map_err(failure)
         }) {
         Ok(task) => {
             ACTIVE.replace(Some(Worker {
@@ -284,7 +310,7 @@ fn start(app: AppHandle, id: usize, pid: u32) {
             unsafe {
                 KillTimer(std::ptr::null_mut(), timer);
             }
-            finish(&app, anchor, hidden, true, Err("无法启动烹饪任务"));
+            finish(&app, anchor, hidden, true, Err(failure("无法启动烹饪任务")));
         }
     }
 }
@@ -299,14 +325,31 @@ fn stop_reason(error: &str) -> Reason {
         "食材不足或出现探索按钮" => Reason::NoFood,
         "画面过期，已放弃点击" => Reason::Stale,
         "持续采集到黑屏，已停止烹饪" => Reason::Black,
-        desktop::LOST => Reason::Blocked,
+        desktop::LOST | win::FOREGROUND => Reason::Focus,
+        desktop::POINT_BLOCKED => Reason::PointCovered,
+        win::MOVED => Reason::WindowMoved,
+        win::OFFSCREEN => Reason::Offscreen,
+        win::OBSCURED => Reason::Obscured,
+        "食材区发生变化，请重新核对" => Reason::Ingredients,
+        "已返回菜单，未确认领奖" => Reason::RewardMissing,
+        "按钮位置无效"
+        | "无法移动鼠标"
+        | "无法检查鼠标位置"
+        | "系统未接受点击，请检查游戏与工具箱的运行权限" => {
+            Reason::ClickFailed
+        }
+        "食材画面不完整" | "采集画面不完整" => Reason::Incomplete,
+        "WGC 采集中断，已停止当前操作，请稍后重试"
+        | "WGC 采集失败，GDI 备用已关闭，请重试"
+        | "GDI 备用设置已变化，已停止当前采集，请重试" => Reason::CaptureFailed,
+        "画面采集超时，已丢弃过期帧" => Reason::Stale,
         "遇到高品质食材确认，请手动处理" | "未能定位高品质确认按钮，请手动处理" => {
             Reason::Confirm
         }
         _ => Reason::Failed,
     }
 }
-fn record_outcome(result: Result<(), &'static str>) {
+fn record_outcome(result: Result<(), &str>) {
     diag::enabled(Feature::Cooking, false);
     match result {
         Ok(()) => diag::sent(Feature::Cooking),
@@ -318,27 +361,27 @@ fn finish(
     anchor: win::NoticeAnchor,
     hidden: bool,
     paused: bool,
-    result: Result<(), &'static str>,
+    result: CookResult,
 ) {
     input::stop();
-    record_outcome(result);
+    record_outcome(result.as_ref().map(|_| ()).map_err(|e| e.0));
     let (message, input_fault) = {
         let state = app.state::<Control>();
         let mut job = state.0.lock().unwrap();
         job.finished = Some(Instant::now());
         let status = &mut job.status;
         status.phase = Phase::Finished;
-        status.message = result.err().unwrap_or("已完成").into();
+        status.message = match result {
+            Ok(()) => "已完成".into(),
+            Err((_, message)) => message.into_owned(),
+        };
         let limit = if status.rounds == 0 {
             "不限".into()
         } else {
             status.rounds.to_string()
         };
         (
-            format!(
-                "自动烹饪 · 已确认 {}/{} 轮\n{}",
-                status.done, limit, status.message
-            ),
+            format!("已确认 {}/{} 轮\n{}", status.done, limit, status.message),
             job.input_fault,
         )
     };
@@ -350,7 +393,7 @@ fn finish(
     } else if paused {
         crate::experience::resume_after_cooking(app);
     }
-    win::notice_at(anchor, &message, cook::FINISH_NOTICE_MS);
+    win::island::Notice::Cooking.show(anchor, &message, cook::FINISH_NOTICE_MS);
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -373,7 +416,7 @@ struct Session {
     skip_token: Option<u64>,
     skip_retry: Option<(Signal, Instant)>,
     pace: Repeat,
-    ingredients: Vec<u8>,
+    ingredients: ingredients::Guard,
     deadline: Instant,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -381,6 +424,15 @@ enum Action {
     Wait,
     Click(i32, i32),
     Complete,
+}
+fn ingredient_settings(confirm_quality: bool, continue_on_change: bool) -> String {
+    let quality = if confirm_quality { "开" } else { "关" };
+    let change = if continue_on_change {
+        "继续"
+    } else {
+        "停止"
+    };
+    format!("高品质{quality} · 换料{change}")
 }
 impl Session {
     fn new(rounds: u16, confirm_quality: bool, continue_on_ingredient_change: bool) -> Self {
@@ -396,9 +448,30 @@ impl Session {
             skip_token: None,
             skip_retry: None,
             pace: Repeat::default(),
-            ingredients: vec![],
+            ingredients: ingredients::Guard::default(),
             deadline: Instant::now() + cook::STEP_TIMEOUT,
         }
+    }
+    fn show_progress(&self) {
+        // done advances only after the menu reappears. Show the active round until then.
+        let current = self.done.saturating_add(1);
+        let rounds = if self.rounds == 0 {
+            format!("第 {current} 轮 · 不限")
+        } else {
+            format!("{current}/{} 轮", self.rounds)
+        };
+        let stage = match self.stage {
+            Stage::Menu => "等待开火",
+            Stage::Animation if self.confirmed => "已点高品质确认",
+            Stage::Animation => "等待出锅",
+            Stage::Result => "等待展示或领奖",
+            Stage::AfterFeast => "等待领奖",
+            Stage::Return => "等待返回菜单",
+        };
+        Task::Cooking.update(
+            format!("{rounds} · {stage}"),
+            ingredient_settings(self.confirm_quality, self.continue_on_ingredient_change),
+        );
     }
     fn message(&self) -> &'static str {
         match self.stage {
@@ -442,39 +515,19 @@ impl Session {
         self.skip_token = token;
     }
     fn interrupt(&mut self) {
+        self.ingredients.interrupt();
         self.skip_retry = None;
         self.previous = Signal::Wait;
         self.repeating = None;
     }
-    fn check_ingredients(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+    fn check_ingredients(&mut self, frame: &[u8], now: Instant) -> Result<bool, &'static str> {
         if frame.len() != 1280 * 720 * 4 {
             return Err("食材画面不完整");
         }
         if self.continue_on_ingredient_change {
-            return Ok(());
+            return Ok(true);
         }
-        // Same 110 × 425 region and per-channel difference test as cooking_demo.py.
-        let panel = frame
-            .chunks_exact(1280 * 4)
-            .skip(155)
-            .take(425)
-            .flat_map(|row| {
-                row[1150 * 4..1260 * 4]
-                    .chunks_exact(4)
-                    .flat_map(|p| p[..3].iter().copied())
-            });
-        if self.ingredients.is_empty() {
-            self.ingredients.extend(panel);
-        } else if panel
-            .zip(&self.ingredients)
-            .filter(|(a, b)| a.abs_diff(**b) > 28)
-            .count()
-            * 40
-            > self.ingredients.len()
-        {
-            return Err("食材区发生变化，请重新核对");
-        }
-        Ok(())
+        self.ingredients.check(frame, now)
     }
     // Recognition can propose a transition just as the user starts dragging.
     // A deferred click must not consume a round, confirmation or deadline.
@@ -538,15 +591,34 @@ impl Session {
             }
             _ => (),
         }
+        let returning = self.stage == Stage::Return;
+        let final_return =
+            returning && self.rounds != 0 && self.done.saturating_add(1) == u64::from(self.rounds);
+        let start = matches!(signal, Signal::Start(..));
+        if !start {
+            self.ingredients.interrupt();
+        }
+        if start
+            && !final_return
+            && (matches!(self.stage, Stage::Menu | Stage::Return) || self.repeating.is_some())
+        {
+            match self.check_ingredients(frame, now) {
+                Ok(true) => (),
+                Ok(false) => return Ok(Action::Wait),
+                Err(e) => {
+                    if returning && stable && e == "食材区发生变化，请重新核对" {
+                        self.done = self.done.saturating_add(1);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let ready = self.pace.ready(now);
         if self.repeating.is_some() {
             // Keep the first anchor fixed even as matching jitters slightly.
             // Only the current frame supplies the coordinates for this click.
             let (x, y) = match signal {
-                Signal::Start(x, y) => {
-                    self.check_ingredients(frame)?;
-                    (x, y)
-                }
+                Signal::Start(x, y) => (x, y),
                 Signal::Confirm(x, y) | Signal::Skip(x, y) | Signal::Reward(x, y) => (x, y),
                 _ => return Ok(Action::Wait),
             };
@@ -594,7 +666,6 @@ impl Session {
                         return Ok(Action::Complete);
                     }
                 }
-                self.check_ingredients(frame)?;
                 self.confirmed = false;
                 self.stage = Stage::Animation;
                 (x, y)
@@ -636,7 +707,10 @@ mod tests {
             let mut session = Session::new(2, true, false);
             session.set_skip(Some(1));
             session.stage = stage;
-            session.previous = signal;
+            assert_eq!(
+                session.step(&frame, signal, Instant::now()),
+                Ok(Action::Wait)
+            );
             let deadline = session.deadline;
             let now = Instant::now() + Duration::from_secs(1);
             assert_eq!(
@@ -706,6 +780,20 @@ mod tests {
             }
         }
         panic!("no first click for {target:?}")
+    }
+    #[test]
+    fn missed_capture_requires_two_new_reward_frames_without_extending_deadline() {
+        let frame = vec![0; 1280 * 720 * 4];
+        let mut s = burst(&frame, SKIP);
+        let deadline = s.session.deadline;
+        assert_eq!(s.step(&frame, REWARD), Ok(Action::Wait));
+        s.session.interrupt();
+        let resumed = s.ms + 160;
+        assert_eq!(s.at(&frame, REWARD, resumed), Ok(Action::Wait));
+        assert_eq!(s.session.deadline, deadline);
+        assert_eq!(s.step(&frame, REWARD), Ok(Action::Click(640, 680)));
+        assert_eq!(s.step(&frame, START), Ok(Action::Wait));
+        assert_eq!(s.step(&frame, START), Ok(Action::Complete));
     }
     #[test]
     fn cooking_without_skip_waits_for_playback_and_still_claims_rewards() {
@@ -972,6 +1060,9 @@ mod tests {
         assert_eq!(s.at(&frame, REWARD, t + 160), Ok(Action::Click(640, 680)));
         let mut s = burst(&frame, START);
         frame[155 * 1280 * 4..210 * 1280 * 4].fill(255);
+        for _ in 0..4 {
+            assert_eq!(s.step(&frame, START), Ok(Action::Wait));
+        }
         assert!(s.step(&frame, START).unwrap_err().contains("食材区"));
     }
     #[test]
@@ -1016,6 +1107,10 @@ mod tests {
         }
         for row in frame.chunks_exact_mut(1280 * 4).skip(170).take(60) {
             row[1150 * 4..1200 * 4].fill(255)
+        }
+        for _ in 0..4 {
+            assert_eq!(session.step(&frame, START), Ok(Action::Wait));
+            assert_eq!(session.session.done, 0);
         }
         assert!(session.step(&frame, START).unwrap_err().contains("食材区"));
         assert_eq!(session.session.done, 1);

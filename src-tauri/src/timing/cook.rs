@@ -6,6 +6,7 @@ pub(crate) const MENU: Duration = Duration::from_millis(200);
 pub(crate) const ANIMATION: Duration = Duration::from_millis(40);
 pub(crate) const RESULT: Duration = Duration::from_millis(80);
 pub(crate) const RETURN: Duration = Duration::from_millis(125);
+pub(crate) const INGREDIENT_VERIFY: Duration = Duration::from_millis(160);
 pub(crate) const VERIFY: Duration = Duration::from_millis(40);
 
 pub(crate) const POLL: Duration = Duration::from_millis(5);

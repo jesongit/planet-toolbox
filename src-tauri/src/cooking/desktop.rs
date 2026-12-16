@@ -19,7 +19,8 @@ use windows_sys::Win32::{
 };
 
 type Outcome<T = ()> = Result<T, &'static str>;
-pub(super) const LOST: &str = "游戏失焦、被遮挡或窗口位置发生变化";
+pub(super) const LOST: &str = "游戏已失焦或窗口已切换，请切回游戏后重试";
+pub(super) const POINT_BLOCKED: &str = "点击位置不属于游戏窗口，请移开鼠标附近的悬浮窗";
 fn stage_feature(signal: vision::Signal) -> Option<Feature> {
     use vision::Signal::*;
     match signal {
@@ -148,7 +149,7 @@ impl Game {
         if hwnd as usize != id || pid != expected_pid {
             return Err(LOST);
         }
-        let rect = unsafe { win::visible_client(hwnd, pid) }.map_err(|_| LOST)?;
+        let rect = unsafe { win::visible_client(hwnd, pid) }?;
         let (w, h) = (
             (rect.right - rect.left) as usize,
             (rect.bottom - rect.top) as usize,
@@ -158,7 +159,7 @@ impl Game {
         }
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         if dpi == 0 {
-            return Err(LOST);
+            return Err("无法获取游戏窗口缩放比例");
         }
         Ok(Self {
             check_cancel,
@@ -170,13 +171,13 @@ impl Game {
             h,
         })
     }
-    pub(crate) fn source(&self) -> Outcome<Source> {
+    pub(crate) fn shop_source(&self) -> Outcome<Source> {
         self.check()?;
-        Source::new(self.hwnd, self.rect)
+        Source::shop(self.hwnd, self.rect)
     }
     pub(crate) fn check(&self) -> Outcome {
         (self.check_cancel)()?;
-        let r = unsafe { win::visible_client(self.hwnd, self.pid) }.map_err(|_| LOST)?;
+        let r = unsafe { win::visible_client(self.hwnd, self.pid) }?;
         if unsafe { GetDpiForWindow(self.hwnd) } != self.dpi
             || (r.left, r.top, r.right, r.bottom)
                 != (
@@ -186,7 +187,7 @@ impl Game {
                     self.rect.bottom,
                 )
         {
-            return Err(LOST);
+            return Err(win::MOVED);
         }
         Ok(())
     }
@@ -216,7 +217,7 @@ impl Game {
         let guard = || {
             self.check()?;
             if unsafe { WindowFromPoint(point) } != self.hwnd {
-                return Err(LOST);
+                return Err(POINT_BLOCKED);
             }
             Ok(authorized() && !occupied(held))
         };
@@ -252,7 +253,10 @@ impl Game {
             };
             let pair = [mouse(MOUSEEVENTF_LEFTDOWN), mouse(MOUSEEVENTF_LEFTUP)];
             (self.check_cancel)()?;
-            if GetForegroundWindow() != self.hwnd || WindowFromPoint(point) != self.hwnd {
+            if WindowFromPoint(point) != self.hwnd {
+                return Err(POINT_BLOCKED);
+            }
+            if GetForegroundWindow() != self.hwnd {
                 return Err(LOST);
             }
             fresh(Instant::now(), captured, deadline)?;
@@ -283,12 +287,14 @@ impl Game {
         continue_on_ingredient_change: bool,
     ) -> Outcome {
         let mut session = Session::new(rounds, confirm_quality, continue_on_ingredient_change);
+        session.show_progress();
+        let mut displayed = (session.stage, session.confirmed, session.done);
         {
             let mut job = control.0.lock().unwrap();
             job.status.message = session.message().into();
         }
         self.check()?;
-        let mut source = Source::new(self.hwnd, self.rect)?;
+        let mut source = Source::cooking(self.hwnd, self.rect)?;
         let mut schedule = Schedule::new(Instant::now());
         let mut visibility_due = Instant::now();
         let mut black_since = None;
@@ -394,6 +400,11 @@ impl Game {
             }
             schedule.advance(&session, started, Instant::now());
             visibility_due = Instant::now() + cook::VISIBILITY;
+            let progress = (session.stage, session.confirmed, session.done);
+            if progress != displayed {
+                displayed = progress;
+                session.show_progress();
+            }
         }
     }
 }
@@ -425,7 +436,7 @@ pub(super) fn run(
     }
     input::check()?;
     if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
-        return Err(LOST);
+        return Err("无法确认游戏画面，请稍后重试");
     }
     let game = Game::bind(id, pid, input::check)?;
     game.cook(
@@ -451,6 +462,16 @@ mod tests {
         assert_eq!(stage_feature(Wait), None);
         assert_eq!(super::super::stop_reason("已手动停止"), Reason::Cancelled);
         assert_eq!(super::super::stop_reason("unknown"), Reason::Failed);
+        for (text, reason) in [
+            ("食材区发生变化，请重新核对", Reason::Ingredients),
+            ("已返回菜单，未确认领奖", Reason::RewardMissing),
+            ("无法移动鼠标", Reason::ClickFailed),
+            (POINT_BLOCKED, Reason::PointCovered),
+            (win::OBSCURED, Reason::Obscured),
+            (win::MOVED, Reason::WindowMoved),
+        ] {
+            assert_eq!(super::super::stop_reason(text), reason);
+        }
     }
     #[test]
     fn keyboard_and_drag_only_defer_clicks_until_release() {
@@ -510,6 +531,7 @@ mod tests {
         use vision::Signal::*;
         let t = Instant::now();
         let mut schedule = Schedule::new(t);
+        let frame = vec![0; 1280 * 720 * 4];
         for (stage, signal, idle_ms) in [
             (Stage::Menu, Start(1150, 660), 200),
             (Stage::Return, Start(1150, 660), 125),
@@ -520,13 +542,13 @@ mod tests {
             let mut session = Session::new(2, false, false);
             session.stage = stage;
             session.set_skip(Some(1));
-            assert_eq!(session.step(&[], signal, t), Ok(Action::Wait));
+            assert_eq!(session.step(&frame, signal, t), Ok(Action::Wait));
             schedule.advance(&session, t, t + Duration::from_millis(10));
             assert_eq!(schedule.due, t + Duration::from_millis(40));
             session.interrupt();
             schedule.advance(&session, t, t);
             assert_eq!(schedule.due, t + Duration::from_millis(idle_ms));
-            assert_eq!(session.step(&[], signal, t), Ok(Action::Wait));
+            assert_eq!(session.step(&frame, signal, t), Ok(Action::Wait));
         }
     }
     #[test]
@@ -534,15 +556,32 @@ mod tests {
         let t = Instant::now();
         let mut session = Session::new(2, false, false);
         let mut frame = vec![0; 1280 * 720 * 4];
-        session.check_ingredients(&frame).unwrap();
+        assert!(!session.check_ingredients(&frame, t).unwrap());
+        assert!(session.check_ingredients(&frame, t).unwrap());
         session.stage = Stage::Return;
         let start = vision::Signal::Start(1150, 660);
         assert_eq!(session.step(&frame, start, t), Ok(Action::Wait));
         let mut schedule = Schedule::new(t);
         schedule.advance(&session, t, t);
         frame.fill(255);
+        for delay in [0, 80, 159] {
+            assert_eq!(
+                session.try_step(
+                    &frame,
+                    start,
+                    schedule.due + Duration::from_millis(delay),
+                    |_, _| panic!()
+                ),
+                Ok(Action::Wait)
+            );
+        }
         assert_eq!(
-            session.try_step(&frame, start, schedule.due, |_, _| panic!()),
+            session.try_step(
+                &frame,
+                start,
+                schedule.due + Duration::from_millis(160),
+                |_, _| panic!()
+            ),
             Err("食材区发生变化，请重新核对")
         );
     }
