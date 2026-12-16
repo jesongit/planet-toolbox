@@ -11,7 +11,7 @@ function category(item: Entry) {
   return item.kind === 'crops' || item.kind === 'flowers' || item.section === 'plants' ? 'plants' : item.kind
 }
 type Hit = { name: string; key: string; value: number }
-export type Scan = { kind: Kind; proficiency?: boolean; record?: true; radiant?: true; hits: Hit[]; locked?: Pick<Hit, 'name' | 'key'>[] }
+export type Scan = { kind: Kind; proficiency?: boolean; record?: true; radiant?: true; hits: Hit[]; notched?: Pick<Hit, 'name' | 'key'>[]; unrated?: Pick<Hit, 'name' | 'key'>[]; locked?: Pick<Hit, 'name' | 'key'>[] }
 type Pattern = { name: string; pixels: Float32Array }
 type Box = { x: number; y: number; w: number; h: number }
 const W = 2560, H = 1440
@@ -35,7 +35,7 @@ type Glyph = { advance: number; x: number; y: number; w: number; h: number; pixe
 
 // Compose on the original baseline before cropping. A separate tight crop per character
 // would stretch short glyphs and erase the original spacing between adjacent letters.
-function compose(chars: string[], glyphs: Map<string, Glyph>) {
+function compose(chars: string[], glyphs: Map<string, Glyph>, gridQuotes = false) {
   const stride = (chars.length + 2) * 31, image = new Uint8Array(stride * 62)
   let cursor = 0, left = stride, right = -1, top = 62, bottom = -1
   for (const char of chars) {
@@ -50,7 +50,8 @@ function compose(chars: string[], glyphs: Map<string, Glyph>) {
       left = Math.min(left, start+i); right = Math.max(right, start+i)
       top = Math.min(top, j+y); bottom = Math.max(bottom, j+y)
     }
-    cursor += advance
+    // Furniture captions reserve a full CJK cell after the closing quote.
+    cursor += gridQuotes && char === '”' ? 124 : advance
   }
   if (right < left) throw Error('图鉴模板为空')
   // Same half-pixel bilinear sampling as the original offline whole-name resize.
@@ -89,10 +90,12 @@ export function decodeTemplates(data: ArrayBuffer) {
   }
   if (offset + 33 * 51 + 96 * 24 + 24 * 24 !== data.byteLength) throw Error('图鉴模板不完整')
   const words = new Map<number, Pattern[]>()
+  const quoted: Pattern[] = []
   for (const name of names) {
     const n = Array.from(name).length
     if (n > 10) continue
     if (!words.has(n)) words.set(n, [])
+    if (/^“[^”]+”.+$/.test(name)) quoted.push({ name, pixels: compose(Array.from(name), glyphs, true) })
     // Page titles touch only their own pixels. Name matching still compares every
     // candidate of the observed length, including runners-up in other categories.
     let pixels: Float32Array | undefined
@@ -103,7 +106,7 @@ export function decodeTemplates(data: ArrayBuffer) {
     offset += size
     return normalize(Float32Array.from(values))
   }
-  return { words, question: readMask(33*51), unlockTitle: readMask(96*24), unlockStar: readMask(24*24) }
+  return { words, quoted, question: readMask(33*51), unlockTitle: readMask(96*24), unlockStar: readMask(24*24) }
 }
 type Templates = ReturnType<typeof decodeTemplates>
 
@@ -237,6 +240,75 @@ function cardState(gray: Uint8Array, x: number, y: number, question: Float32Arra
   return uncertain ? 'uncertain' : 'unlocked'
 }
 
+// The bottom turn of the inset survives even when a special badge covers
+// its vertical edge. Probe the two sides of the curve, never the badge itself.
+const dishInset = [[54,70], [61,71], [67,73], [71,74], [75,75], [79,77], [82,79]]
+function hasDishInset(rgba: Uint8Array, width: number, height: number, x: number, y: number) {
+  const matches = (u: number, v: number, base: boolean) => {
+    const k = (Math.floor(v*height/H)*width + Math.floor(u*width/W))*4
+    return Math.abs(rgba[k] - (base ? 235 : 245)) <= 5 &&
+      Math.abs(rgba[k+1] - (base ? 233 : 245)) <= 4 &&
+      Math.abs(rgba[k+2] - (base ? 213 : 229)) <= 6
+  }
+  for (let dy = -3; dy <= 3; dy++) {
+    let count = 0
+    for (const [u, v] of dishInset) {
+      const edge = y - v + dy
+      if (matches(x+u, edge-4, true) && matches(x+u, edge+4, false)) count++
+    }
+    if (count >= 6 && matches(x+54, y-73+dy, true) && matches(x+79, y-73+dy, false) &&
+      matches(x+76, y-85+dy, true) && matches(x+50, y-81+dy, true)) return true
+  }
+  return false
+}
+
+// Locked cards can have different corner badges. Require affirmative evidence
+// from the dish and the base on the ordinary recipe grid only.
+function dishState(gray: Uint8Array, rgba: Uint8Array, width: number, height: number,
+  x: number, y: number, state: ReturnType<typeof cardState>) {
+  if (state === 'uncertain') return state
+  // The central icon excludes the rim, difficulty text and question area.
+  let colored = 0
+  for (let dy = 112; dy <= 204; dy += 4) for (let dx = -60; dx <= 60; dx += 4) {
+    if (y - dy < 160) continue
+    const k = (Math.floor((y-dy)*height/H)*width + Math.floor((x+dx)*width/W))*4
+    const r = rgba[k], g = rgba[k+1], b = rgba[k+2]
+    if (Math.max(r,g,b) - Math.min(r,g,b) > 40) colored++
+  }
+  // Check the transition from the shaded base to the pale page.
+  const rim = (sign: number) => {
+    let matched = 0
+    for (const [dx, dy] of [[74,74], [87,79], [97,85], [107,91], [115,99]]) {
+      const i = (y-dy)*W + x + sign*dx
+      const inside = gray[i-7*W], outside = gray[i+7*W]
+      if (inside >= 135 && outside >= 235 && outside - inside >= 14) matched++
+    }
+    return matched >= 4
+  }
+  const shaded = gray[(y-78)*W+x] < 224 && gray[(y-78)*W+x-30] < 224 && gray[(y-78)*W+x+30] < 224
+  if (state === 'locked') return colored >= 20 || shaded ? 'uncertain' : state
+  // Resampling can bleed badge pixels into the last arc probes. Retest
+  // the full pattern slightly inward, only for the non-destructive report.
+  if (!shaded && colored < 20 && [0, 3, 6].some(dx => hasDishInset(rgba, width, height, x-dx, y))) return 'notched'
+  if (colored < 20 || !shaded || !rim(-1)) return 'uncertain'
+  if (rim(1)) return 'unlocked'
+  // A special dish keeps its badge after unlocking. Verify the exposed lower
+  // arc and its gradient independently of the badge artwork. A blank corner
+  // or a missing right side alone must never authorize an import.
+  if (colored < 100 || hasDishInset(rgba, width, height, x, y)) return 'uncertain'
+  // Sample the center, clear of either corner and the dish itself.
+  for (const dx of [-32, -16, 0, 16, 32]) {
+    const p = (y-74)*W+x+dx
+    if (gray[p] < 135 || gray[p] >= 224 || gray[p-16*W]-gray[p] < 8) return 'uncertain'
+  }
+  for (const [dx, dy] of [[30, 67], [44, 68], [56, 70], [66, 72], [74, 74]]) {
+    const p = (y-dy)*W+x+dx
+    const base = gray[p-5*W], page = gray[p+6*W]
+    if (base < 135 || page < 235 || page-base < 20 || gray[p-22*W]-base < 8) return 'uncertain'
+  }
+  return 'unlocked'
+}
+
 // Manual grid only. Probe the strokes and counters of M, A and X separately on
 // their dark backing. Neither three gold stars nor a solid gold strip qualifies.
 const maxLetters = [
@@ -246,7 +318,9 @@ const maxLetters = [
 ]
 function maxBadge(gray: Uint8Array, gold: Int16Array, x: number, y: number) {
   let backing = false
-  for (let dy = -3; dy <= 3; dy++) for (let dx = -4; dx <= 4; dx++) {
+  // The selected card lowers its caption by about 5 normalized pixels.
+  // Search upward too, still requiring every letter, counter and dark backing.
+  for (let dy = -10; dy <= 3; dy++) for (let dx = -4; dx <= 4; dx++) {
     const center = (y-51+dy)*W + x+dx
     if (gray[center-45] > 145 || gray[center+40] > 145 || gray[center-15*W] > 145) continue
     if (gray[center-25*W] > 165 && gray[center+23*W] > 165) backing = true
@@ -482,6 +556,83 @@ function sampleFrame(rgba: Uint8Array, width: number, height: number, source: Bo
   return target
 }
 
+function matchGridName(gray: Uint8Array, box: Box, templates: Templates) {
+  const n = Math.round(box.w / 34.7), pixels = sample(gray, box, n)
+  let best = 0, runner = 0, name = ''
+  for (const pattern of templates.words.get(n) ?? []) {
+    const score = dot(pixels, pattern.pixels)
+    if (score > best) { runner = best; best = score; name = pattern.name }
+    else runner = Math.max(runner, score)
+  }
+  // At small scales a one-pixel crop offset can dominate the difference between two short names.
+  if (best > .60 && (best < .78 || best - runner < .06)) {
+    const shifts = [-1, 0, 1].flatMap(dx => [-1, 0, 1].map(dy => sample(gray, { ...box, x: box.x + dx, y: box.y + dy }, n)))
+    best = runner = 0
+    for (const pattern of templates.words.get(n) ?? []) {
+      const score = Math.max(...shifts.map(p => dot(p, pattern.pixels)))
+      if (score > best) { runner = best; best = score; name = pattern.name }
+      else runner = Math.max(runner, score)
+    }
+  }
+  return { name, best, runner }
+}
+
+// A closing quote leaves a wider gap before the suffix. Only join these
+// fragments for a complete quoted furniture match, never for ordinary text.
+function quotedFurniture(gray: Uint8Array, labels: Box[], templates: Templates) {
+  const found = new Map<Box, { name: string; best: number; runner: number }>()
+  for (const a of labels) for (const b of labels) {
+    const gap = b.x - a.x - a.w
+    if (gap < 13 || gap > 24 || Math.abs(a.y - b.y) > 3 || Math.abs(a.h - b.h) > 3) continue
+    const top = Math.min(a.y, b.y), w = b.x + b.w - a.x
+    const box = { x: a.x, y: top, w, h: Math.max(a.y + a.h, b.y + b.h) - top }
+    // Verify ink at the top and whitespace below both punctuation marks.
+    const quote = (left: number) => {
+      let ink = 0, below = 0
+      for (let j = 0; j < 28; j++) for (let i = 0; i < 12; i++) {
+        if (gray[(a.y + j)*W + left + i] < 150) {
+          if (j < 14) ink++
+          else below++
+        }
+      }
+      return ink >= 15 && below <= 3
+    }
+    if (!quote(a.x) || !quote(a.x + a.w - 12)) continue
+    let best = 0, runner = 0, name = ''
+    for (const pattern of templates.quoted) {
+      const n = Array.from(pattern.name).length
+      const suffix = Array.from(pattern.name.split('”')[1]).length
+      if (Math.abs(w - (n - .5)*34.7) > 6 || Math.abs(b.w - suffix*34.7) > 6) continue
+      let score = 0
+      for (const l of [-1, 0, 1]) for (const r of [-1, 0, 1]) {
+        score = Math.max(score, dot(sample(gray, { ...box, x: a.x+l, w: w+r-l }, n), pattern.pixels))
+      }
+      if (score > best) { runner = best; best = score; name = pattern.name }
+      else runner = Math.max(runner, score)
+    }
+    if (best >= .82 && best - runner >= .055) found.set(box, { name, best, runner })
+  }
+  return found
+}
+
+type GridAnchor = { x: number; y: number; key: string }
+// Both coastal creatures and regular dishes have names shared with special entries.
+// Only a matching run of the default grid can identify the ordinary key. Never
+// infer an unseen card, clear a duplicate, or use a resolved duplicate as proof.
+function gridConfirms(card: GridAnchor, anchors: GridAnchor[], order: Entry[]) {
+  const index = order.findIndex(e => e.key === card.key)
+  if (index < 0) return false
+  const seen = new Set<number>()
+  for (const anchor of anchors) {
+    if (Math.abs(anchor.y - card.y) > 8) continue
+    const offset = Math.round((anchor.x - card.x) / 368.7)
+    if (!offset || Math.abs(anchor.x - card.x - offset * 368.7) > 12 ||
+      order[index + offset]?.key !== anchor.key) return false
+    if (Math.abs(offset) <= 2) seen.add(offset)
+  }
+  return seen.size >= 2
+}
+
 export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entry[], recipes?: ReturnType<typeof decodeCooking>): Scan {
   const { gray, gold, small } = frame(buffer)
   const unlock = unlockScan(gray, gold, templates, items)
@@ -493,59 +644,112 @@ export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entr
   for (const item of items) if (category(item) === kind && item.max) entries.set(item.name, entries.has(item.name) ? null : item)
   const hits = new Map<string, Hit>()
   const locked = new Map<string, Pick<Hit, 'name' | 'key'>>()
-  for (const box of gridLabels(gray, winter)) {
+  const notched: NonNullable<Scan['notched']> = []
+  const unrated = new Map<string, Pick<Hit, 'key' | 'name'>>()
+  const anchors: GridAnchor[] = [], pending: (GridAnchor & Hit)[] = []
+  const header = new DataView(buffer), width = header.getUint32(0, true), height = header.getUint32(4, true)
+  const rgba = new Uint8Array(buffer, 8)
+  let order: Entry[] | undefined
+  const labels = gridLabels(gray, winter)
+  const quoted = kind === 'furniture' && !winter ? quotedFurniture(gray, labels, templates) : undefined
+  if (quoted) labels.push(...quoted.keys())
+  for (const box of labels) {
     const { w, h } = box, x = box.x + (w >> 1), y = box.y + (h >> 1)
     if (h > 39 || y < 265) continue
     // Crops and flowers have group headings and a wider left margin than trees and materials.
     const aligned = (first: number) => Math.abs(x - first - 368.7 * Math.round((x - first) / 368.7)) <= 14
     if (!winter && (kind === 'plants' ? !aligned(334) && !aligned(306) :
       !aligned(kind === 'creatures' || kind === 'cooking' ? 334 : 306))) continue
-    const n = Math.round(w / 34.7), pixels = sample(gray, box, n)
-    let best = 0, runner = 0, name = ''
-    for (const pattern of templates.words.get(n) ?? []) {
-      const score = dot(pixels, pattern.pixels)
-      if (score > best) { runner = best; best = score; name = pattern.name }
-      else runner = Math.max(runner, score)
-    }
-    // At small scales a one-pixel crop offset can dominate the difference between two short names.
-    if (best > .60 && (best < .78 || best - runner < .06)) {
-      const shifts = [-1, 0, 1].flatMap(dx => [-1, 0, 1].map(dy => sample(gray, { ...box, x: box.x + dx, y: box.y + dy }, n)))
-      best = runner = 0
-      for (const pattern of templates.words.get(n) ?? []) {
-        const score = Math.max(...shifts.map(p => dot(p, pattern.pixels)))
-        if (score > best) { runner = best; best = score; name = pattern.name }
-        else runner = Math.max(runner, score)
-      }
-    }
-    const item = entries.get(name)
+    const { best: score, runner: next, name } = quoted?.get(box) ?? matchGridName(gray, box, templates)
+    let best = score, runner = next
+    let item = entries.get(name)
     // Animal labels have an independent star check. Keep stricter thresholds for other categories.
-    const minScore = kind === 'creatures' && new DataView(buffer).getUint32(0, true) <= 1440 ? .70 : .76
-    if (!item || best < minScore || best - runner < .045) continue
+    const minScore = kind === 'creatures' && width <= 1440 ? .70 : .76
+    if (best < minScore || best - runner < .045) continue
+    const duplicate = item === null
+    if (duplicate && (kind === 'creatures' || kind === 'cooking') && !winter) {
+      // Downsampling can trim one side of a label. Recheck both edges against
+      // the full dictionary without changing the winning name or its cutoffs.
+      if (best < .82 && width <= 1440) {
+        const n = Math.round(w / 34.7)
+        const edges = [-1, 0, 1].flatMap(l => [-1, 0, 1].map(r =>
+          sample(gray, { ...box, x: box.x + l, w: box.w + r - l }, n)))
+        for (const pattern of templates.words.get(n) ?? []) {
+          const score = Math.max(...edges.map(p => dot(p, pattern.pixels)))
+          if (pattern.name === name) best = Math.max(best, score)
+          else runner = Math.max(runner, score)
+        }
+      }
+      if (best < .82 || best - runner < .055) continue
+      const matches = items.filter(e => e.kind === kind && e.max && e.name === name)
+      const special = kind === 'creatures' ? /^creatures:48\d{3}$/ : /^cooking:214\d{4}$/
+      const regular = kind === 'creatures' ? /^creatures:43\d{3}$/ : /^cooking:211\d{4}$/
+      if (matches.length !== 2 || !matches.some(e => special.test(e.key))) continue
+      order ??= items.filter(e => e.kind === kind && regular.test(e.key))
+      item = order.find(e => e.name === name)
+    }
+    if (!item) continue
     if (kind === 'plants' && !aligned(item.section === 'plants' ? 306 : 334)) continue
-    if (!winter) {
-      if (!visibleCard(kind, item, box, x, y)) continue
-      const state = cardState(gray, x, y, templates.question, kind)
+    if (!winter && !visibleCard(kind, item, box, x, y)) continue
+    const certain = !duplicate && best >= .82 && best - runner >= .055
+    let value = 1
+    if (kind === 'creatures') {
+      const max = maxBadge(gray, gold, x, y)
+      if (max === 0) continue // Partial MAX cannot be read as stars or absence.
+      value = max ?? stars(gold, x, y, winter)
+      const question = !winter && cardState(gray, x, y, templates.question, kind) === 'locked'
+      if (!value) {
+        // Broken stars and occlusions are not a clear, empty rating strip.
+        if (!certain) continue
+        let clear = true
+        for (let dy = -58; dy <= -40 && clear; dy++) for (let dx = -43; dx <= 43; dx++) {
+          const p = (y+dy)*W+x+dx
+          if (gold[p] > 55 || gray[p] < 150) { clear = false; break }
+        }
+        if (clear) (question ? locked : unrated).set(item.key, { key: item.key, name })
+        continue
+      }
+      if (question) continue // Conflicting positive signals.
+    } else if (!winter) {
+      const mark = cardState(gray, x, y, templates.question, kind)
+      const state = kind === 'cooking' ? dishState(gray, rgba, width, height, x, y, mark) : mark
       if (state !== 'unlocked') {
-        if (state === 'locked' && best >= .82 && best - runner >= .055 &&
-          !(kind === 'creatures' && (maxBadge(gray, gold, x, y) !== undefined || stars(gold, x, y, false)))) {
+        if (state === 'notched' && certain) notched.push({ key: item.key, name })
+        if (state === 'locked' && certain) {
           locked.set(item.key, { key: item.key, name })
+          if (kind === 'cooking') anchors.push({ x, y, key: item.key })
         }
         continue
       }
     }
-    const value = kind === 'creatures' ? maxBadge(gray, gold, x, y) ?? stars(gold, x, y, winter) : 1
-    if (value > item.max) continue
+    if (!value || value > item.max) continue
+    if (duplicate) {
+      pending.push({ x, y, key: item.key, name, value })
+      continue
+    }
+    if ((kind === 'creatures' || kind === 'cooking') && !winter) anchors.push({ x, y, key: item.key })
     if (value > (hits.get(item.key)?.value ?? 0)) hits.set(item.key, { name, key: item.key, value })
   }
+  for (const card of pending) {
+    const { key, name, value } = card
+    if (order && pending.filter(c => c.key === key).length === 1 && gridConfirms(card, anchors, order)) {
+      hits.set(key, { key, name, value })
+    }
+  }
   const scan: Scan = { kind, hits: [...hits.values()] }
+  if (unrated.size) scan.unrated = [...unrated.values()]
+  if (notched.length) scan.notched = notched
   if (locked.size) scan.locked = [...locked.values()]
   return scan
 }
 
-export function mergeScan({ kind, hits, proficiency, locked = [] }: Scan, current: Record<string, number>) {
+export function mergeScan({ kind, hits, proficiency, locked = [], notched = [], unrated = [] }: Scan, current: Record<string, number>) {
   const marks = { ...current }, changes: string[] = [], existing: string[] = []
   const removed = new Map<string, string>()
   const confirmed = proficiency ? [] : locked.filter(entry => !hits.some(hit => hit.key === entry.key))
+  // An inset or missing rating alone never authorizes deleting existing journal data.
+  const special = [...notched, ...unrated].filter(e => !hits.some(h => h.key === e.key) && !confirmed.some(c => c.key === e.key))
+  const lockedCount = confirmed.length + special.length
   for (const { key, name } of confirmed) {
     if (!marks[key]) continue
     delete marks[key]
@@ -562,16 +766,17 @@ export function mergeScan({ kind, hits, proficiency, locked = [] }: Scan, curren
   }
   const unit = proficiency ? '道' : '个'
   const title = proficiency ? '菜肴熟练度' : categories[kind]
-  const summary = `识别到${title} ${hits.length + confirmed.length} ${unit}，新增 ${added} ${unit}` +
+  const summary = `识别到${title} ${hits.length + lockedCount} ${unit}，新增 ${added} ${unit}` +
     (upgraded ? `，升星 ${upgraded} ${unit}` : '') +
-    (confirmed.length ? `，未解锁 ${confirmed.length} 个，清除 ${removed.size} 个` : '')
+    (lockedCount ? `，未解锁 ${lockedCount} 个，清除 ${removed.size} 个` : '')
   const body = proficiency
     ? [4, 3, 2, 1].flatMap(level => {
         const names = hits.filter(hit => hit.value === level).map(hit => hit.name)
         return names.length ? [`${['', '入门', '掌握', '熟练', '完美'][level]} ${level}星　${names.join('、')}`] : []
       }).join('　·　') || '请让菜肴图标和下方熟练度标识完整显示'
     : [removed.size ? `未解锁，已清除　${[...removed.values()].join('、')}` : '',
-        hits.length ? (confirmed.length ? '已解锁　' : '') + [...changes, ...existing].join('、') : '',
+        special.length ? `未解锁，保留原记录　${special.map(e => e.name).join('、')}` : '',
+        hits.length ? (lockedCount ? '已解锁　' : '') + [...changes, ...existing].join('、') : '',
       ].filter(Boolean).join('　·　') || (confirmed.length ? '未解锁条目均未标记，无需清除' : '请确保名称和物品底板完整可见')
   return { marks, removed: [...removed.keys()], changed: changes.length > 0 || removed.size > 0, message: `${summary}\n${body}` }
 }

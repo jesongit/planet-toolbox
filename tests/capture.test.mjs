@@ -92,14 +92,107 @@ function grid(title, name, x, centerY = 500) {
   }
   label(title,190-x,45-centerY)
   label(name,-Math.floor((Math.round(name.length*34.7)-3)/2),-16)
+  // Recipe cards need affirmative icon and base evidence in addition to text.
+  function dish(dx = 0, color = true, intact = true) {
+    for (let u = -122; u <= 122; u++) {
+      const edge = 67 + Math.round(32 * (Math.abs(u)/115)**3)
+      for (let v = 55; v <= 194; v++) {
+        let rgb = [245,245,245]
+        if (v >= edge && (intact || u < 80)) rgb = [190,201,210]
+        if (v > 115 && Math.abs(u) < 55) rgb = color ? [218,136,45] : [160,160,160]
+        paint(dx+u,-v,rgb)
+      }
+    }
+  }
+  if (title === '菜肴') dish()
   function lock(top = title === '菜肴' ? -112 : -94) {
+    if (title === '菜肴') {
+      for (let u = -122; u <= 122; u++) for (let v = 55; v <= 194; v++) paint(u,-v,[235,235,235])
+    }
     templates.question.forEach((v,i) => {
       const shade = Math.min(255, Math.max(0,Math.round(235+500*v)))
       paint(104+i%33, top+Math.floor(i/33), [shade,shade,shade])
     })
   }
-  return { frame, paint, lock, scan: () => recognize(frame, templates, items) }
+  return { frame, paint, label, dish, lock, scan: () => recognize(frame, templates, items) }
 }
+
+test('菜肴底座缺角、图标灰暗、问号遮挡和图文冲突都不增删', () => {
+  const card = grid('菜肴', '卡拉红汁炖肉', 1809)
+  const key = items.find(i => i.name === '卡拉红汁炖肉').key
+  const skip = () => {
+    const scan = card.scan()
+    assert.deepEqual(scan, { kind: 'cooking', hits: [] })
+    assert.deepEqual(mergeScan(scan, { [key]: 3 }).marks, { [key]: 3 })
+  }
+  card.dish(0, true, false)
+  skip()
+  card.dish(0, false, true)
+  skip()
+  card.lock()
+  assert.equal(card.scan().locked[0].key, key)
+  for (let u = 80; u < 140; u++) for (let v = -125; v < -55; v++) card.paint(u,v,[70,50,100])
+  skip()
+  card.lock()
+  for (let u = -40; u < 40; u++) for (let v = -190; v < -130; v++) card.paint(u,v,[209,95,42])
+  skip()
+})
+
+test('竹香苹果冰解锁后仍有角标，须有彩色菜肴、左弧和下沿渐变', () => {
+  const name = '竹香苹果冰', card = grid('菜肴', name, 702)
+  const key = items.find(i => i.name === name).key
+  card.dish(0, true, false)
+  for (let u = 88; u <= 140; u++) for (let v = 76; v <= 118; v++) card.paint(u,-v,[65,43,33])
+  assert.deepEqual(card.scan().hits, [])
+  for (let u = -40; u < 80; u++) {
+    const edge = 67 + Math.round(32 * (u/115)**3)
+    for (let v = edge; v <= 108; v++) {
+      const shade = 163 + v - edge
+      card.paint(u,-v,[shade,shade,shade])
+    }
+  }
+  const scan = card.scan()
+  assert.deepEqual(scan.hits, [{ key, name, value: 1 }])
+  assert.equal(mergeScan(scan, { [key]: 3 }).marks[key], 3)
+})
+
+test('特殊角标匹配内弧和底色，报告未解锁但保留旧星级，色差和直边不能代替内弧', () => {
+  const name = '卡拉红汁炖肉', card = grid('菜肴', name, 1809)
+  const key = items.find(i => i.name === name).key
+  for (const [curve, color] of [[true,true], [false,true], [true,false]]) {
+    for (let u = -122; u <= 140; u++) for (let v = 50; v <= 210; v++) {
+      const edge = curve ? 69 + Math.round(10*((u-35)/47)**2) : 73
+      const rgb = u >= 86 && v > 74 && v < 114 ? [70,42,72] :
+        v < edge ? [245,245,229] : color ? [235,233,213] : [235,233,229]
+      card.paint(u,-v,rgb)
+    }
+    const scan = card.scan()
+    assert.deepEqual(scan.hits, [])
+    assert.equal(scan.locked, undefined)
+    const result = mergeScan(scan, { [key]: 3 })
+    assert.equal(result.changed, false)
+    assert.equal(result.marks[key], 3)
+    if (curve && color) {
+      assert.deepEqual(scan.notched, [{ key, name }])
+      assert.match(result.message, /未解锁，保留原记录　卡拉红汁炖肉/)
+    } else assert.equal(scan.notched, undefined)
+  }
+})
+
+test('谷物粥须有同排常规菜谱佐证，只录常规编号，不录秘制或清除同名项', () => {
+  const card = grid('菜肴','谷物粥',334)
+  const matches = () => card.scan().hits.filter(h => h.name === '谷物粥')
+  assert.deepEqual(matches(), [])
+  card.label('果蔬沙拉', 369-68, -16)
+  card.dish(369)
+  assert.deepEqual(matches(), [])
+  card.label('乡野粥', 737-50, -16)
+  card.dish(737)
+  assert.deepEqual(matches(), [{ key:'cooking:2110030', name:'谷物粥', value:1 }])
+  card.lock()
+  assert.deepEqual(matches(), [])
+  assert.equal(card.scan().locked, undefined)
+})
 
 test('明确未解锁时只清除当前图鉴对应记录，纯清除也保存并提示，重复扫描不再清除', () => {
   for (const [title, name, x] of [['家具', '向日葵茶几', 1781], ['菜肴', '满满大烩菜', 1809], ['植物', '竹子', 306], ['服饰', '星野之境礼服裙', 1412]]) {
@@ -185,21 +278,80 @@ test('植物区分两种网格、同名材料、非正式名称和可见名称�
   assert.deepEqual(grid('植物', '粉红工具箱', 306).scan().hits, [])
 })
 
+test('家具全角引号保留后缀，缺引号、截断和问号不得录入', () => {
+  for (const name of ['“庆祝开业”沙发', '“博古通今”椅']) {
+    const card = grid('家具', '红衫鱼', 306)
+    const pattern = templates.quoted.find(p => p.name === name)
+    const width = Math.round((name.length - .5)*34.7) - 2, left = 8 - (width >> 1)
+    for (let j = 0; j < 32; j++) for (let i = 0; i < width; i++) {
+      const cols = 24*name.length
+      const ink = pattern.pixels[Math.floor((j+.5)*24/32)*cols + Math.floor((i+.5)*cols/width)] > 0
+      card.paint(left+i, j-16, ink ? [85,70,52] : [245,245,245])
+    }
+    assert.deepEqual(card.scan().hits.map(h => h.name), [name])
+    const original = card.frame.slice(0)
+    for (const start of [0, width-24]) {
+      for (let j = -16; j < 16; j++) for (let i = start; i < start+16; i++) card.paint(left+i,j,[245,245,245])
+      assert.deepEqual(card.scan().hits, [])
+      new Uint8Array(card.frame).set(new Uint8Array(original))
+    }
+    card.lock()
+    assert.deepEqual(card.scan().hits, [])
+  }
+})
+
+test('海岸生物同名须同排至少两个独立邻格吻合，孤立、错行、冲突和问号不写', () => {
+  const card = grid('生物', '胜利黎明蟹', 703)
+  function add(dx, name, dy = 0) {
+    if (name) card.label(name, dx - Math.floor((Math.round(name.length * 34.7) - 3) / 2), dy - 16)
+    for (let y = -6; y <= 6; y++) for (let x = -5; x <= 5; x++) card.paint(dx+x,dy+y-49,[255,225,110])
+  }
+  const crab = () => card.scan().hits.filter(h => h.name === '胜利黎明蟹')
+  add(0)
+  assert.deepEqual(crab(), [])
+  add(368, '美人虾')
+  add(737, '汉堡贝', 390)
+  assert.deepEqual(crab(), [])
+  add(737, '汉堡贝')
+  assert.deepEqual(crab(), [{ name:'胜利黎明蟹', key:'creatures:43036', value:1 }])
+  add(-369, '寄居蟹')
+  assert.deepEqual(crab(), [])
+  card.lock()
+  assert.equal(card.scan().locked, undefined)
+})
+
+test('生物空白星级区按未解锁报告，残星跳过，有完整问号才清除原进度', () => {
+  const name = '红衫鱼', key = items.find(i => i.name === name).key
+  const card = grid('生物', name, 334)
+  const empty = card.scan()
+  assert.deepEqual(empty.unrated, [{ name, key }])
+  assert.match(mergeScan(empty, {}).message, /未解锁 1 个/)
+  assert.equal(mergeScan(empty, { [key]: 4 }).marks[key], 4)
+  card.lock()
+  assert.deepEqual(mergeScan(card.scan(), { [key]: 4 }).removed, [key])
+  card.paint(16, -49, [255,225,110])
+  assert.deepEqual(card.scan(), { kind: 'creatures', hits: [] })
+})
+
 test('仅手动完整 MAX 记焕彩，缺字、问号、纯色横条跳过，普通星不覆盖焕彩', () => {
   const card = grid('生物','红衫鱼',334)
   const gold = [255,225,110], dark = [91,70,48]
-  function badge(letters) {
+  function badge(letters, shift = 0) {
     for (let j=-17;j<=15;j++) for (let i=-50;i<=46;i++) {
       const m = Math.abs(i+27), a = Math.abs(i), cross = Math.abs(i-24)
       const ink = (letters.includes('M') && (Math.abs(m-10-j/5)<4 || Math.abs(m-3+j/3)<3)) ||
         (letters.includes('A') && (Math.abs(a-5-j/3)<4 || (j>=3 && j<=6 && a<7))) ||
         (letters.includes('X') && Math.abs(cross-Math.abs(j)*.7)<4)
-      card.paint(i,j-51,Math.abs(j)<=10 && (ink || letters==='solid') ? gold : dark)
+      card.paint(i,j-51+shift,Math.abs(j)<=10 && (ink || letters==='solid') ? gold : dark)
     }
   }
   for (const text of ['MA','AX','MX','solid','']) {
     badge(text)
     assert.deepEqual(card.scan().hits, [], text)
+  }
+  for (const text of ['MA','AX','MX','solid','MAX']) {
+    badge(text, -8)
+    assert.deepEqual(card.scan().hits.map(h => h.value), text === 'MAX' ? [4] : [])
   }
   badge('MAX')
   const scan = card.scan(), item = items.find(i => i.name === '红衫鱼')

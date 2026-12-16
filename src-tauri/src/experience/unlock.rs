@@ -131,8 +131,7 @@ impl Target {
         Self::check(hwnd, pid)
     }
     fn check(hwnd: HWND, pid: u32) -> Result<Self, &'static str> {
-        let rect =
-            unsafe { win::visible_unlock_client(hwnd, pid, Crop::screen) }.map_err(|_| BLOCKED)?;
+        let rect = unsafe { win::visible_unlock_client(hwnd, pid, Crop::screen) }?;
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         if dpi == 0 {
             return Err(BLOCKED);
@@ -305,6 +304,13 @@ impl Feedback {
     fn end(&mut self) -> Option<String> {
         std::mem::take(self).deferred
     }
+    // One slow observation does not settle a still-visible banner. Retain the
+    // failure for departure, allowing a new, independent pair to supersede it.
+    fn retry_expired(&mut self) {
+        if self.deferred.is_some() {
+            self.deferred = Some(EXPIRED.into());
+        }
+    }
     fn fail(&mut self, reason: &str) -> Option<String> {
         self.deferred.take()?;
         self.reported = true;
@@ -331,7 +337,11 @@ impl Feedback {
                 self.reported = true;
                 return None;
             }
-            Outcome::Error | Outcome::Expired if !confirmed => return self.fail(&message),
+            Outcome::Expired if !confirmed => {
+                self.retry_expired();
+                return None;
+            }
+            Outcome::Error if !confirmed => return self.fail(&message),
             _ if !confirmed => return None,
             _ => {}
         }
@@ -350,8 +360,10 @@ impl Feedback {
         if self.reported && outcome != Outcome::Saved {
             return None;
         }
-        if outcome == Outcome::Candidate {
-            self.deferred = Some(message);
+        if matches!(outcome, Outcome::Candidate | Outcome::Expired) {
+            if self.deferred.as_deref() != Some(EXPIRED) {
+                self.deferred = Some(message);
+            }
             return prior;
         }
         self.deferred = None;
@@ -368,6 +380,21 @@ struct Pending {
     target: Target,
     captured: Instant,
     bytes: Option<Vec<u8>>,
+    // Validation is short-lived. A started storage operation may finish later.
+    validated: bool,
+    departed: bool,
+}
+impl Pending {
+    fn validate(&mut self) -> bool {
+        self.validated = self.bytes.is_none();
+        self.validated
+    }
+    fn accepts_receipt(&self, now: Instant, outcome: Outcome, confirmed: bool) -> bool {
+        self.validated
+            && confirmed
+            && now.saturating_duration_since(self.captured) < TTL
+            && matches!(outcome, Outcome::Saved | Outcome::Existing | Outcome::Error)
+    }
 }
 #[derive(Default)]
 struct Mailbox {
@@ -404,8 +431,29 @@ impl Mailbox {
     fn expired(&self, now: Instant) -> bool {
         self.pending.as_ref().is_some_and(|p| {
             now.saturating_duration_since(p.captured)
-                >= if p.bytes.is_some() { TTL } else { MAX_AGE }
+                >= if p.bytes.is_some() || p.validated {
+                    TTL
+                } else {
+                    MAX_AGE
+                }
         })
+    }
+    // A banner may vanish during template recognition or a durable write.
+    // Revoke all further reads/validations but let the in-flight reply settle.
+    fn departed(&mut self, now: Instant) -> Option<String> {
+        if !self.expired(now) {
+            if let Some(p) = self.pending.as_mut().filter(|p| p.bytes.is_none()) {
+                p.departed = true;
+                return None;
+            }
+        }
+        let timed_out = self.expired(now);
+        self.retire();
+        if timed_out {
+            self.feedback.fail(EXPIRED)
+        } else {
+            self.feedback.miss()
+        }
     }
     fn offer(
         &mut self,
@@ -429,6 +477,8 @@ impl Mailbox {
             target,
             captured,
             bytes: Some(bytes),
+            validated: false,
+            departed: false,
         });
         Some(self.serial)
     }
@@ -443,8 +493,8 @@ impl Mailbox {
             self.discard();
             return None;
         }
-        if now.saturating_duration_since(pending.captured) >= MAX_AGE {
-            // Keep only the right to finish with a failure until the next tick.
+        if pending.departed || now.saturating_duration_since(pending.captured) >= MAX_AGE {
+            // A late storage receipt never reopens validation or frame access.
             return None;
         }
         self.pending.as_mut()
@@ -581,7 +631,7 @@ pub fn auto_unlock_valid(
     window.label() == "main"
         && state
             .scanner
-            .access(&state, token, |q| Some(q.pending.as_ref()?.bytes.is_none()))
+            .access(&state, token, |q| Some(q.pending.as_mut()?.validate()))
             .unwrap_or(false)
 }
 #[tauri::command]
@@ -629,8 +679,13 @@ pub fn auto_unlock_finish(
                 .is_some_and(|(id, _, at)| id == token && at.elapsed() < TTL)
         {
             q.retired = None;
-            drop(q);
-            report(window.app_handle(), EXPIRED);
+            if q.pending.is_some() {
+                q.feedback
+                    .update(Outcome::Expired, true, identity, EXPIRED.into());
+            } else {
+                drop(q);
+                report(window.app_handle(), EXPIRED);
+            }
         }
         return false;
     }
@@ -643,11 +698,13 @@ pub fn auto_unlock_finish(
     };
     q.retired = None;
     let taken = pending.bytes.is_none();
-    let fresh = pending.captured.elapsed() < MAX_AGE;
+    let now = Instant::now();
+    let fresh = now.saturating_duration_since(pending.captured) < MAX_AGE;
+    let receipt = pending.accepts_receipt(now, outcome, confirmed);
     let notice = if outcome == Outcome::Cancel {
         q.feedback.end();
         None
-    } else if !fresh {
+    } else if !fresh && !receipt {
         q.advance();
         q.feedback.update(
             Outcome::Expired,
@@ -655,19 +712,25 @@ pub fn auto_unlock_finish(
             identity,
             EXPIRED.into(),
         )
-    } else if !taken {
+    } else if !taken || (outcome == Outcome::Saved && !receipt) {
         q.feedback.fail(READ_FAILED)
     } else {
         q.feedback.update(outcome, confirmed, identity, message)
     };
+    if pending.departed {
+        // Break the sequence even when a new banner appears before the next poll.
+        q.advance();
+        q.feedback.missed = true;
+    }
     drop(q);
     if let Some(text) = notice {
-        if taken && fresh && confirmed && outcome == Outcome::Saved {
+        if receipt && outcome == Outcome::Saved {
             diag::sent(Feature::Unlock);
+            super::Assist::Unlock.report("已保存记录");
         }
         report(window.app_handle(), &text);
     }
-    fresh && taken
+    fresh && taken && !pending.departed
 }
 
 fn report(app: &AppHandle, text: &str) {
@@ -736,7 +799,8 @@ fn monitor(app: &AppHandle, state: &Control, gate: u64) -> Result<(), &'static s
     if gate & ACTIONS == 0 {
         state.report(gate, "")
     }
-    let mut dib = win::ScreenDib::default();
+    let mut reader = win::WindowReader::default();
+    let mut last_shared = false;
     while state.gate.load(SeqCst) == gate {
         let serial = scanner.slot.lock().unwrap().serial;
         if !game.valid() {
@@ -759,10 +823,15 @@ fn monitor(app: &AppHandle, state: &Control, gate: u64) -> Result<(), &'static s
             Feature::Unlock
         };
         let mut sample = if let Some(sample) = shared {
-            // Don't keep an independent fallback bitmap while borrowing frames.
-            dib = win::ScreenDib::default();
+            // Avoid re-opening D3D on alternating shared/independent frames.
+            // Two shared samples in a row retire the idle fallback capture.
+            if last_shared {
+                reader = win::WindowReader::default();
+            }
+            last_shared = true;
             sample
         } else {
+            last_shared = false;
             // A timed-out request has been retired before starting another read.
             if gate & ACTIONS != 0 && !game.valid() {
                 return Err(BLOCKED);
@@ -770,9 +839,28 @@ fn monitor(app: &AppHandle, state: &Control, gate: u64) -> Result<(), &'static s
             if state.gate.load(SeqCst) != gate || scanner.slot.lock().unwrap().serial != serial {
                 return Ok(());
             }
-            let now = Instant::now();
             let rect = game.rect();
-            let raw = match unsafe { dib.capture(rect) } {
+            let client = RECT {
+                left: game.x,
+                top: game.y,
+                right: game.x + game.crop.width as i32,
+                bottom: game.y + game.crop.height as i32,
+            };
+            let (raw, now) = match unsafe {
+                reader.capture(
+                    game.hwnd as HWND,
+                    client,
+                    rect,
+                    win::CaptureUse::Unlock,
+                    || {
+                        if Target::check(game.hwnd as HWND, game.pid)? != game {
+                            Err(win::MOVED)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            } {
                 Ok(raw) => raw,
                 Err(error) => {
                     diag::blocked(Feature::Unlock, Reason::Failed);
@@ -787,11 +875,7 @@ fn monitor(app: &AppHandle, state: &Control, gate: u64) -> Result<(), &'static s
                     if let Some(text) = failure {
                         notify(app, gate, game, interruption, text);
                     }
-                    if gate & ACTIONS == 0 {
-                        state.report(gate, error);
-                    }
-                    thread::park_timeout(INTERVAL);
-                    continue;
+                    return Err(error);
                 }
             };
             if gate & ACTIONS == 0 {
@@ -825,14 +909,22 @@ fn monitor(app: &AppHandle, state: &Control, gate: u64) -> Result<(), &'static s
                 (None, slot.feedback.fail(EXPIRED))
             } else if let Some(bytes) = sample.bytes {
                 let timeout = if slot.expired(sample.captured) {
-                    slot.feedback.fail(EXPIRED)
+                    if slot
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.validated || p.bytes.is_some())
+                    {
+                        slot.feedback.fail(EXPIRED)
+                    } else {
+                        slot.feedback.retry_expired();
+                        None
+                    }
                 } else {
                     None
                 };
                 (slot.offer(gate, game, sample.captured, bytes), timeout)
             } else {
-                slot.retire();
-                (None, slot.feedback.miss())
+                (None, slot.departed(Instant::now()))
             };
             (token, notice, slot.interruption)
         };
@@ -1181,6 +1273,93 @@ mod tests {
             q.offer(UNLOCK, t, now + MAX_AGE + TTL + INTERVAL, vec![9]),
             Some(after + 1)
         );
+    }
+    #[test]
+    fn a_slow_candidate_allows_a_fresh_pair_before_final_feedback() {
+        for recovered in [true, false] {
+            let mut f = Feedback::default();
+            assert!(f
+                .update(Outcome::Expired, true, "A".into(), EXPIRED.into())
+                .is_none());
+            assert!(f
+                .update(Outcome::Candidate, true, "A".into(), "单帧".into())
+                .is_none());
+            if recovered {
+                assert_eq!(
+                    f.update(Outcome::Existing, true, "A".into(), "已有记录".into())
+                        .as_deref(),
+                    Some("已有记录")
+                );
+            }
+            assert!(f.miss().is_none());
+            assert_eq!(f.miss().as_deref(), (!recovered).then_some(EXPIRED));
+            assert!(f.end().is_none());
+        }
+    }
+    #[test]
+    fn storage_receipt_outlives_write_permission_but_never_renews_it() {
+        let now = Instant::now();
+        let mut q = Mailbox::default();
+        let id = q.offer(UNLOCK, target(), now, vec![1]).unwrap();
+        let frame = q.current(id, UNLOCK, now).unwrap();
+        assert!(!frame.validate());
+        frame.bytes.take();
+        assert!(!frame.accepts_receipt(now, Outcome::Saved, true));
+        assert!(frame.validate());
+        assert!(q.current(id, UNLOCK, now + MAX_AGE).is_none());
+        assert!(q.offer(UNLOCK, target(), now + MAX_AGE, vec![2]).is_none());
+        let frame = q.pending.as_ref().unwrap();
+        for outcome in [Outcome::Existing, Outcome::Saved, Outcome::Error] {
+            assert!(frame.accepts_receipt(now + MAX_AGE, outcome, true));
+            assert!(!frame.accepts_receipt(now + MAX_AGE, outcome, false));
+            assert!(!frame.accepts_receipt(now + TTL, outcome, true));
+        }
+        assert!(!frame.accepts_receipt(now + MAX_AGE, Outcome::Candidate, true));
+        assert!(q.expired(now + TTL));
+        q.discard();
+        assert!(q.pending.is_none());
+    }
+    #[test]
+    fn banner_leaving_during_save_revokes_access_without_spurious_timeout() {
+        for (outcome, message) in [(Outcome::Saved, "已录入"), (Outcome::Error, "手账保存失败")]
+        {
+            let now = Instant::now();
+            let mut q = Mailbox::default();
+            q.feedback
+                .update(Outcome::Candidate, true, "A".into(), "单帧".into());
+            let id = q.offer(UNLOCK, target(), now, vec![1]).unwrap();
+            let frame = q.current(id, UNLOCK, now).unwrap();
+            frame.bytes.take();
+            assert!(frame.validate());
+            assert!(q.departed(now + INTERVAL).is_none());
+            assert!(q.current(id, UNLOCK, now + INTERVAL).is_none());
+            assert!(q
+                .pending
+                .as_ref()
+                .unwrap()
+                .accepts_receipt(now + MAX_AGE, outcome, true));
+            assert_eq!(
+                q.feedback
+                    .update(outcome, true, "A".into(), message.into())
+                    .as_deref(),
+                Some(message)
+            );
+            assert!(q.feedback.end().is_none());
+        }
+    }
+    #[test]
+    fn a_missing_storage_reply_still_reports_a_real_timeout() {
+        let now = Instant::now();
+        let mut q = Mailbox::default();
+        q.feedback
+            .update(Outcome::Candidate, true, "A".into(), "单帧".into());
+        let id = q.offer(UNLOCK, target(), now, vec![1]).unwrap();
+        let frame = q.current(id, UNLOCK, now).unwrap();
+        frame.bytes.take();
+        assert!(frame.validate());
+        assert_eq!(q.departed(now + TTL).as_deref(), Some(EXPIRED));
+        assert!(q.departed(now + TTL).is_none());
+        assert!(q.pending.is_none());
     }
     #[test]
     fn pause_and_resume_cannot_revive_a_queued_crop() {
