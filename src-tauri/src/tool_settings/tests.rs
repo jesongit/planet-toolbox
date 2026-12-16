@@ -7,6 +7,7 @@ const ENABLED: Experience = Experience {
     shell: true,
     vault: true,
     feeding: true,
+    feed_interval_ms: None,
     unlock: true,
     dialogue: true,
     skip: true,
@@ -142,4 +143,24 @@ fn reject_hard_links_and_directory_junctions() {
     assert!(read(&junction).is_err());
     assert!(update(&junction, |s| s.cooking.rounds = 3).is_err());
     assert_eq!(fs::read(&file).unwrap(), original);
+}
+
+#[test]
+fn legacy_feeding_interval_and_custom_value_round_trip() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    update(root, |s| s.experience = ENABLED).unwrap();
+    assert_eq!(
+        read(root).unwrap().unwrap().experience.feed_interval_ms,
+        None
+    );
+    update(root, |s| s.experience.feed_interval_ms = Some(1450)).unwrap();
+    update(root, |s| s.cooking.rounds = 2).unwrap();
+    assert_eq!(
+        read(root).unwrap().unwrap().experience,
+        Experience {
+            feed_interval_ms: Some(1450),
+            ..ENABLED
+        }
+    );
 }

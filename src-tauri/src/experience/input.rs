@@ -2,8 +2,7 @@
 //! installed for the entire reel, including its brief release intervals.
 use super::reel::{Action, Camera, Frame, Reel};
 use super::{
-    Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, FEED_HOLD_MS,
-    FEED_INTERVAL_MS, MAX_AGE,
+    Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, FEED_HOLD_MS, MAX_AGE,
 };
 use crate::diagnostics::{self as diag, Feature, Reason};
 use std::{
@@ -380,6 +379,7 @@ fn press_feed(
     wait: impl Fn(Duration),
 ) -> FeedResult {
     let debug = diag::is_enabled();
+    let interval = lease.0.feed_interval();
     if !lease.valid() {
         return FeedResult::Deferred;
     }
@@ -390,7 +390,7 @@ fn press_feed(
                 down_unix_ms: None,
                 up_unix_ms: None,
                 hold_ms: FEED_HOLD_MS,
-                interval_ms: FEED_INTERVAL_MS,
+                interval_ms: interval,
                 actual_hold_ms: None,
                 up_attempts: 0,
                 interrupted: false,
@@ -419,7 +419,7 @@ fn press_feed(
             down_unix_ms,
             up_unix_ms: released.then(unix_ms),
             hold_ms: FEED_HOLD_MS,
-            interval_ms: FEED_INTERVAL_MS,
+            interval_ms: interval,
             actual_hold_ms: released.then(|| now().duration_since(start).as_millis() as u64),
             up_attempts: key.attempts,
             interrupted,
@@ -1213,8 +1213,8 @@ mod tests {
         assert!(!state.z_down.load(SeqCst));
         let mut feed = super::super::Feeding::default();
         feed.finish(result, at.get());
-        assert!(!feed.repeat.ready(at.get() + Duration::from_millis(299)));
-        assert!(feed.repeat.ready(at.get() + Duration::from_millis(300)));
+        assert!(!feed.repeat.ready(at.get() + Duration::from_millis(999)));
+        assert!(feed.repeat.ready(at.get() + Duration::from_millis(1000)));
     }
     #[test]
     fn invalidated_lease_defers_feed_before_key_down() {

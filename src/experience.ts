@@ -12,7 +12,7 @@ export const features = [
 ] as const
 
 type Feature = typeof features[number][0]
-type Options = Record<Feature, boolean>
+type Options = Record<Feature, boolean> & { feedIntervalMs?: number }
 type Status = Options & {
   message: string
   skipError?: string | null
@@ -52,14 +52,26 @@ export function useExperience(request: Request) {
     } finally { if (reading === at) reading = undefined }
   }
 
-  async function toggle(key: Feature) {
+  function setFeedSeconds(seconds: number) {
+    const ms = Math.round(seconds * 1000)
+    if (!Number.isFinite(seconds) || seconds < .3 || seconds > 60) {
+      warning.value = '喂食间隔须为 0.3 至 60 秒'
+      return
+    }
+    if (ms !== (state.value.feedIntervalMs ?? 1000)) return save({ feedIntervalMs: ms })
+  }
+  function toggle(key: Feature) {
+    return save({ [key]: !state.value[key] })
+  }
+  async function save(change: Partial<Options>) {
     if (!ready.value || saving.value) return
     // A status request started before this write must never overwrite its response.
     revision++
     saving.value = true
     const { reel, catching, vault, feeding, unlock, dialogue, shell, skip } = state.value
-    const next = { reel, catching, vault, feeding, unlock, dialogue, shell, skip }
-    next[key] = !next[key]
+    const next: Options = { reel, catching, vault, feeding, unlock, dialogue, shell, skip }
+    if (state.value.feedIntervalMs !== undefined) next.feedIntervalMs = state.value.feedIntervalMs
+    Object.assign(next, change)
     try {
       state.value = normalize(await request('experience_configure', next))
       ready.value = state.value.settingsReady !== false
@@ -72,5 +84,5 @@ export function useExperience(request: Request) {
       if (ready.value) warning.value = typeof reason === 'string' && reason || '设置失败，请重试。'
     } finally { saving.value = false }
   }
-  return { state, ready, saving, warning, refresh, toggle }
+  return { state, ready, saving, warning, refresh, toggle, setFeedSeconds }
 }

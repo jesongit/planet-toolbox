@@ -27,6 +27,8 @@ pub(crate) struct Experience {
     pub(crate) shell: bool,
     pub(crate) vault: bool,
     pub(crate) feeding: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) feed_interval_ms: Option<u64>,
     pub(crate) unlock: bool,
     pub(crate) dialogue: bool,
     pub(crate) skip: bool,

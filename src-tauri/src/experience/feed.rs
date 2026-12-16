@@ -77,18 +77,6 @@ fn matches(
             >= threshold * ((variance as f64) * ((n * yy - sy * sy) as f64)).sqrt()
 }
 
-// Green-channel template of 当前状态无法打开界面, inside the existing PINS crop.
-// A match can only inhibit input. Match the whole phrase at one offset.
-pub(super) fn eating(frame: &[u8]) -> bool {
-    const TEXT: &[u8; 176 * 20] = include_bytes!("eating.bin");
-    frame.len() == 720 * STRIDE
-        && [184, 183, 185, 182, 186].into_iter().any(|y| {
-            [640, 639, 641]
-                .into_iter()
-                .any(|x| matches(frame, x, y, TEXT, 176, false, 0.80))
-        })
-}
-
 pub(super) fn detect(frame: &[u8]) -> bool {
     frame.len() == 720 * STRIDE && (zero_with_z(frame) || one_to_five(frame))
 }

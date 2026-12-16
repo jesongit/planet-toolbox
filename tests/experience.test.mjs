@@ -9,15 +9,15 @@ import { useExperience, features } from '../src/experience.ts'
 const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false }
 const initial = { ...off, message: '' }
 
-test('体验优化只保留八个开关，自动砍树只展示快捷键，喂食没有时序输入框', async () => {
+test('体验优化只保留八个开关，自动砍树只展示快捷键，喂食间隔默认一秒', async () => {
   const source = readFileSync(new URL('../src/components/Experience.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename: 'Experience.vue' })
   const html = await renderToString(h({
-    setup: () => ({ features, state: initial, ready: true, saving: false, hints: {}, toggle() {} }),
+    setup: () => ({ features, state: initial, ready: true, saving: false, hints: {}, draft: undefined, editInterval() {}, toggle() {}, changeInterval() {}, blurInterval() {} }),
     render: compile(descriptor.template.content),
   }))
   assert.equal(html.match(/role="switch"/g)?.length, 8)
-  assert.doesNotMatch(html, /<input\b/)
+  assert.match(html, /<input[^>]*aria-label="喂食间隔（秒）"[^>]*value="1"/)
   assert.match(html.replace(/<[^>]+>/g, ''), /自动砍树\s*Alt \+ F\s*开始\/停止/)
 })
 
@@ -259,4 +259,20 @@ test('初始化前禁止保存，重开读回全部八项，关闭失败提示�
   await reopened.refresh()
   assert.deepEqual(reopened.state.value, native)
   assert.equal(writes.length, 2)
+})
+
+
+test('喂食间隔以秒输入毫秒保存，修改开关保留间隔，非法输入不写入', async () => {
+  const writes = []
+  const ui = useExperience(async (name, options) => {
+    if (options) writes.push(options)
+    return { ...initial, feeding: true, ...options }
+  })
+  await ui.refresh()
+  for (const sec of [0, .2, 61, NaN, Infinity]) await ui.setFeedSeconds(sec)
+  assert.equal(writes.length, 0)
+  await ui.setFeedSeconds(1.25)
+  await ui.toggle('reel')
+  assert.deepEqual(writes, [{ ...off, feeding:true, feedIntervalMs:1250 }, { ...off, feeding:true, reel:true, feedIntervalMs:1250 }])
+  assert.equal(ui.state.value.feedIntervalMs, 1250)
 })
