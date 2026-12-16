@@ -63,6 +63,33 @@ impl Session {
             done: [0; 3],
         }
     }
+    pub(super) fn progress(&self) -> (String, String) {
+        let names = ["肉", "蛋", "奶"];
+        let item = names[self.item];
+        let batch = self.batch;
+        let step = match self.stage {
+            Stage::Start => {
+                let items = names
+                    .iter()
+                    .zip(self.selected)
+                    .filter_map(|(&name, selected)| selected.then_some(name))
+                    .collect::<String>();
+                let limit = if self.count == 0 {
+                    "按余额分配".into()
+                } else {
+                    format!("每种最多{}件", self.count)
+                };
+                return ("核对商品和余额".into(), format!("{items} · {limit}"));
+            }
+            Stage::Dialog(expected) => format!("{item} · 核对数量 {expected}/{batch}"),
+            Stage::Reward => format!("{item} × {batch} · 等待到账"),
+            Stage::Return => format!("{item} × {batch} · 核对扣款"),
+        };
+        // remaining still includes this batch until the exact debit is verified.
+        let done = self.done.iter().sum::<u32>();
+        let total = done + self.remaining.iter().sum::<u32>();
+        (step, format!("已核对 {done}/{total} 件"))
+    }
     pub(super) fn message(&self) -> &'static str {
         match self.stage {
             Stage::Start => "请打开格连商店的杂货小物页，确保商品及余额可见",
@@ -185,6 +212,23 @@ mod tests {
     fn two(s: &mut Session, v: Screen) -> Result<Action, &'static str> {
         assert_eq!(s.step(Some(v)), Ok(Wait));
         s.step(Some(v))
+    }
+    #[test]
+    fn missed_frame_clears_purchase_evidence_without_replaying_payment() {
+        let mut s = Session::new([true, false, false], 1);
+        assert_eq!(two(&mut s, store(100)), Ok(Click(1, 2)));
+        let popup = dialog(100, 0, 1);
+        assert_eq!(s.step(Some(popup)), Ok(Wait));
+        s.reset();
+        assert_eq!(two(&mut s, popup), Ok(Click(767, 519)));
+        s.reset();
+        assert_eq!(two(&mut s, popup), Ok(Wait));
+        assert_eq!(two(&mut s, Screen::Reward(0)), Ok(Click(640, 659)));
+        assert_eq!(s.step(Some(store(90))), Ok(Wait));
+        s.reset();
+        assert_eq!(two(&mut s, store(100)), Ok(Wait));
+        assert_eq!(two(&mut s, store(90)), Ok(Complete));
+        assert_eq!(s.done, [1, 0, 0]);
     }
     #[test]
     fn equal_shares_and_caps() {

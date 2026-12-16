@@ -6,7 +6,7 @@ mod tests;
 mod vision;
 
 use crate::{
-    codex::win,
+    codex::win::{self, island::Task},
     cooking::{self, desktop::Game},
     experience,
     timing::{self, buy},
@@ -148,17 +148,18 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         }
         if !job.configured {
             drop(job);
-            win::notice("请先在工具页设置自动购买", buy::START_NOTICE_MS);
+            win::island::Notice::Shop.notify("请先在工具页设置自动购买", buy::START_NOTICE_MS);
             return;
         }
         if app.state::<cooking::Control>().input_fault() {
             drop(job);
-            win::notice("自动输入已停用，请重启工具箱", buy::START_NOTICE_MS);
+            win::island::Notice::Shop.notify("自动输入已停用，请重启工具箱", buy::START_NOTICE_MS);
             return;
         }
         if !experience::pause_for_cooking(&app) {
             drop(job);
-            win::notice("其他自动操作正在运行，请稍后重试", buy::START_NOTICE_MS);
+            win::island::Notice::Shop
+                .notify("其他自动操作正在运行，请稍后重试", buy::START_NOTICE_MS);
             return;
         }
         STOP.store(false, Ordering::Release);
@@ -174,11 +175,16 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         .name("shop-buy".into())
         .spawn(move || {
             let mut session = Session::new(status.config.selected(), status.config.count);
-            let result = run(&handle, id, pid, &mut session);
+            let result = {
+                let _status = Task::Shop.begin();
+                let (step, detail) = session.progress();
+                Task::Shop.update(step, detail);
+                run(&handle, id, pid, &mut session)
+            };
             let [meat, egg, milk] = session.done;
             let message = format!(
                 "{}\n已核对  肉 {meat}  蛋 {egg}  奶 {milk}",
-                result.err().unwrap_or("购买完成")
+                win::explain(result.err().unwrap_or("购买完成"))
             );
             let ui = handle.clone();
             let _ = handle.run_on_main_thread(move || {
@@ -213,11 +219,7 @@ fn finish(app: &AppHandle, anchor: win::NoticeAnchor, hidden: bool, message: Str
         experience::resume_after_cooking(app)
     }
     let _ = app.emit("shop-buy-status", &status);
-    win::notice_at(
-        anchor,
-        &format!("自动购买 · {}", status.message),
-        buy::FINISH_NOTICE_MS,
-    );
+    win::island::Notice::Shop.show(anchor, &status.message, buy::FINISH_NOTICE_MS);
 }
 fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<(), &'static str> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_B, VK_MENU};
@@ -240,7 +242,7 @@ fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<()
     }
     let control = app.state::<cooking::Control>();
     let game = Game::bind(id, pid, check)?;
-    let mut source = game.source()?;
+    let mut source = game.shop_source()?;
     let mut after = Instant::now();
 
     let mut deadline = after + buy::STEP_TIMEOUT;
@@ -255,6 +257,7 @@ fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<()
         }
         game.check()?;
         let Some(frame) = source.next()? else {
+            session.reset();
             thread::sleep(buy::RETRY_INTERVAL);
             continue;
         };
@@ -265,6 +268,7 @@ fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<()
             || frame.captured > now
             || now.duration_since(frame.captured) > buy::MAX_FRAME_AGE
         {
+            session.reset();
             thread::sleep(buy::RETRY_INTERVAL);
             continue;
         }
@@ -299,6 +303,8 @@ fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<()
                 if let Some(status) = status {
                     let _ = app.emit("shop-buy-status", status);
                 }
+                let (step, detail) = session.progress();
+                Task::Shop.update(step, detail);
             }
         }
         thread::sleep(session.sample_interval());
