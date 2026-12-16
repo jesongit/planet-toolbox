@@ -7,7 +7,7 @@ use std::{
 use tauri::WebviewWindow;
 use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
-    UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+    UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
 };
 use windows_sys::{
     core::w,
@@ -19,8 +19,18 @@ use windows_sys::{
     },
 };
 
-const FOREGROUND: &str = "请切换到星布谷地游戏窗口后重试";
-const OBSCURED: &str = "请让游戏窗口完整显示，移开遮挡后重试";
+pub(crate) mod island;
+pub use island::{fertilizer_set, on_confirm};
+mod obstruction;
+pub(crate) mod reader;
+mod wgc;
+pub(crate) use obstruction::explain;
+pub(crate) use reader::{Use as CaptureUse, WindowReader};
+pub(crate) const FOREGROUND: &str = "请切换到星布谷地游戏窗口后重试";
+pub(crate) const OBSCURED: &str = "有窗口与游戏重叠，请移开置顶窗口或关闭悬浮层";
+pub(crate) const OFFSCREEN: &str = "游戏画面超出单个屏幕，请完整移入同一台显示器";
+pub(crate) const MOVED: &str = "游戏窗口位置、大小或缩放已变化，请等窗口稳定后重试";
+const UNVERIFIED: &str = "无法确认游戏窗口是否完整可见，请切回游戏后重试";
 const FAILED: &str = "无法截取游戏画面，请使用窗口或无边框模式重试";
 
 fn game_name(path: &[u16]) -> bool {
@@ -36,7 +46,7 @@ fn game_name(path: &[u16]) -> bool {
             .all(|(&ch, &expected)| ch <= 127 && (ch as u8).eq_ignore_ascii_case(&expected))
 }
 
-unsafe fn process_is_game(pid: u32) -> Option<bool> {
+unsafe fn process_info<T>(pid: u32, inspect: impl FnOnce(&[u16]) -> T) -> Option<T> {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -51,11 +61,11 @@ unsafe fn process_is_game(pid: u32) -> Option<bool> {
     if ok == 0 {
         return None;
     }
-    Some(game_name(&path[..len as usize]))
+    Some(inspect(&path[..len as usize]))
 }
 
 unsafe fn is_game(pid: u32) -> bool {
-    if let Some(matches) = process_is_game(pid) {
+    if let Some(matches) = process_info(pid, game_name) {
         return matches;
     }
     // Keep the snapshot fallback for inaccessible processes or very long paths.
@@ -100,6 +110,7 @@ struct Visibility {
     game: HWND,
     rect: RECT,
     reached: bool,
+    overlap: bool,
     unlock_crop: Option<RECT>,
 }
 
@@ -125,20 +136,18 @@ unsafe extern "system" fn check_above(hwnd: HWND, data: LPARAM) -> i32 {
         return 0;
     }
     let mut overlap = RECT::default();
-    // Only the capture-excluded automatic result may pass the full-client
-    // check. Actions still verify the game under the pointer separately.
-    if excluded_unlock_result(hwnd) {
+    if IntersectRect(&mut overlap, &bounds, &view.rect) == 0 {
         return 1;
     }
-    // Other non-interactive toasts are safe only outside a scoped scan.
-    if let Some(crop) = &view.unlock_crop {
-        if AUTO_TOAST.load(std::sync::atomic::Ordering::Acquire) == hwnd
-            && IntersectRect(&mut overlap, &bounds, crop) == 0
-        {
-            return 1;
-        }
+    let outside = view
+        .unlock_crop
+        .is_some_and(|crop| IntersectRect(&mut RECT::default(), &bounds, &crop) == 0);
+    if obstruction::safe_overlay(hwnd, outside) {
+        return 1;
     }
-    (IntersectRect(&mut overlap, &bounds, &view.rect) == 0) as i32
+    obstruction::record(hwnd, view.rect, overlap);
+    view.overlap = true;
+    0
 }
 
 pub(crate) unsafe fn visible_client(game: HWND, pid: u32) -> Result<RECT, &'static str> {
@@ -158,6 +167,7 @@ pub(crate) unsafe fn checked_client(
     pid: u32,
     crop: Option<fn(RECT) -> Option<RECT>>,
 ) -> Result<RECT, &'static str> {
+    obstruction::reset();
     let mut current = 0;
     GetWindowThreadProcessId(game, &mut current);
     if game != GetForegroundWindow()
@@ -184,21 +194,31 @@ pub(crate) unsafe fn checked_client(
         ..Default::default()
     };
     let mut clipped = RECT::default();
-    if GetMonitorInfoW(monitor, &mut info) == 0
-        || IntersectRect(&mut clipped, &rect, &info.rcMonitor) == 0
-        || EqualRect(&clipped, &rect) == 0
-    {
-        return Err(OBSCURED);
+    if monitor.is_null() {
+        return Err(OFFSCREEN);
+    }
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        return Err(UNVERIFIED);
+    }
+    if IntersectRect(&mut clipped, &rect, &info.rcMonitor) == 0 || EqualRect(&clipped, &rect) == 0 {
+        return Err(OFFSCREEN);
     }
     let mut view = Visibility {
         game,
         rect,
         reached: false,
+        overlap: false,
         unlock_crop: crop.and_then(|clip| clip(rect)),
     };
     EnumWindows(Some(check_above), (&mut view as *mut Visibility) as LPARAM);
-    if !view.reached || GetForegroundWindow() != game {
+    if GetForegroundWindow() != game {
+        return Err(FOREGROUND);
+    }
+    if view.overlap {
         return Err(OBSCURED);
+    }
+    if !view.reached {
+        return Err(UNVERIFIED);
     }
     Ok(rect)
 }
@@ -344,53 +364,20 @@ impl ScreenDib {
     }
 }
 
-pub(crate) unsafe fn read_screen(rect: RECT) -> Result<Vec<u8>, &'static str> {
+unsafe fn read_screen(game: HWND, pid: u32, rect: RECT) -> Result<Vec<u8>, &'static str> {
     let (width, height) = capture_size(rect)?;
-    let size = (width * height * 4) as usize;
-    let mut result = Vec::with_capacity(8 + size);
+    let mut reader = WindowReader::default();
+    let (raw, _) = reader.capture(game, rect, rect, CaptureUse::Manual, || {
+        if EqualRect(&rect, &visible_client(game, pid)?) == 0 {
+            Err(MOVED)
+        } else {
+            Ok(())
+        }
+    })?;
+    let mut result = Vec::with_capacity(8 + raw.len());
     result.extend_from_slice(&(width as u32).to_le_bytes());
     result.extend_from_slice(&(height as u32).to_le_bytes());
-    let info = bitmap_info(width, height);
-    let screen = GetDC(null_mut());
-    if screen.is_null() {
-        return Err(FAILED);
-    }
-    let dc = CreateCompatibleDC(screen);
-    let mut pixels = null_mut();
-    let bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
-    let mut copied = false;
-    if !dc.is_null() && !bmp.is_null() && !pixels.is_null() {
-        let old = SelectObject(dc, bmp);
-        if !old.is_null() {
-            copied = BitBlt(
-                dc,
-                0,
-                0,
-                width,
-                height,
-                screen,
-                rect.left,
-                rect.top,
-                SRCCOPY | CAPTUREBLT,
-            ) != 0
-                && GdiFlush() != 0;
-            if copied {
-                // A 32-bit top-down DIB has no row padding. Copy before freeing the HBITMAP.
-                result.extend_from_slice(std::slice::from_raw_parts(pixels.cast::<u8>(), size));
-            }
-            SelectObject(dc, old);
-        }
-    }
-    if !bmp.is_null() {
-        DeleteObject(bmp);
-    }
-    if !dc.is_null() {
-        DeleteDC(dc);
-    }
-    ReleaseDC(null_mut(), screen);
-    if !copied {
-        return Err(FAILED);
-    }
+    result.extend_from_slice(raw);
     for pixel in result[8..].chunks_exact_mut(4) {
         pixel.swap(0, 2);
         pixel[3] = 255;
@@ -412,7 +399,7 @@ pub fn game_foreground() -> bool {
 pub(crate) fn hide_for_cooking(app: &tauri::AppHandle) -> bool {
     use tauri::Manager;
     unsafe {
-        dismiss();
+        island::dismiss();
         app.get_webview_window("main")
             .and_then(|w| w.hwnd().ok())
             .is_some_and(|w| {
@@ -429,12 +416,11 @@ pub(crate) fn restore_after_cooking(app: &tauri::AppHandle) {
     }
 }
 
-pub fn capture(window: &WebviewWindow) -> Result<Vec<u8>, &'static str> {
+pub fn capture(window: &WebviewWindow) -> Result<Vec<u8>, String> {
     // Synchronous Tauri commands run on the window thread, as do the notice timers.
     unsafe {
         let (game, pid) = foreground_game().ok_or(FOREGROUND)?;
-        dismiss();
-        let reminder = visible_reminder().filter(|&hwnd| ShowWindow(hwnd, SW_HIDE) != 0);
+        let _overlay = island::hide_for_capture();
         let hidden = window.hwnd().ok().filter(|w| {
             IsIconic(w.0) == 0 && IsWindowVisible(w.0) != 0 && ShowWindow(w.0, SW_HIDE) != 0
         });
@@ -443,45 +429,16 @@ pub fn capture(window: &WebviewWindow) -> Result<Vec<u8>, &'static str> {
                 return Err(FAILED);
             }
             let rect = visible_client(game, pid)?;
-            let data = read_screen(rect)?;
+            let data = read_screen(game, pid, rect)?;
             if EqualRect(&rect, &visible_client(game, pid)?) == 0 {
-                return Err(OBSCURED);
+                return Err(MOVED);
             }
             Ok(data)
         })();
         if let Some(w) = hidden {
             ShowWindow(w.0, SW_SHOWNA);
         }
-        if let Some(hwnd) = reminder.filter(|&hwnd| visible_reminder() == Some(hwnd)) {
-            ShowWindow(hwnd, SW_SHOWNA);
-        }
-        result
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Reminder {
-    Waiting { deadline: u64, timer: usize },
-    Visible { deadline: u64, hwnd: HWND },
-}
-
-thread_local! {
-    static CONFIRM: OnceCell<Box<dyn Fn(u64) -> bool>> = const { OnceCell::new() };
-    static NOTICE: Cell<HWND> = const { Cell::new(null_mut()) };
-    static CAPTURE_NOTICE: Cell<Option<u32>> = const { Cell::new(None) };
-    static REMINDER: Cell<Option<Reminder>> = const { Cell::new(None) };
-}
-
-pub fn on_confirm(handler: impl Fn(u64) -> bool + 'static) {
-    CONFIRM.with(|slot| {
-        slot.get_or_init(|| Box::new(handler));
-    });
-}
-
-fn visible_reminder() -> Option<HWND> {
-    match REMINDER.get() {
-        Some(Reminder::Visible { hwnd, .. }) => Some(hwnd),
-        _ => None,
+        result.map_err(|reason| explain(reason).into_owned())
     }
 }
 
@@ -491,72 +448,6 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-
-fn show_reminder(deadline: u64) -> Result<Reminder, String> {
-    let hwnd = create_notice(notice_anchor(), "肥料发酵好了\n点击关闭提醒", true)
-        .ok_or("无法显示肥料发酵提醒")?;
-    Ok(Reminder::Visible { deadline, hwnd })
-}
-
-pub fn fertilizer_set(deadline: Option<u64>) -> Result<(), String> {
-    // Prepare the replacement first so a resource error leaves the old reminder intact.
-    let next = match deadline {
-        None => None,
-        Some(deadline) if deadline <= now_ms() => Some(show_reminder(deadline)?),
-        Some(deadline) => {
-            // Check wall time after sleep or clock changes, even for long deadlines.
-            let timer = unsafe { SetTimer(null_mut(), 0, 500, Some(check_deadline)) };
-            if timer == 0 {
-                return Err("无法启动肥料发酵计时".into());
-            }
-            Some(Reminder::Waiting { deadline, timer })
-        }
-    };
-    unsafe {
-        match REMINDER.replace(next) {
-            Some(Reminder::Waiting { timer, .. }) => {
-                KillTimer(null_mut(), timer);
-            }
-            Some(Reminder::Visible { hwnd, .. }) => {
-                DestroyWindow(hwnd);
-            }
-            None => {}
-        }
-        separate_notices();
-        #[cfg(not(test))]
-        if let Some(hwnd) = visible_reminder() {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
-    Ok(())
-}
-
-unsafe extern "system" fn check_deadline(_: HWND, _: u32, id: usize, _: u32) {
-    if let Some(Reminder::Waiting { deadline, timer }) = REMINDER.get() {
-        if timer == id && deadline <= now_ms() {
-            // A failed window creation leaves the timer armed to retry.
-            let _ = fertilizer_set(Some(deadline));
-        }
-    }
-}
-
-fn confirm_reminder(hwnd: HWND) {
-    let Some(Reminder::Visible {
-        deadline,
-        hwnd: current,
-    }) = REMINDER.get()
-    else {
-        return;
-    };
-    if current == hwnd && CONFIRM.with(|slot| slot.get().is_some_and(|emit| emit(deadline))) {
-        let _ = fertilizer_set(None);
-    }
-}
-
-static AUTO_TOAST: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
-    std::sync::atomic::AtomicPtr::new(null_mut());
-static UNLOCK_RESULT: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
-    std::sync::atomic::AtomicPtr::new(null_mut());
 
 // Before Windows 10 2004 the same affinity behaves like WDA_MONITOR, painting
 // a black rectangle into GDI captures. Fail closed on those systems.
@@ -573,145 +464,24 @@ fn supports_exclusion() -> bool {
     unsafe { RtlGetVersion(&mut info) == 0 && info.dwBuildNumber >= 19041 }
 }
 
-unsafe fn excluded_unlock_result(hwnd: HWND) -> bool {
-    use std::sync::atomic::Ordering::Acquire;
-    if hwnd.is_null() || UNLOCK_RESULT.load(Acquire) != hwnd || AUTO_TOAST.load(Acquire) != hwnd {
-        return false;
-    }
-    let mut pid = 0;
-    let mut affinity = 0;
-    let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
-    GetWindowThreadProcessId(hwnd, &mut pid) != 0
-        && pid == std::process::id()
-        && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & style == style
-        && GetWindowDisplayAffinity(hwnd, &mut affinity) != 0
-        && affinity == WDA_EXCLUDEFROMCAPTURE
-        && UNLOCK_RESULT.load(Acquire) == hwnd
-}
-
 pub(super) fn capture_progress(anchor: NoticeAnchor, token: u32) {
-    if show_notice(anchor, "正在识别…", 15000) {
-        CAPTURE_NOTICE.set(Some(token));
-    }
-}
-
-pub(super) fn dismiss_capture(token: u32) {
-    if CAPTURE_NOTICE.get() == Some(token) {
-        unsafe { dismiss() };
-    }
-}
-
-unsafe fn dismiss() {
-    CAPTURE_NOTICE.set(None);
-    UNLOCK_RESULT.store(null_mut(), std::sync::atomic::Ordering::Release);
-    AUTO_TOAST.store(null_mut(), std::sync::atomic::Ordering::Release);
-    let hwnd = NOTICE.replace(null_mut());
-    if !hwnd.is_null() {
-        KillTimer(hwnd, 1);
-        DestroyWindow(hwnd);
-    }
-}
-
-unsafe extern "system" fn expired(hwnd: HWND, _: u32, _: usize, _: u32) {
-    if NOTICE.get() == hwnd {
-        dismiss();
-    }
-}
-
-unsafe fn notice_font(dpi: i32) -> HFONT {
-    CreateFontW(
-        -18 * dpi / 96,
-        0,
-        0,
-        0,
-        500,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        0,
-        0,
-        CLEARTYPE_QUALITY as u32,
-        0,
-        w!("Microsoft YaHei UI"),
-    )
-}
-
-unsafe extern "system" fn paint_notice(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if visible_reminder() == Some(hwnd) {
-        match msg {
-            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
-            WM_LBUTTONUP => {
-                confirm_reminder(hwnd);
-                return 0;
-            }
-            WM_CLOSE => return 0,
-            _ => {}
-        }
-    } else if msg == WM_NCHITTEST {
-        return HTTRANSPARENT as LRESULT;
-    }
-    if msg != WM_PAINT {
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-    let mut paint = PAINTSTRUCT::default();
-    let dc = BeginPaint(hwnd, &mut paint);
-    let mut rect = RECT::default();
-    GetClientRect(hwnd, &mut rect);
-    let brush = CreateSolidBrush(0x0038322c);
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush);
-    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-    let border = CreateSolidBrush(0x0078c6eb);
-    let thickness = 2 * dpi / 96;
-    let outline = CreateRoundRectRgn(
-        0,
-        0,
-        rect.right + 1,
-        rect.bottom + 1,
-        26 * dpi / 96,
-        26 * dpi / 96,
+    island::show(
+        island::Notice::Recognition,
+        anchor,
+        "正在识别…",
+        15000,
+        Some(token),
     );
-    FrameRgn(dc, outline, border, thickness, thickness);
-    DeleteObject(outline);
-    DeleteObject(border);
-    let font = notice_font(dpi);
-    let old = SelectObject(dc, font);
-    SetTextColor(dc, 0x00ffffff);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let pad_y = (14 * dpi / 96).min(((rect.bottom - 22 * dpi / 96) / 2).max(0));
-    InflateRect(&mut rect, -20 * dpi / 96, -pad_y);
-    let mut buf = [0u16; 1025];
-    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-    let lines = &buf[..len as usize];
-    let count = 1 + lines.iter().filter(|&&c| c == 10).count() as i32;
-    let line_height = (rect.bottom - rect.top) / count;
-    for line in lines.split(|&c| c == 10) {
-        rect.bottom = rect.top + line_height;
-        DrawTextW(
-            dc,
-            line.as_ptr(),
-            line.len() as i32,
-            &mut rect,
-            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        rect.top = rect.bottom;
-    }
-    SelectObject(dc, old);
-    DeleteObject(font);
-    EndPaint(hwnd, &paint);
-    0
 }
-
-// Carry the source monitor through asynchronous image processing, without
-// borrowing a window handle or sampling the changing foreground a second time.
+pub(super) fn dismiss_capture(token: u32) {
+    island::dismiss_capture(token);
+}
+// Only a hint. Revalidate the window and resolve its current monitor at paint time.
 #[derive(Clone, Copy)]
 pub(crate) struct NoticeAnchor(usize);
 
 pub(crate) fn notice_anchor() -> NoticeAnchor {
-    unsafe {
-        NoticeAnchor(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) as usize)
-    }
+    unsafe { NoticeAnchor(GetForegroundWindow() as usize) }
 }
 
 unsafe fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
@@ -722,201 +492,6 @@ unsafe fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info)
 }
 
-fn notice_position(info: &MONITORINFO, width: i32, height: i32) -> (i32, i32) {
-    let screen = info.rcMonitor;
-    let work = info.rcWork;
-    // Do all rounding relative to this screen, including on negative-origin monitors.
-    let x = screen.left + (screen.right - screen.left - width) / 2;
-    let y = screen.top
-        + ((screen.bottom - screen.top) as f64 * 0.381966 - height as f64 / 2.).round() as i32;
-    (
-        x.clamp(work.left, (work.right - width).max(work.left)),
-        y.clamp(work.top, (work.bottom - height).max(work.top)),
-    )
-}
-
-// Keep the clickable reminder stationary. A noninteractive toast temporarily
-// moves below it (above if necessary), then returns when the reminder closes.
-fn toast_position(
-    info: &MONITORINFO,
-    width: i32,
-    height: i32,
-    fixed: Option<RECT>,
-    gap: i32,
-) -> (i32, i32) {
-    let (x, y) = notice_position(info, width, height);
-    let Some(r) =
-        fixed.filter(|r| r.left < x + width && x < r.right && r.top < y + height && y < r.bottom)
-    else {
-        return (x, y);
-    };
-    if r.bottom + gap + height <= info.rcWork.bottom {
-        (x, r.bottom + gap)
-    } else if r.top - gap - height >= info.rcWork.top {
-        (x, r.top - gap - height)
-    } else {
-        (
-            x,
-            (r.bottom + gap)
-                .min(info.rcWork.bottom - height)
-                .max(info.rcWork.top),
-        )
-    }
-}
-
-unsafe fn separate_notices() {
-    let notice = NOTICE.get();
-    let mut popup = RECT::default();
-    if notice.is_null() || GetWindowRect(notice, &mut popup) == 0 {
-        return;
-    }
-    let Some(info) = monitor_info(MonitorFromWindow(notice, MONITOR_DEFAULTTONEAREST)) else {
-        return;
-    };
-    let fixed = visible_reminder().and_then(|hwnd| {
-        let mut r = RECT::default();
-        (GetWindowRect(hwnd, &mut r) != 0).then_some(r)
-    });
-    let gap = 8 * GetDpiForWindow(notice).max(96) as i32 / 96;
-    let (x, y) = toast_position(
-        &info,
-        popup.right - popup.left,
-        popup.bottom - popup.top,
-        fixed,
-        gap,
-    );
-    if (x, y) != (popup.left, popup.top) {
-        SetWindowPos(
-            notice,
-            null_mut(),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
-        );
-    }
-}
-
-// The first newline separates the title. Limit the window text without splitting
-// surrogate pairs; the full result stays available in the toolbox settings.
-fn notice_text(message: &str) -> Vec<u16> {
-    let mut text = String::new();
-    let mut breaks = 0;
-    for (index, c) in message
-        .chars()
-        .filter(|c| !matches!(c, '\0' | '\r'))
-        .enumerate()
-    {
-        if index == 511 {
-            text.push('…');
-            break;
-        }
-        if c == '\n' {
-            // Keep the full shop receipt while bounding arbitrary notice height.
-            text.push(if breaks < 16 { '\n' } else { ' ' });
-            breaks += 1;
-        } else {
-            text.push(c);
-        }
-    }
-    text.encode_utf16().chain([0]).collect()
-}
-
-fn create_notice(anchor: NoticeAnchor, message: &str, reminder: bool) -> Option<HWND> {
-    let text = notice_text(message);
-    unsafe {
-        let mut monitor = anchor.0 as HMONITOR;
-        let info = monitor_info(monitor).or_else(|| {
-            // The original monitor may have been unplugged during a save.
-            monitor = notice_anchor().0 as HMONITOR;
-            monitor_info(monitor)
-        })?;
-        let area = info.rcWork;
-        let (mut horizontal, mut vertical) = (96, 96);
-        let dpi =
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut horizontal, &mut vertical) >= 0 {
-                horizontal.max(96) as i32
-            } else {
-                96
-            };
-        let px = |v: i32| v * dpi / 96;
-        let max_width = (area.right - area.left - px(36)).max(1);
-        let dc = GetDC(null_mut());
-        if dc.is_null() {
-            return None;
-        }
-        let font = notice_font(dpi);
-        let old = SelectObject(dc, font);
-        let mut content_width = 0;
-        let mut content_height = 0;
-        for line in text[..text.len() - 1].split(|&c| c == 10) {
-            let mut measure = RECT::default();
-            DrawTextW(
-                dc,
-                line.as_ptr(),
-                line.len() as i32,
-                &mut measure,
-                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            content_width = content_width.max(measure.right);
-            content_height += measure.bottom.max(px(22)) + px(2);
-        }
-        SelectObject(dc, old);
-        ReleaseDC(null_mut(), dc);
-        DeleteObject(font);
-        let width = (content_width + px(44)).max(px(196)).min(max_width);
-        let height = (content_height + px(30)).min(area.bottom - area.top);
-        let class = WNDCLASSW {
-            lpszClassName: w!("PlanetToolboxCodexNotice"),
-            hInstance: GetModuleHandleW(null()),
-            lpfnWndProc: Some(paint_notice),
-            ..Default::default()
-        };
-        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-            return None;
-        }
-        let (x, y) = notice_position(&info, width, height);
-        let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE
-                | WS_EX_TOOLWINDOW
-                | WS_EX_TOPMOST
-                | if reminder {
-                    0
-                } else {
-                    WS_EX_LAYERED | WS_EX_TRANSPARENT
-                },
-            class.lpszClassName,
-            text.as_ptr(),
-            WS_POPUP,
-            x,
-            y,
-            width,
-            height,
-            null_mut(),
-            null_mut(),
-            class.hInstance,
-            null(),
-        );
-        if hwnd.is_null() {
-            return None;
-        }
-        // Layered + WS_EX_TRANSPARENT passes clicks across process boundaries.
-        // The notice remains fully opaque to the user and to screen capture.
-        if !reminder && SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
-            DestroyWindow(hwnd);
-            return None;
-        }
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(26), px(26));
-        if SetWindowRgn(hwnd, region, 0) == 0 {
-            DeleteObject(region);
-        }
-        Some(hwnd)
-    }
-}
-
-// Synchronous Tauri commands execute on the window thread that owns NOTICE,
-// REMINDER and their timers. Workers must dispatch here via run_on_main_thread.
 #[tauri::command]
 pub(crate) fn toolbox_notice(window: WebviewWindow, message: String) -> bool {
     window.label() == "main"
@@ -928,45 +503,21 @@ pub fn notice(message: &str, duration: u32) {
     notice_at(notice_anchor(), message, duration)
 }
 pub(crate) fn unlock_notice(message: &str) -> bool {
-    if CAPTURE_NOTICE.get().is_some() {
+    if island::recognizing() {
         return false;
     }
     // Keep the settings-page result even if Windows cannot create a toast.
-    let _ = show_result(notice_anchor(), message, 5500, true);
+    let _ = island::Notice::Unlock.show(notice_anchor(), message, 5500);
     true
 }
 pub(crate) fn food_notice(message: &str) {
-    notice(message, 1600)
+    island::Notice::Food.show(notice_anchor(), message, 1600);
 }
 pub(crate) fn notice_at(anchor: NoticeAnchor, message: &str, duration: u32) {
     let _ = show_notice(anchor, message, duration);
 }
 fn show_notice(anchor: NoticeAnchor, message: &str, duration: u32) -> bool {
-    show_result(anchor, message, duration, false)
-}
-fn show_result(anchor: NoticeAnchor, message: &str, duration: u32, unlock: bool) -> bool {
-    unsafe {
-        let Some(hwnd) = create_notice(anchor, message, false) else {
-            return false;
-        };
-        dismiss();
-        NOTICE.set(hwnd);
-        AUTO_TOAST.store(hwnd, std::sync::atomic::Ordering::Release);
-        if unlock
-            && supports_exclusion()
-            && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
-        {
-            UNLOCK_RESULT.store(hwnd, std::sync::atomic::Ordering::Release);
-        }
-        if SetTimer(hwnd, 1, duration, Some(expired)) == 0 {
-            dismiss();
-            return false;
-        }
-        separate_notices();
-        #[cfg(not(test))]
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        true
-    }
+    island::Notice::General.show(anchor, message, duration)
 }
 
 #[cfg(test)]
@@ -990,8 +541,8 @@ mod tests {
             );
         }
         unsafe {
-            assert_eq!(process_is_game(std::process::id()), Some(false));
-            assert_eq!(process_is_game(0), None);
+            assert_eq!(process_info(std::process::id(), game_name), Some(false));
+            assert_eq!(process_info(0, game_name), None);
             assert!(!is_game(0));
         }
     }
@@ -1103,199 +654,6 @@ mod tests {
             }
             assert_ne!(GdiFlush(), 0);
             eprintln!("process GDI handles before={before} after={}", count());
-        }
-    }
-
-    #[test]
-    fn notifications_use_screen_centre_and_golden_section_at_any_scale() {
-        for (left, top, w, h) in [
-            (0, 0, 2560, 1440),
-            (-1920, -1080, 1920, 1080),
-            (2560, -400, 1365, 769),
-            (0, 0, 3840, 2160),
-        ] {
-            let screen = RECT {
-                left,
-                top,
-                right: left + w,
-                bottom: top + h,
-            };
-            let work = RECT {
-                left: left + 70,
-                top: top + 48,
-                bottom: top + h - 80,
-                ..screen
-            };
-            let info = MONITORINFO {
-                rcMonitor: screen,
-                rcWork: work,
-                ..Default::default()
-            };
-            for (width, height) in [(401, 55), (600, 125), (800, 170)] {
-                let (x, y) = notice_position(&info, width, height);
-                assert!((2 * (x - left) + width - w).abs() <= 1);
-                assert!(((y - top) as f64 + height as f64 / 2. - h as f64 * 0.381966).abs() <= 0.5);
-            }
-            assert_eq!(
-                notice_position(&info, w - 70, h - 128),
-                (work.left, work.top)
-            );
-        }
-    }
-
-    #[test]
-    fn toast_avoids_only_an_overlapping_reminder_and_recentres_on_dismissal() {
-        let screen = RECT {
-            left: -2560,
-            top: -1440,
-            right: 0,
-            bottom: 0,
-        };
-        let info = MONITORINFO {
-            rcMonitor: screen,
-            rcWork: screen,
-            ..Default::default()
-        };
-        let (x, y) = notice_position(&info, 400, 80);
-        assert_eq!((x, y), (-1480, -930));
-        let fixed = RECT {
-            left: x,
-            top: y,
-            right: x + 400,
-            bottom: y + 80,
-        };
-        assert_eq!(toast_position(&info, 400, 80, Some(fixed), 16), (x, y + 96));
-        let other = RECT {
-            left: 0,
-            right: 400,
-            ..fixed
-        };
-        assert_eq!(toast_position(&info, 400, 80, Some(other), 16), (x, y));
-        assert_eq!(toast_position(&info, 400, 80, None, 16), (x, y));
-    }
-
-    #[test]
-    fn notification_text_preserves_receipt_lines_and_marks_truncation() {
-        let text = notice_text("标题\r\n甲\n乙\0");
-        assert_eq!(String::from_utf16(&text).unwrap(), "标题\n甲\n乙\0");
-        let long = notice_text(&format!("标题\n{}", "🌱".repeat(600)));
-        assert!(long.len() <= 1025);
-        assert!(String::from_utf16(&long).unwrap().ends_with("…\0"));
-    }
-
-    #[test]
-    fn cancelling_capture_only_dismisses_its_own_progress() {
-        capture_progress(notice_anchor(), 12);
-        assert!(!unlock_notice("过期的自动录入提示"));
-        assert!(!unsafe { excluded_unlock_result(NOTICE.get()) });
-        dismiss_capture(11);
-        assert_eq!(CAPTURE_NOTICE.get(), Some(12));
-        dismiss_capture(12);
-        assert!(NOTICE.get().is_null());
-        capture_progress(notice_anchor(), 13);
-        notice("更新提示", 2300);
-        dismiss_capture(13);
-        assert!(!NOTICE.get().is_null());
-        unsafe { dismiss() };
-    }
-
-    #[test]
-    fn transient_notice_is_opaque_click_through_and_nonactivating() {
-        let hwnd = create_notice(notice_anchor(), "提示", false).unwrap();
-        unsafe {
-            let (mut alpha, mut flags) = (0, 0);
-            let mask = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
-            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            let configured = GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags);
-            let hidden = IsWindowVisible(hwnd) == 0;
-            DestroyWindow(hwnd);
-            assert!(hidden);
-            assert_eq!(style & mask, mask);
-            assert_ne!(configured, 0);
-            assert_eq!((alpha, flags), (255, LWA_ALPHA));
-        }
-    }
-
-    #[test]
-    fn temporary_result_and_fermentation_reminder_do_not_overlap() {
-        for first in [true, false] {
-            if first {
-                fertilizer_set(Some(1)).unwrap();
-            }
-            notice("测试标题\n临时录入结果", 5500);
-            if !first {
-                fertilizer_set(Some(1)).unwrap();
-            }
-            unsafe {
-                let mut reminder = RECT::default();
-                let mut result = RECT::default();
-                assert_ne!(GetWindowRect(visible_reminder().unwrap(), &mut reminder), 0);
-                assert_ne!(GetWindowRect(NOTICE.get(), &mut result), 0);
-                assert!(result.top >= reminder.bottom || result.bottom <= reminder.top);
-                dismiss();
-                assert!(visible_reminder().is_some());
-            }
-            fertilizer_set(None).unwrap();
-        }
-    }
-
-    #[test]
-    fn reschedule_and_clear_discard_old_timer_messages() {
-        fertilizer_set(Some(u64::MAX)).unwrap();
-        let Some(Reminder::Waiting { timer, .. }) = REMINDER.get() else {
-            panic!()
-        };
-        let next = now_ms() + 60_000;
-        fertilizer_set(Some(next)).unwrap();
-        unsafe {
-            check_deadline(null_mut(), WM_TIMER, timer, 0);
-        }
-        assert!(
-            matches!(REMINDER.get(), Some(Reminder::Waiting { deadline, .. }) if deadline == next)
-        );
-        fertilizer_set(None).unwrap();
-        unsafe {
-            check_deadline(null_mut(), WM_TIMER, timer, 0);
-        }
-        assert!(REMINDER.get().is_none());
-    }
-
-    #[test]
-    fn reminder_click_reports_original_deadline_and_dismisses() {
-        let sent = std::rc::Rc::new(Cell::new(None));
-        let output = sent.clone();
-        on_confirm(move |deadline| {
-            output.set(Some(deadline));
-            true
-        });
-        let deadline = 1_798_000_000_123;
-        REMINDER.set(Some(show_reminder(deadline).unwrap()));
-        let hwnd = visible_reminder().unwrap();
-        unsafe {
-            SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
-        }
-        assert_eq!(sent.get(), Some(deadline));
-        assert!(REMINDER.get().is_none());
-    }
-
-    #[test]
-    fn reminder_accepts_clicks_without_activation_and_clear_destroys_it() {
-        let reminder = show_reminder(42).unwrap();
-        REMINDER.set(Some(reminder));
-        let hwnd = visible_reminder().unwrap();
-        unsafe {
-            assert_eq!(
-                SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0),
-                MA_NOACTIVATE as LRESULT
-            );
-            assert_eq!(
-                GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT),
-                WS_EX_NOACTIVATE
-            );
-            dismiss();
-            assert_eq!(visible_reminder(), Some(hwnd));
-            fertilizer_set(None).unwrap();
-            assert_eq!(IsWindow(hwnd), 0);
         }
     }
 }

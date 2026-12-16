@@ -200,3 +200,36 @@ fn failure_during_stop_remains_visible_and_flag_stays_off() {
     assert_eq!(after.error, DISK);
     assert!(!storage::marked(t.path()).unwrap());
 }
+
+#[test]
+fn wgc_traces_are_opt_in_bounded_and_isolated() {
+    let m = Metrics::default();
+    let record = |feature, result, retry| {
+        m.record_wgc(
+            feature,
+            result,
+            retry,
+            Duration::from_millis(121),
+            WgcTrace {
+                gpu_busy: 3,
+                ..Default::default()
+            },
+        )
+    };
+    record(Feature::Wgc, Some(Reason::Timeout), false);
+    m.active.store(true, Release);
+    record(Feature::Wgc, None, false);
+    record(Feature::WgcCooking, Some(Reason::Timeout), false);
+    record(Feature::WgcCooking, None, true);
+    for _ in 0..40 {
+        record(Feature::WgcUnlock, Some(Reason::Stale), false);
+    }
+    let out = m.drain();
+    assert!(out["wgc"].is_null());
+    let events = &out["wgc_cooking"]["events"];
+    assert_eq!(events[0]["result"], "timeout");
+    assert_eq!(events[0]["trace"]["gpu_busy"], 3);
+    assert_eq!(events[1]["result"], "recovered");
+    assert_eq!(out["wgc_unlock"]["events"].as_array().unwrap().len(), 30);
+    assert_eq!(m.drain(), json!({}));
+}

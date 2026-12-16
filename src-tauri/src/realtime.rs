@@ -1,4 +1,4 @@
-//! Synchronous on-demand GDI source. No producer queue, idle timer or captured images on disk.
+//! On-demand WGC/GDI source. Only post-request frames can authorize input.
 //! For the optimized, isolated CPU comparison see scaler.rs.
 use crate::{
     codex::win,
@@ -26,7 +26,8 @@ pub(crate) struct Capture<'a> {
 }
 
 pub(crate) struct Source {
-    dib: win::ScreenDib,
+    reader: win::WindowReader,
+    usage: win::CaptureUse,
     target: Vec<u8>,
     hwnd: HWND,
     pid: u32,
@@ -39,6 +40,21 @@ impl Source {
     pub(crate) fn new(hwnd: HWND, rect: RECT) -> Result<Self, &'static str> {
         let (w, h) = dimensions(rect)?;
         Self::bind(hwnd, rect, None, Scaler::new(w, h))
+    }
+    pub(crate) fn shop(hwnd: HWND, rect: RECT) -> Result<Self, &'static str> {
+        let mut source = Self::new(hwnd, rect)?;
+        source.usage = win::CaptureUse::Shop;
+        Ok(source)
+    }
+    pub(crate) fn cooking(hwnd: HWND, rect: RECT) -> Result<Self, &'static str> {
+        let mut source = Self::new(hwnd, rect)?;
+        source.usage = win::CaptureUse::Cooking;
+        Ok(source)
+    }
+    pub(crate) fn reel(hwnd: HWND, rect: RECT) -> Result<Self, &'static str> {
+        let mut source = Self::new(hwnd, rect)?;
+        source.usage = win::CaptureUse::Reel;
+        Ok(source)
     }
     pub(crate) fn with_region(
         hwnd: HWND,
@@ -66,7 +82,8 @@ impl Source {
             return Err(CHANGED);
         }
         let source = Self {
-            dib: win::ScreenDib::default(),
+            reader: win::WindowReader::default(),
+            usage: win::CaptureUse::Realtime,
             target: vec![0; W * H * 4],
             hwnd,
             pid,
@@ -90,22 +107,42 @@ impl Source {
                 .inspect_err(|_| diag::blocked(Feature::Capture, Reason::Blocked))
         };
         let (rect, area) = capture_area(self.rect, self.scale.crop, extra)?;
-        check()?;
         let logging = diag::is_enabled();
-        let captured = Instant::now();
-        let raw = unsafe { self.dib.capture(rect) }
-            .inspect_err(|_| diag::blocked(Feature::Capture, Reason::Failed))?;
-        if raw.len() != (area.2 - area.0) * (area.3 - area.1) * 4 {
-            diag::blocked(Feature::Capture, Reason::Failed);
-            return Err(CHANGED);
+        let started = Instant::now();
+        // Only cooking consumes the scaled plane exclusively. Other users may need raw evidence.
+        let direct = matches!(self.usage, win::CaptureUse::Cooking) && extra.is_none();
+        let mut copied = None;
+        let mut scaled = None;
+        let mut render = |src: &[u8]| {
+            copied = logging.then(Instant::now);
+            self.scale.render(src, area, &mut self.target);
+            scaled = copied.map(|start| start.elapsed());
+        };
+        let sample = unsafe {
+            self.reader.poll_frame(
+                self.hwnd,
+                self.rect,
+                rect,
+                self.usage,
+                check,
+                direct.then_some(&mut render as &mut dyn FnMut(&[u8])),
+            )
         }
-        let copied = logging.then(Instant::now);
-        self.scale.render(raw, area, &mut self.target);
-        let scaled = copied.map(|start| start.elapsed());
+        .inspect_err(|_| diag::blocked(Feature::Capture, Reason::Failed))?;
+        let Some((raw, captured)) = sample else {
+            return Ok(None);
+        };
+        if !(direct && raw.is_empty()) {
+            if raw.len() != (area.2 - area.0) * (area.3 - area.1) * 4 {
+                diag::blocked(Feature::Capture, Reason::Failed);
+                return Err(CHANGED);
+            }
+            render(raw);
+        }
         check()?;
         let elapsed = captured.elapsed();
         if let (Some(copied), Some(scaled)) = (copied, scaled) {
-            diag::timing(Feature::Copy, copied.duration_since(captured));
+            diag::timing(Feature::Copy, copied.duration_since(started));
             diag::timing(Feature::Scale, scaled);
             diag::resolution(self.scale.w as u32, self.scale.h as u32);
             diag::timing(Feature::Capture, elapsed);

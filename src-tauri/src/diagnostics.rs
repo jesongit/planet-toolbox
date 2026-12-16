@@ -41,9 +41,9 @@ macro_rules! labels {
         impl $name { const LABELS:&'static [&'static str]=&[$($label),+]; }
     }
 }
-labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip");
+labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcTree=>"wgc_tree",GdiTree=>"gdi_tree",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop");
 const _: () = assert!(Feature::LABELS.len() <= u64::BITS as usize);
-labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed");
+labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed",Init=>"init",Readback=>"readback",RetryLater=>"retry_later",Forced=>"forced",Ingredients=>"ingredients_changed",RewardMissing=>"reward_missing",ClickFailed=>"click_failed",PointCovered=>"point_covered",WindowMoved=>"window_moved",Offscreen=>"offscreen",Obscured=>"obscured",CaptureFailed=>"capture_failed",Incomplete=>"incomplete_frame");
 
 #[derive(Default)]
 struct Counts {
@@ -65,6 +65,24 @@ pub(crate) struct FeedPress {
     pub interrupted: bool,
 }
 
+pub(crate) fn ingredient_event(
+    mode: &'static str,
+    slot: usize,
+    delta: usize,
+    frames: u32,
+    elapsed: Duration,
+    result: &'static str,
+) {
+    let m = metrics();
+    if !m.active.load(Acquire) {
+        return;
+    }
+    if let Ok(mut events) = m.ingredient_events.try_lock() {
+        if events.len() < 64 && m.active.load(Acquire) {
+            events.push(json!({"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),"mode":mode,"slot":slot,"difference_bp":delta,"frames":frames,"elapsed_ms":elapsed.as_millis(),"result":result}));
+        }
+    }
+}
 pub(crate) fn feed_press(press: FeedPress) {
     metrics().record_feed(press);
 }
@@ -80,9 +98,50 @@ pub(crate) fn reel_event(event: &str, reason: &str, interval: Duration, age: Dur
     }
 }
 
-#[derive(Default)]
+// No image data or window identifiers. Only keep failed or retried requests.
+#[derive(Default, Serialize, Clone, Copy)]
+pub(crate) struct WgcTrace {
+    pub event_waits: u32,
+    pub empty_polls: u32,
+    pub drained: u32,
+    pub rejected_time: u32,
+    pub gpu_busy: u32,
+    pub fresh_at_us: Option<u64>,
+    pub submitted_at_us: Option<u64>,
+    pub mapped_at_us: Option<u64>,
+    pub max_call_us: u64,
+    pub max_sleep_us: u64,
+}
+impl WgcTrace {
+    pub(crate) fn finish(
+        self,
+        feature: Feature,
+        result: Option<Reason>,
+        retry: bool,
+        elapsed: Duration,
+    ) {
+        metrics().record_wgc(feature, result, retry, elapsed, self);
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            wgc_events: Mutex::default(),
+            reel_events: Mutex::default(),
+            ingredient_events: Mutex::default(),
+            feed_presses: Mutex::default(),
+            active: AtomicBool::new(false),
+            switches: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+            counts: std::array::from_fn(|_| Counts::default()),
+        }
+    }
+}
 struct Metrics {
+    wgc_events: Mutex<Vec<(Feature, Value)>>,
     reel_events: Mutex<Vec<Value>>,
+    ingredient_events: Mutex<Vec<Value>>,
     feed_presses: Mutex<Vec<FeedPress>>,
     active: AtomicBool,
     switches: AtomicU64,
@@ -138,6 +197,27 @@ pub(crate) fn enabled(f: Feature, on: bool) {
     }
 }
 impl Metrics {
+    fn record_wgc(
+        &self,
+        feature: Feature,
+        result: Option<Reason>,
+        retry: bool,
+        elapsed: Duration,
+        trace: WgcTrace,
+    ) {
+        if !self.active.load(Acquire) || (result.is_none() && !retry) {
+            return;
+        }
+        if let Ok(mut events) = self.wgc_events.try_lock() {
+            if events.len() < 32 && self.active.load(Acquire) {
+                events.push((feature,json!({
+                    "unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+                    "result":result.map_or("recovered",|r|Reason::LABELS[r as usize]),
+                    "retry":retry,"elapsed_us":elapsed.as_micros(),"trace":trace
+                })));
+            }
+        }
+    }
     fn record_feed(&self, press: FeedPress) {
         if !self.active.load(Acquire) {
             return;
@@ -169,6 +249,16 @@ impl Metrics {
                 out[name] = json!({"hit":hit,"sent":sent,"blocked":reasons,"samples":n,"mean_us":(t%ONE).checked_div(n)});
             }
         }
+        let events = std::mem::take(&mut *self.wgc_events.lock().unwrap());
+        for (feature, event) in events {
+            let slot = &mut out[Feature::LABELS[feature as usize]]["events"];
+            if slot.is_null() {
+                *slot = json!([]);
+            }
+            if let Some(items) = slot.as_array_mut() {
+                items.push(event);
+            }
+        }
         let events = std::mem::take(&mut *self.reel_events.lock().unwrap());
         if !events.is_empty() {
             let phases = |reason: &str| {
@@ -177,9 +267,14 @@ impl Metrics {
                     .filter(|e| e["event"] == "signal" && e["reason"] == reason)
                     .count()
             };
+            out["reel"]["yellow_phases"] = json!(phases("yellow"));
             out["reel"]["red_phases"] = json!(phases("red"));
             out["reel"]["unknown_phases"] = json!(phases("unknown"));
             out["reel"]["events"] = Value::Array(events);
+        }
+        let ingredients = std::mem::take(&mut *self.ingredient_events.lock().unwrap());
+        if !ingredients.is_empty() {
+            out["cooking"]["ingredients"] = Value::Array(ingredients);
         }
         let presses = std::mem::take(&mut *self.feed_presses.lock().unwrap());
         if !presses.is_empty() {

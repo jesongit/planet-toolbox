@@ -57,7 +57,7 @@ fn capture(app: AppHandle) {
         Ok(bytes) => bytes,
         Err(reason) => {
             SAVING.store(false, Ordering::Release);
-            win::notice_at(anchor, reason, 3500);
+            win::island::Notice::Screenshot.show(anchor, &reason, 5500);
             return;
         }
     };
@@ -76,7 +76,9 @@ fn capture(app: AppHandle) {
             Err(reason) => format!("游戏截图未保存\n{reason}"),
         };
         SAVING.store(false, Ordering::Release);
-        let _ = app.run_on_main_thread(move || win::notice_at(anchor, &message, 3000));
+        let _ = app.run_on_main_thread(move || {
+            win::island::Notice::Screenshot.show(anchor, &message, 3000);
+        });
     });
 }
 

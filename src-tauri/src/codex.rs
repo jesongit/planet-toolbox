@@ -199,7 +199,7 @@ pub fn codex_notice(
     {
         win::dismiss_capture(token);
         if !message.is_empty() {
-            win::notice_at(request.anchor, &message, 5500);
+            win::island::Notice::Recognition.show(request.anchor, &message, 5500);
         }
     }
     true

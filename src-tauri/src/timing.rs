@@ -41,6 +41,15 @@ pub(crate) mod assist {
 
 pub(crate) mod capture {
     use super::Duration;
+    pub(crate) const WGC_FRAME_WAIT: Duration = Duration::from_millis(120);
+    pub(crate) const WGC_COOK_WAIT: Duration = Duration::from_millis(160);
+    pub(crate) const WGC_SHOP_WAIT: Duration = Duration::from_millis(150);
+    pub(crate) const WGC_UNLOCK_WAIT: Duration = Duration::from_millis(160);
+    pub(crate) const WGC_MANUAL_WAIT: Duration = Duration::from_millis(250);
+    pub(crate) const WGC_READBACK: Duration = Duration::from_millis(25);
+    pub(crate) const WGC_EVENT_WAIT: Duration = Duration::from_millis(12);
+    pub(crate) const WGC_POLL: Duration = Duration::from_millis(2);
+    pub(crate) const WGC_RETRY: Duration = Duration::from_secs(30);
     pub(crate) const MANUAL_DEBOUNCE: Duration = Duration::from_millis(800);
     pub(crate) const INTERVAL: Duration = Duration::from_millis(200);
     pub(crate) const TTL: Duration = Duration::from_secs(3);
