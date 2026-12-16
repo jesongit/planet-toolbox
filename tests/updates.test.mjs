@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setImmediate as settle } from 'node:timers/promises'
+import { createRenderer, ref } from 'vue'
 import { checkUpdate, update } from '../src/updates.ts'
 
 test('后台连接失败保持静默，手动检查反馈失败，两者均显示签名错误', async t => {
@@ -144,4 +146,108 @@ test('启动确认返回后才允许查询恢复结果，握手异常仍可展�
     assert.equal(update.startupFinished, true)
     assert.equal(!!update.recovery, fail)
   }
+})
+
+async function mountUpdates(t, { visible = true, storage = new Map(), check }) {
+  const ui = await import(`../src/updates.ts?dialog=${t.name}`)
+  const shown = ref(visible), commands = []
+  globalThis.localStorage = { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) }
+  let timer
+  globalThis.window = {
+    setInterval(fn) { timer = fn; return 0 },
+    __TAURI_INTERNALS__: { async invoke(command) {
+      commands.push(command)
+      if (command === 'check_update') return check()
+      if (command !== 'update_ready') throw Error(command)
+    } },
+  }
+  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
+  const app = renderer.createApp({ setup() {
+    ui.useUpdates(true, Promise.resolve(true), shown)
+    return () => null
+  } })
+  app.mount({})
+  t.after(() => { app.unmount(); delete globalThis.window; delete globalThis.localStorage })
+  await settle()
+  return { ...ui, shown, commands, storage, timer }
+}
+const releaseOf = version => ({ current: '1.0.8', version, available: true, notes: '更新内容', size: 123 })
+
+test('启动握手之后检查，收起时迟到的结果不弹，重新显示去重，关闭只暂缓且定时检查不弹', async t => {
+  const first = Promise.withResolvers()
+  let result = first.promise
+  const m = await mountUpdates(t, { check: () => result })
+  assert.deepEqual(m.commands, ['update_ready', 'check_update'])
+  m.shown.value = false
+  first.resolve(releaseOf('1.0.9'))
+  await settle()
+  assert.equal(m.promptedRelease.value, null)
+  result = releaseOf('1.0.9')
+  m.shown.value = true
+  m.shown.value = false
+  m.shown.value = true
+  await settle()
+  assert.equal(m.commands.length, 3)
+  assert.equal(m.promptedRelease.value.version, '1.0.9')
+  m.deferUpdate()
+  m.timer()
+  await settle()
+  assert.equal(m.promptedRelease.value, null)
+  assert.equal(m.storage.size, 0)
+  m.shown.value = false
+  m.shown.value = true
+  await settle()
+  assert.equal(m.promptedRelease.value.version, '1.0.9')
+  m.skipUpdate()
+  assert.equal(m.storage.get('xingjian.toolbox.update.skipped'), '1.0.9')
+  assert.equal(m.promptedRelease.value, null)
+  await m.checkUpdate()
+  assert.equal(m.available.value, true)
+  assert.equal(m.promptedRelease.value, null)
+  assert.ok(!m.commands.includes('install_update'))
+})
+
+test('隐藏启动恢复跳过记录，低版、同版、无效版本不弹，更高版本按数字判断，写入失败允许暂缓', async t => {
+  let version = '1.0.9'
+  const storage = new Map([['xingjian.toolbox.update.skipped', '1.0.10']])
+  const m = await mountUpdates(t, { visible: false, storage, check: () => releaseOf(version) })
+  assert.equal(m.promptedRelease.value, null)
+  for (version of ['1.0.8', '1.0.9', '1.0.10', 'bad', '1.0.11']) {
+    m.shown.value = true
+    await settle()
+    if (version === '1.0.11') break
+    assert.equal(m.promptedRelease.value, null)
+    m.shown.value = false
+  }
+  assert.equal(m.promptedRelease.value.version, '1.0.11')
+  localStorage.setItem = () => { throw Error('unavailable') }
+  m.skipUpdate()
+  assert.match(m.update.skipError, /无法保存/)
+  assert.equal(m.update.skipped, '1.0.10')
+  m.deferUpdate()
+  assert.equal(m.promptedRelease.value, null)
+})
+
+test('关闭自动检查后重显和定时不请求，手动保留更新入口，重新开启仅提示高于当前的版本', async t => {
+  let version = '1.0.10'
+  const storage = new Map([['xingjian.toolbox.update.auto', 'false']])
+  const m = await mountUpdates(t, { storage, check: () => releaseOf(version) })
+  m.shown.value = false
+  m.shown.value = true
+  m.timer()
+  assert.deepEqual(m.commands, ['update_ready'])
+  await m.checkUpdate()
+  assert.equal(m.available.value, true)
+  assert.equal(m.promptedRelease.value, null)
+  version = '1.0.8'
+  m.toggleAutomatic()
+  await settle()
+  assert.equal(m.promptedRelease.value, null)
+  version = '1.0.10'
+  m.timer()
+  m.shown.value = false
+  m.shown.value = true
+  await settle()
+  assert.equal(m.promptedRelease.value.version, version)
+  assert.equal(m.commands.length, 4)
 })

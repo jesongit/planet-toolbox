@@ -1,4 +1,4 @@
-import { computed, nextTick, onMounted, onUnmounted, reactive } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, watch, type Ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import pkg from '../package.json' with { type: 'json' }
@@ -12,7 +12,9 @@ const phases = {
 }
 interface Progress { phase: keyof typeof phases; downloaded: number; total: number }
 const preference = 'xingjian.toolbox.update.auto'
+const skipKey = 'xingjian.toolbox.update.skipped'
 const state = reactive({
+  visible: false, skipped: '', promptVersion: '', skipError: '',
   version: pkg.version, checking: false, installing: false, automatic: true,
   release: null as Release | null, progress: null as Progress | null,
   status: '', installError: '', recovery: '', checked: '', startupFinished: false,
@@ -20,15 +22,49 @@ const state = reactive({
 export const update = state
 export const available = computed(() => state.release?.available && !state.installing)
 
+// Signed manifests use stable three-part versions. Compare numerically (1.0.10 > 1.0.9).
+function parts(version: string) {
+  if (!/^\d+\.\d+\.\d+$/.test(version)) return null
+  const values = version.split('.').map(Number)
+  return values.every(Number.isSafeInteger) ? values : null
+}
+function newer(version: string, previous: string) {
+  const a = parts(version), b = parts(previous)
+  if (!a || !b) return false
+  const index = a.findIndex((value, i) => value !== b[i])
+  return index >= 0 && a[index] > b[index]
+}
+export const promptedRelease = computed(() => {
+  const r = state.release
+  return state.visible && state.automatic && state.startupFinished && r?.available && r.version === state.promptVersion
+    && newer(r.version, r.current) && (!state.skipped || newer(r.version, state.skipped)) ? r : null
+})
+export function deferUpdate() {
+  state.promptVersion = ''
+  state.skipError = ''
+}
+export function skipUpdate() {
+  const release = promptedRelease.value
+  if (!release || state.installing) return
+  try { localStorage.setItem(skipKey, release.version) }
+  catch { state.skipError = '无法保存跳过设置，请重试或关闭本次提示。'; return }
+  state.skipped = release.version
+  deferUpdate()
+}
+
 export function toggleAutomatic() {
   state.automatic = !state.automatic
   try { localStorage.setItem(preference, String(state.automatic)) }
   catch { state.status = '自动检查设置仅本次有效' }
-  if (state.automatic) void checkUpdate(true)
+  if (state.automatic) void checkUpdate(true, true)
+  else deferUpdate()
 }
 
-export async function checkUpdate(background = false) {
-  if (state.checking || state.installing) return
+let promptRequested = false
+export async function checkUpdate(background = false, prompt = false) {
+  if (state.installing) return
+  if (background && prompt) promptRequested = true
+  if (state.checking) return
   state.checking = true
   if (!background) {
     state.status = ''
@@ -36,15 +72,18 @@ export async function checkUpdate(background = false) {
   }
   try {
     const release = await invoke<Release>('check_update')
+    if (release.version !== state.promptVersion) deferUpdate()
     state.release = release
+    if (promptRequested && state.visible && state.automatic && release.available) state.promptVersion = release.version
     state.version = release.current
     state.checked = new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
     state.status = release.available ? `发现新版本 v${release.version}` : '当前已是最新版本'
   } catch (error) {
     if (background && (error === '更新连接失败' || error === '无法初始化更新连接')) return
+    deferUpdate()
     state.release = null
     state.status = typeof error === 'string' ? error : '检查更新失败'
-  } finally { state.checking = false }
+  } finally { promptRequested = false; state.checking = false }
 }
 
 export async function installUpdate() {
@@ -94,17 +133,30 @@ export async function confirmStartup(ready: Promise<boolean>, disposed: () => bo
   finally { state.startupFinished = true }
 }
 
-export function useUpdates(native: boolean, ready: Promise<boolean>) {
+export function useUpdates(native: boolean, ready: Promise<boolean>, visible: Ref<boolean>) {
   if (!native) return
-  let initial: number, repeat: number, disposed = false
-  function background() { if (state.automatic && !disposed) void checkUpdate(true) }
+  let repeat: number, disposed = false, started = false
+  function background(prompt: boolean) {
+    if (started && !disposed && state.automatic) void checkUpdate(true, prompt)
+  }
+  watch(visible, shown => {
+    state.visible = shown
+    if (!shown) deferUpdate()
+    else background(true)
+  }, { flush: 'sync', immediate: true })
   onMounted(async () => {
     await nextTick()
-    try { state.automatic = localStorage.getItem(preference) !== 'false' } catch { /* 默认检查 */ }
+    if (disposed) return
+    try {
+      state.automatic = localStorage.getItem(preference) !== 'false'
+      const skipped = localStorage.getItem(skipKey)
+      if (skipped && parts(skipped)) state.skipped = skipped
+    } catch { /* 存储不可用时保留默认设置 */ }
     await confirmStartup(ready, () => disposed)
     if (disposed) return
-    initial = window.setTimeout(background, 12_000)
-    repeat = window.setInterval(background, 6 * 60 * 60 * 1000)
+    started = true
+    background(true)
+    repeat = window.setInterval(() => background(false), 6 * 60 * 60 * 1000)
   })
-  onUnmounted(() => { disposed = true; clearTimeout(initial); clearInterval(repeat) })
+  onUnmounted(() => { disposed = true; state.visible = false; deferUpdate(); clearInterval(repeat) })
 }

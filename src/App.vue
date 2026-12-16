@@ -15,6 +15,7 @@ import { useBrowse, pages as tabs, channels, books, filters, labelOf } from './c
 import Tools from './components/Tools.vue'
 import Daily from './components/Daily.vue'
 import StartupNotice from './components/StartupNotice.vue'
+import UpdateNotice from './components/UpdateNotice.vue'
 import { available, update, useUpdates } from './updates'
 import { parsePreferences, preferencesKey } from './preferences'
 import PinButton from './components/PinButton.vue'
@@ -348,7 +349,7 @@ onMounted(() => {
 useUpdates(native, ready.then(async ok => {
   if (ok) await unlockListeners
   return ok
-}))
+}), windowVisible)
 onUnmounted(() => {
   disposed = true
   cancelCaptures()
@@ -368,6 +369,7 @@ onUnmounted(() => {
       <button v-if="native" class="soft hide" title="收起到托盘 · Esc" aria-label="收起" @click="hide">−</button>
     </header>
     <StartupNotice :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" />
+    <UpdateNotice v-if="native && windowVisible" />
     <div class="browse">
       <div class="search">
         <input ref="input" v-model="query" autocomplete="off" spellcheck="false" aria-label="搜索" placeholder="搜索全部 · 名称、拼音、材料、玩家号…" @click="tab !== 'quick' && openSearch()" />
