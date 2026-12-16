@@ -55,3 +55,9 @@ pub(crate) mod capture {
     pub(crate) const TTL: Duration = Duration::from_secs(3);
     pub(crate) const SHARE_WAIT: Duration = Duration::from_millis(150);
 }
+
+pub(crate) mod island {
+    pub(crate) const OPEN_MS: u32 = 260;
+    pub(crate) const CLOSE_MS: u32 = 210;
+    pub(crate) const FRAME_MS: u32 = 10;
+}

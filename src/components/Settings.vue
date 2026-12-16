@@ -44,11 +44,11 @@ import type { Marks, ShareRestore } from '../backup'
 import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
 
-defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: ShareRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; night: boolean; status: string; refreshing: boolean }>()
+defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: ShareRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
 const showVersion = ref(false)
 const prefs = defineModel<Preferences>({ required: true })
 const opacity = defineModel<number>('opacity', { required: true })
-defineEmits(['pin', 'theme', 'saveOpacity', 'refresh'])
+defineEmits(['pin', 'island', 'gdi', 'theme', 'saveOpacity', 'refresh'])
 import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } from '../startup'
 </script>
 <template>
@@ -85,6 +85,11 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
       </div></div>
       <label class="pref">背景不透明度<span class="slider"><input v-model.number="opacity" aria-label="设置背景不透明度" type="range" min="30" max="100" @change="$emit('saveOpacity')" />{{ opacity }}%</span></label>
       <div v-if="native" class="pref">窗口置顶<button role="switch" aria-label="窗口置顶" :disabled="busy" :aria-checked="pinned" @click="$emit('pin')" /></div>
+      <div v-if="native" class="pref" :title="gdi.forced ? '正常启动后恢复原有设置' : '开启后，WGC 采集失败时可使用 GDI 备用采集'">
+        {{ gdi.forced ? '本次强制使用 GDI' : !gdi.readable && !gdiBusy ? 'GDI 备用设置不可用' : 'GDI 备用采集' }}
+        <button role="switch" aria-label="GDI 备用采集" :disabled="gdiBusy || gdi.forced || !gdi.readable" :aria-checked="gdi.enabled || gdi.forced" @click="$emit('gdi')" />
+      </div>
+      <div v-if="native" class="pref" title="关闭后仍会显示临时提醒">常驻顶部悬浮窗<button role="switch" aria-label="常驻顶部悬浮窗" :disabled="islandBusy" :aria-checked="islandEnabled" @click="$emit('island')" /></div>
     </div>
     <h2>速查</h2>
     <div class="group">

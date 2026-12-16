@@ -230,6 +230,9 @@ fn main() {
             codex::capture_codex,
             codex::codex_notice,
             codex::win::toolbox_notice,
+            codex::win::island::island_set,
+            codex::win::reader::gdi_status,
+            codex::win::reader::gdi_set,
             codex::fertilizer_set,
             cooking::cooking_configure,
             cooking::cooking_status,
@@ -250,6 +253,8 @@ fn main() {
             share::read_share_code
         ])
         .setup(move |app| {
+            // Resolve capture policy before registering shortcuts or starting any scanner.
+            codex::win::reader::init(app.handle());
             diagnostics::init(app.handle());
             let shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyQ);
             let registration = app
@@ -410,6 +415,7 @@ fn shutdown(app: &AppHandle) {
     experience::shutdown(app);
     shop_buy::join();
     cooking::join();
+    codex::win::island::shutdown();
     diagnostics::shutdown();
 }
 

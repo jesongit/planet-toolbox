@@ -1,0 +1,975 @@
+//! One top-level window on the UI thread. Workers only publish successful reads.
+use super::*;
+use crate::{diagnostics::Feature, timing::island as pace};
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Instant,
+};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+mod paint;
+mod status;
+pub(crate) use status::{Assist, Task};
+
+// Low bit denotes WGC. Per-consumer samples prevent an unrelated background
+// scan from overwriting the source of a screenshot or active task.
+static READS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+fn ticks() -> u64 {
+    unsafe { GetTickCount64() }
+}
+pub(super) fn sample(source: Feature, wgc: bool) {
+    let index = match source {
+        Feature::WgcManual => 0,
+        Feature::WgcCooking => 1,
+        Feature::WgcShop => 2,
+        Feature::WgcTree => 3,
+        Feature::WgcReel => 4,
+        Feature::WgcUnlock => 5,
+        _ => 6,
+    };
+    READS[index].store((ticks() << 1) | u64::from(wgc), Relaxed);
+}
+// A named operation owns the engine label. Don't borrow another task's
+// last sample, including a recent manual screenshot. Auto-unlock may borrow
+// a shared realtime frame or read its own region.
+fn activity(now: u64, reads: [u64; 7], source: Option<usize>) -> &'static str {
+    let fresh = |i: usize| {
+        let value = reads[i];
+        if now.saturating_sub(value >> 1) <= if i == 0 { 6000 } else { 2200 } {
+            value
+        } else {
+            0
+        }
+    };
+    let engine = |v: u64| match v {
+        0 => "待机",
+        _ if v & 1 == 1 => "WGC",
+        _ => "GDI",
+    };
+    if let Some(i) = source {
+        return engine(if i == 5 {
+            fresh(5).max(fresh(6))
+        } else {
+            fresh(i)
+        });
+    }
+    let background = [fresh(5), fresh(6)];
+    if background.iter().all(|v| *v != 0) && (background[0] ^ background[1]) & 1 == 1 {
+        return "混合";
+    }
+    engine((0..7).map(fresh).max().unwrap_or_default())
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Notice {
+    General,
+    Cooking,
+    Shop,
+    Tree,
+    Screenshot,
+    Recognition,
+    Unlock,
+    Food,
+}
+impl Notice {
+    fn title(self) -> &'static str {
+        match self {
+            Self::General => "星笺",
+            Self::Cooking => "烹饪",
+            Self::Shop => "购买",
+            Self::Tree => "砍树",
+            Self::Screenshot => "游戏截图",
+            Self::Recognition => "手动识别",
+            Self::Unlock => "自动录入",
+            Self::Food => "体力补给",
+        }
+    }
+    pub(crate) fn notify(self, text: &str, ms: u32) {
+        self.show(notice_anchor(), text, ms);
+    }
+    fn panel(self, body: &str) -> status::Status {
+        let (summary, detail) = body.trim().split_once('\n').unwrap_or((body.trim(), ""));
+        let source = match self {
+            Self::General => None,
+            Self::Recognition | Self::Screenshot => Some(0),
+            Self::Cooking => Some(1),
+            Self::Shop => Some(2),
+            Self::Tree => Some(3),
+            Self::Unlock => Some(5),
+            Self::Food => Some(6),
+        };
+        status::Status {
+            name: self.title(),
+            summary: summary.trim().into(),
+            detail: detail.trim().into(),
+            source,
+        }
+    }
+    pub(crate) fn show(self, anchor: NoticeAnchor, text: &str, ms: u32) -> bool {
+        show(self, anchor, text, ms, None)
+    }
+}
+#[derive(Clone)]
+struct Message {
+    kind: Notice,
+    body: String,
+    until: Instant,
+    anchor: NoticeAnchor,
+    token: Option<u32>,
+}
+#[derive(Default, Clone)]
+struct State {
+    enabled: bool,
+    dark: bool,
+    deadline: Option<u64>,
+    message: Option<Message>,
+}
+#[derive(PartialEq, Clone)]
+struct View {
+    clock: String,
+    fertilizer: String,
+    engine: &'static str,
+    panel: status::Status,
+    face: usize,
+    clickable: bool,
+    dark: bool,
+    dpi: i32,
+    work: [i32; 4],
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Frame {
+    width: i32,
+    height: i32,
+    open: f32,
+}
+impl Frame {
+    fn new(size: (i32, i32), expanded: bool) -> Self {
+        Self {
+            width: size.0,
+            height: size.1,
+            open: if expanded { 1. } else { 0. },
+        }
+    }
+    fn opacity(self) -> f32 {
+        ease((self.open - 0.42) / 0.58)
+    }
+    fn round(self, dpi: i32) -> i32 {
+        ((30. - 6. * self.open) * dpi as f32 / 96.).round() as i32
+    }
+}
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+struct Motion {
+    start: Instant,
+    from: Frame,
+    to: Frame,
+    current: Frame,
+    // Retain the old body while it fades. Click authorization always comes from VIEW.
+    body: status::Status,
+    layout_width: i32,
+}
+impl Motion {
+    fn at(&self, now: Instant) -> Frame {
+        let ms = if self.to.open < self.from.open {
+            pace::CLOSE_MS
+        } else {
+            pace::OPEN_MS
+        };
+        let t = now.saturating_duration_since(self.start).as_secs_f32() * 1000. / ms as f32;
+        if t >= 1. {
+            return self.to;
+        }
+        let mix = |a: i32, b: i32, f: f32| a + ((b - a) as f32 * f).round() as i32;
+        let closing = self.to.open < self.from.open;
+        let x = if closing {
+            ease((t - 0.12) / 0.88)
+        } else {
+            ease(t / 0.88)
+        };
+        let y = if closing {
+            ease(t / 0.94)
+        } else {
+            ease((t - 0.06) / 0.94)
+        };
+        Frame {
+            width: mix(self.from.width, self.to.width, x),
+            height: mix(self.from.height, self.to.height, y),
+            open: self.from.open + (self.to.open - self.from.open) * ease(t),
+        }
+    }
+}
+const MOTION_TIMER: usize = 2;
+thread_local! {
+ static MOTION:RefCell<Option<Motion>>=const{RefCell::new(None)};
+ static STATE:RefCell<State>=RefCell::default();
+ static VIEW:RefCell<Option<View>>=const{RefCell::new(None)};
+ static WINDOW:Cell<HWND>=const{Cell::new(null_mut())};
+ static CONFIRM:OnceCell<Box<dyn Fn(u64)->bool>>=const{OnceCell::new()};
+ static HIDDEN:Cell<bool>=const{Cell::new(false)};
+ static EXCLUDED:Cell<bool>=const{Cell::new(false)};
+}
+pub fn on_confirm(handler: impl Fn(u64) -> bool + 'static) {
+    CONFIRM.with(|slot| {
+        slot.get_or_init(|| Box::new(handler));
+    });
+}
+// Only the expanded message controls the portrait. The clock, countdown,
+// renderer, theme and monitor can all change without changing the speaker.
+fn next_face(previous: Option<&View>, panel: &status::Status) -> usize {
+    use std::hash::{BuildHasher, RandomState};
+    if panel.name.is_empty() {
+        return 0;
+    }
+    let last = previous.map_or(0, |v| v.face);
+    if last != 0 && previous.is_some_and(|v| v.panel == *panel) {
+        return last;
+    }
+    let choices = paint::PORTRAITS - 1 - usize::from(last != 0);
+    let pick = 1 + RandomState::new().hash_one(last) as usize % choices;
+    if last != 0 && pick >= last {
+        pick + 1
+    } else {
+        pick
+    }
+}
+
+#[test]
+fn neighbors_change_only_with_visible_content() {
+    let mut v = State::default().view(0, 0, [0; 7], status::Status::default(), 96, [0; 4]);
+    assert_eq!(next_face(None, &v.panel), 0);
+    v.panel.name = "烹饪";
+    for i in 0..100 {
+        let mut msg = v.panel.clone();
+        msg.summary = i.to_string();
+        let face = next_face(Some(&v), &msg);
+        assert_ne!(face, v.face);
+        assert!((1..paint::PORTRAITS).contains(&face));
+        v.face = face;
+        v.panel = msg;
+        v.dark = !v.dark;
+        assert_eq!(next_face(Some(&v), &v.panel), face);
+    }
+    assert_eq!(next_face(Some(&v), &status::Status::default()), 0);
+}
+fn beijing_time(now: u64) -> String {
+    let minute = (now / 60_000 + 8 * 60) % (24 * 60);
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+fn fertilizer(deadline: Option<u64>, now: u64) -> String {
+    let Some(end) = deadline else {
+        return "--:--".into();
+    };
+    if end <= now {
+        return "已好".into();
+    }
+    let sec = (end - now).div_ceil(1000);
+    if sec >= 3600 {
+        format!("{}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
+    } else {
+        format!("{:02}:{:02}", sec / 60, sec % 60)
+    }
+}
+impl State {
+    fn view(
+        &self,
+        now: u64,
+        tick: u64,
+        reads: [u64; 7],
+        status: status::Status,
+        dpi: i32,
+        work: [i32; 4],
+    ) -> View {
+        let due = self.deadline.is_some_and(|end| end <= now);
+        let clickable = due && self.message.is_none() && !matches!(status.source, Some(1..=4));
+        let panel = if let Some(msg) = &self.message {
+            msg.kind.panel(&msg.body)
+        } else if clickable {
+            status::Status {
+                name: "肥料",
+                summary: "发酵完成 · 点击确认".into(),
+                ..Default::default()
+            }
+        } else {
+            status
+        };
+        View {
+            engine: activity(tick, reads, panel.source),
+            clock: beijing_time(now),
+            fertilizer: fertilizer(self.deadline, now),
+            panel,
+            face: 0,
+            clickable,
+            dark: self.dark,
+            dpi,
+            work,
+        }
+    }
+}
+fn change(update: impl FnOnce(&mut State)) -> Result<(), String> {
+    let mut next = STATE.with_borrow(Clone::clone);
+    update(&mut next);
+    if next.enabled || next.deadline.is_some() || next.message.is_some() {
+        unsafe {
+            ensure()?;
+        }
+    }
+    STATE.set(next);
+    unsafe { refresh() };
+    Ok(())
+}
+#[tauri::command]
+pub(crate) fn island_set(window: WebviewWindow, enabled: bool, dark: bool) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可设置顶部悬浮窗".into());
+    }
+    change(|s| {
+        s.enabled = enabled;
+        s.dark = dark
+    })
+}
+pub fn fertilizer_set(deadline: Option<u64>) -> Result<(), String> {
+    change(|s| s.deadline = deadline)
+}
+pub(super) fn show(
+    kind: Notice,
+    anchor: NoticeAnchor,
+    message: &str,
+    duration: u32,
+    token: Option<u32>,
+) -> bool {
+    let body = message.replace(['\0', '\r'], "");
+    if body.trim().is_empty() {
+        return false;
+    }
+    change(|s| {
+        s.message = Some(Message {
+            kind,
+            body,
+            until: Instant::now() + std::time::Duration::from_millis(duration.into()),
+            anchor,
+            token,
+        })
+    })
+    .is_ok()
+}
+fn token() -> Option<u32> {
+    STATE.with_borrow(|s| s.message.as_ref().and_then(|m| m.token))
+}
+pub(super) fn recognizing() -> bool {
+    token().is_some()
+}
+pub(super) fn dismiss_capture(id: u32) {
+    if token() == Some(id) {
+        dismiss()
+    }
+}
+pub(super) fn dismiss() {
+    let _ = change(|s| s.message = None);
+}
+fn confirm() {
+    let Some(end) = STATE.with_borrow(|s| s.deadline) else {
+        return;
+    };
+    if end <= now_ms()
+        && VIEW.with_borrow(|v| v.as_ref().is_some_and(|v| v.clickable))
+        && CONFIRM.with(|cb| cb.get().is_some_and(|emit| emit(end)))
+    {
+        let _ = change(|s| {
+            if s.deadline == Some(end) {
+                s.deadline = None
+            }
+        });
+    }
+}
+pub(super) struct Hidden;
+pub(super) unsafe fn hide_for_capture() -> Hidden {
+    HIDDEN.set(true);
+    let hwnd = WINDOW.get();
+    if !hwnd.is_null() {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    Hidden
+}
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        HIDDEN.set(false);
+        unsafe { refresh() }
+    }
+}
+pub(crate) fn shutdown() {
+    STATE.set(State::default());
+    unsafe { close() }
+}
+unsafe fn close() {
+    let hwnd = WINDOW.replace(null_mut());
+    MOTION.set(None);
+    VIEW.set(None);
+    if !hwnd.is_null() {
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, MOTION_TIMER);
+        DestroyWindow(hwnd);
+    }
+}
+unsafe fn ensure() -> Result<(), String> {
+    if !WINDOW.get().is_null() {
+        return Ok(());
+    }
+    let class = WNDCLASSW {
+        lpszClassName: w!("PlanetToolboxIsland"),
+        hInstance: GetModuleHandleW(null()),
+        lpfnWndProc: Some(proc),
+        ..Default::default()
+    };
+    if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return Err("无法注册顶部悬浮窗".into());
+    }
+    let hwnd = CreateWindowExW(
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        class.lpszClassName,
+        w!("星笺"),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        class.hInstance,
+        null(),
+    );
+    if hwnd.is_null() {
+        return Err("无法创建顶部悬浮窗".into());
+    }
+    if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 || SetTimer(hwnd, 1, 250, None) == 0
+    {
+        DestroyWindow(hwnd);
+        return Err("无法启动顶部悬浮窗".into());
+    }
+    EXCLUDED
+        .set(supports_exclusion() && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0);
+    WINDOW.set(hwnd);
+    Ok(())
+}
+thread_local! {
+    static GAME:Cell<HWND>=const{Cell::new(null_mut())};
+    static NEXT_SEARCH:Cell<u64>=const{Cell::new(0)};
+    #[cfg(test)] static TEST_SCREEN:Cell<Option<HMONITOR>>=const{Cell::new(None)};
+}
+// MonitorFromWindow chooses the display containing the largest window area.
+// Never use DEFAULTTOPRIMARY or a stale monitor from an asynchronous receipt.
+unsafe fn game_screen(hwnd: HWND) -> Option<HMONITOR> {
+    if hwnd.is_null()
+        || IsWindowVisible(hwnd) == 0
+        || IsIconic(hwnd) != 0
+        || !GetWindow(hwnd, GW_OWNER).is_null()
+        || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
+    {
+        return None;
+    }
+    let mut pid = 0;
+    if GetWindowThreadProcessId(hwnd, &mut pid) == 0
+        || process_info(pid, game_name) != Some(true)
+        || cloaked(hwnd)
+    {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if GetClientRect(hwnd, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
+        return None;
+    }
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    (!monitor.is_null()).then_some(monitor)
+}
+unsafe extern "system" fn find_game(hwnd: HWND, data: LPARAM) -> i32 {
+    if game_screen(hwnd).is_some() {
+        *(data as *mut HWND) = hwnd;
+        return 0;
+    }
+    1
+}
+fn choose_screen<T: Copy>(
+    windows: [HWND; 3],
+    mut lookup: impl FnMut(HWND) -> Option<T>,
+) -> Option<(HWND, T)> {
+    for (i, w) in windows.iter().copied().enumerate() {
+        if !w.is_null() && !windows[..i].contains(&w) {
+            if let Some(screen) = lookup(w) {
+                return Some((w, screen));
+            }
+        }
+    }
+    None
+}
+unsafe fn target_monitor(message: Option<&Message>) -> Option<HMONITOR> {
+    #[cfg(test)]
+    if let Some(screen) = TEST_SCREEN.get() {
+        return (!screen.is_null()).then_some(screen);
+    }
+    let hint = message.map_or(null_mut(), |m| m.anchor.0 as HWND);
+    if let Some((game, m)) = choose_screen([GetForegroundWindow(), GAME.get(), hint], |w| {
+        game_screen(w)
+    }) {
+        GAME.set(game);
+        return Some(m);
+    }
+    GAME.set(null_mut());
+    let now = ticks();
+    if now < NEXT_SEARCH.get() {
+        return None;
+    }
+    NEXT_SEARCH.set(now + 1500);
+    let mut found: HWND = null_mut();
+    EnumWindows(Some(find_game), (&mut found as *mut HWND) as LPARAM);
+    let monitor = game_screen(found)?;
+    GAME.set(found);
+    Some(monitor)
+}
+unsafe fn hide_unbound(hwnd: HWND) {
+    KillTimer(hwnd, MOTION_TIMER);
+    MOTION.set(None);
+    VIEW.set(None);
+    if IsWindowVisible(hwnd) != 0 {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+// Window geometry and header use the same integer midpoint, even on odd-width monitors.
+unsafe fn animate(hwnd: HWND, finish: bool) {
+    if HIDDEN.get() {
+        return;
+    }
+    let Some((work, dpi)) = VIEW.with_borrow(|v| v.as_ref().map(|v| (v.work, v.dpi))) else {
+        return;
+    };
+    let Some((f, done)) = MOTION.with_borrow_mut(|slot| {
+        let m = slot.as_mut()?;
+        m.current = if finish { m.to } else { m.at(Instant::now()) };
+        Some((m.current, m.current == m.to))
+    }) else {
+        return;
+    };
+    if done {
+        KillTimer(hwnd, MOTION_TIMER);
+    }
+    let [left, top, right, bottom] = work;
+    let h = f.height.min((bottom - top - 8 * dpi / 96).max(1));
+    let round = f.round(dpi);
+    let region = CreateRoundRectRgn(0, 0, f.width + 1, h + 1, round, round);
+    if SetWindowRgn(hwnd, region, 0) == 0 {
+        DeleteObject(region);
+    }
+    if SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        left + (right - left) / 2 - f.width / 2,
+        top + 7 * dpi / 96,
+        f.width,
+        h,
+        SWP_NOACTIVATE | SWP_NOCOPYBITS,
+    ) == 0
+    {
+        hide_unbound(hwnd);
+        return;
+    }
+    InvalidateRect(hwnd, null(), 0);
+    UpdateWindow(hwnd);
+}
+unsafe fn transition(hwnd: HWND, view: &View, size: (i32, i32), reset: bool) {
+    let now = Instant::now();
+    let expanded = !view.panel.name.is_empty();
+    let target = Frame::new(size, expanded);
+    let base = Frame::new(paint::compact(view.dpi, size.0), false);
+    let active = MOTION.with_borrow_mut(|slot| {
+        if reset {
+            *slot = None;
+        }
+        if let Some(old) = slot.as_mut() {
+            if old.to == target {
+                if expanded {
+                    old.body = view.panel.clone();
+                    old.layout_width = size.0;
+                }
+                return old.current != target;
+            }
+        }
+        let from = slot.as_ref().map_or(base, |old| old.current);
+        let (body, layout_width) = match slot.as_ref() {
+            Some(old) if !expanded => (old.body.clone(), old.layout_width),
+            _ => (view.panel.clone(), size.0),
+        };
+        *slot = Some(Motion {
+            start: now,
+            from,
+            to: target,
+            current: from,
+            body,
+            layout_width,
+        });
+        from != target
+    });
+    let instant = !active || SetTimer(hwnd, MOTION_TIMER, pace::FRAME_MS, None) == 0;
+    animate(hwnd, instant);
+}
+unsafe fn refresh() {
+    let hwnd = WINDOW.get();
+    if hwnd.is_null() || HIDDEN.get() {
+        return;
+    }
+    let s = STATE.with_borrow_mut(|s| {
+        if s.message
+            .as_ref()
+            .is_some_and(|m| Instant::now() >= m.until)
+        {
+            s.message = None
+        }
+        s.clone()
+    });
+    let now = now_ms();
+    let due = s.deadline.is_some_and(|t| t <= now);
+    if !s.enabled && !due && s.message.is_none() {
+        if s.deadline.is_none() {
+            close()
+        } else {
+            hide_unbound(hwnd);
+        }
+        return;
+    }
+    // Never leave an unexcludable persistent overlay over a game capture.
+    if !EXCLUDED.get() && !due && s.message.is_none() && game_foreground() {
+        hide_unbound(hwnd);
+        return;
+    }
+    let Some(monitor) = target_monitor(s.message.as_ref()) else {
+        hide_unbound(hwnd);
+        return;
+    };
+    let Some(info) = monitor_info(monitor) else {
+        hide_unbound(hwnd);
+        return;
+    };
+    let r = info.rcWork;
+    let (mut dx, mut dy) = (96, 96);
+    let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) >= 0 {
+        dx.max(96) as i32
+    } else {
+        96
+    };
+    let policy = reader::gdi_policy();
+    let mut view = s.view(
+        now,
+        ticks(),
+        std::array::from_fn(|i| {
+            let v = READS[i].load(Relaxed);
+            if v & 1 == 0 && !policy.enabled && !policy.forced {
+                0
+            } else {
+                v
+            }
+        }),
+        status::current(),
+        dpi,
+        [r.left, r.top, r.right, r.bottom],
+    );
+    if policy.forced && view.engine == "待机" {
+        view.engine = "GDI待机";
+    }
+    view.face = VIEW.with_borrow(|old| next_face(old.as_ref(), &view.panel));
+    if VIEW.with_borrow(|v| v.as_ref() != Some(&view)) {
+        let px = |x: i32| x * dpi / 96;
+        let layout = VIEW.with_borrow(|v| {
+            v.as_ref().is_none_or(|old| {
+                old.dpi != dpi
+                    || old.work != view.work
+                    || old.panel != view.panel
+                    || old.clickable != view.clickable
+            })
+        });
+        let size = if layout {
+            let dc = GetDC(hwnd);
+            if dc.is_null() {
+                return;
+            }
+            let size = paint::measure(
+                dc,
+                dpi,
+                (r.right - r.left - px(12)).max(1),
+                view.panel.name,
+                &view.panel.summary,
+                &view.panel.detail,
+            );
+            ReleaseDC(hwnd, dc);
+            Some(size)
+        } else {
+            None
+        };
+        let clickable = view.clickable;
+        let reset = VIEW.with_borrow(|v| {
+            v.as_ref()
+                .is_none_or(|old| old.work != view.work || old.dpi != view.dpi)
+        });
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let target = if clickable {
+            style & !WS_EX_TRANSPARENT
+        } else {
+            style | WS_EX_TRANSPARENT
+        };
+        if style != target {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, target as i32);
+        }
+        VIEW.set(Some(view.clone()));
+        if let Some(size) = size {
+            transition(hwnd, &view, size, reset);
+        } else {
+            InvalidateRect(hwnd, null(), 0);
+            UpdateWindow(hwnd);
+        }
+    }
+    #[cfg(not(test))]
+    if IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => 1,
+        WM_TIMER if WINDOW.get() == hwnd && wp == MOTION_TIMER => {
+            animate(hwnd, false);
+            0
+        }
+        WM_TIMER if WINDOW.get() == hwnd => {
+            refresh();
+            0
+        }
+        WM_LBUTTONUP if WINDOW.get() == hwnd => {
+            confirm();
+            0
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r);
+            if let Some(v) = VIEW.with_borrow(Clone::clone) {
+                MOTION.with_borrow(|slot| {
+                    if let Some(m) = slot.as_ref() {
+                        let opacity = m.current.opacity();
+                        let body = if opacity > 0. { &m.body } else { &v.panel };
+                        paint::draw(
+                            dc,
+                            r.right,
+                            m.layout_width,
+                            opacity,
+                            r.bottom,
+                            v.dpi,
+                            v.dark,
+                            v.face,
+                            v.engine,
+                            &v.clock,
+                            &v.fertilizer,
+                            if opacity > 0. { body.name } else { "" },
+                            &body.summary,
+                            &body.detail,
+                        );
+                    }
+                });
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interrupted_open_reverses_from_the_last_painted_frame() {
+        let start = Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let small = Frame::new((222, 30), false);
+        let large = Frame::new((306, 80), true);
+        let mut m = Motion {
+            start,
+            from: small,
+            to: large,
+            current: small,
+            body: status::current(),
+            layout_width: large.width,
+        };
+        assert_eq!(m.at(start), small);
+        assert_eq!(m.at(start + ms(300)), large);
+        let mid = m.at(start + ms(120));
+        assert!(mid.width > small.width && mid.width < large.width);
+        m.from = mid;
+        m.to = small;
+        m.start = start + ms(120);
+        assert_eq!(m.at(m.start), mid);
+        let mut last = mid;
+        for i in 1..=220 {
+            let frame = m.at(m.start + ms(i));
+            assert!(
+                frame.width <= last.width
+                    && frame.height <= last.height
+                    && frame.opacity() <= last.opacity()
+            );
+            last = frame;
+        }
+        assert_eq!(last, small);
+    }
+    #[test]
+    fn activity_tracks_real_reads_and_expires() {
+        let mut reads = [0; 7];
+        assert_eq!(activity(1000, reads, None), "待机");
+        reads[6] = 2001;
+        reads[5] = 2000;
+        reads[1] = 2011;
+        assert_eq!(activity(1010, reads, None), "混合");
+        assert_eq!(activity(1010, reads, Some(1)), "WGC");
+        assert_eq!(activity(1010, reads, Some(2)), "待机");
+        reads[0] = 2020;
+        assert_eq!(activity(3010, reads, Some(0)), "GDI");
+        assert_eq!(activity(7011, reads, None), "待机");
+        assert_eq!(fertilizer(Some(1001), 1000), "00:01");
+        assert_eq!(fertilizer(Some(3_661_000), 0), "1:01:01");
+        assert_eq!(fertilizer(None, 0), "--:--");
+        assert_eq!(beijing_time(0), "08:00");
+        assert_eq!(beijing_time(16 * 3600 * 1000), "00:00");
+    }
+    #[test]
+    fn header_is_independent_of_task_receipt_and_confirmation() {
+        let mut s = State {
+            deadline: Some(38000),
+            ..Default::default()
+        };
+        let render =
+            |s: &State, now, task| s.view(now, 1000, [2001; 7], task, 96, [-1920, 0, 0, 1080]);
+        let idle = render(&s, 0, Default::default());
+        assert!(idle.panel.name.is_empty());
+        let task = Notice::Cooking.panel("第 2 轮 · 等待出锅\n高品质开 · 换料停止");
+        let running = render(&s, 0, task.clone());
+        assert_eq!(
+            (&idle.clock, &idle.fertilizer, idle.engine),
+            (&running.clock, &running.fertilizer, running.engine)
+        );
+        assert_eq!(running.panel.name, "烹饪");
+        let due = render(&s, 38000, task.clone());
+        assert_eq!(due.fertilizer, "已好");
+        assert!(!due.clickable);
+        s.message = Some(Message {
+            kind: Notice::Recognition,
+            body: "已更新\n第一项\n第二项".into(),
+            until: Instant::now(),
+            anchor: NoticeAnchor(0),
+            token: None,
+        });
+        let receipt = render(&s, 38000, task);
+        assert_eq!(receipt.panel.summary, "已更新");
+        assert_eq!(receipt.panel.detail, "第一项\n第二项");
+        assert!(!receipt.clickable);
+        s.message = None;
+        assert!(render(&s, 38000, Default::default()).clickable);
+    }
+    #[test]
+    fn game_tracks_moves_ignores_other_foreground_and_never_defaults_to_primary() {
+        let game = 1usize as HWND;
+        let other = 2usize as HWND;
+        let screen = Cell::new(Some(-1920));
+        let resolve = |w| if w == game { screen.get() } else { None };
+        assert_eq!(
+            choose_screen([other, game, other], resolve),
+            Some((game, -1920))
+        );
+        screen.set(Some(3840));
+        assert_eq!(
+            choose_screen([other, game, other], resolve),
+            Some((game, 3840))
+        );
+        screen.set(None);
+        assert_eq!(choose_screen([other, game, other], resolve), None);
+    }
+    #[test]
+    fn one_window_keeps_timer_and_accepts_only_due_clicks() {
+        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        TEST_SCREEN.set(Some(null_mut()));
+        let confirmed = std::rc::Rc::new(Cell::new(None));
+        let cb = confirmed.clone();
+        on_confirm(move |v| {
+            cb.set(Some(v));
+            true
+        });
+        change(|s| s.enabled = true).unwrap();
+        let hwnd = WINDOW.get();
+        assert!(!hwnd.is_null());
+        assert!(VIEW.with_borrow(Option::is_none));
+        TEST_SCREEN.set(Some(monitor));
+        fertilizer_set(Some(now_ms() + 100000)).unwrap();
+        let a = notice_anchor();
+        capture_progress(a, 5);
+        assert!(!unlock_notice("不抢占识别"));
+        dismiss_capture(4);
+        assert_eq!(token(), Some(5));
+        let receipt = "购买结果\n肉 × 1\n蛋 × 2\n奶 × 3";
+        notice(receipt, 5500);
+        dismiss_capture(5);
+        fertilizer_set(Some(1)).unwrap();
+        assert_eq!(hwnd, WINDOW.get());
+        assert_eq!(
+            VIEW.with_borrow(|v| {
+                let p = &v.as_ref().unwrap().panel;
+                format!("{}\n{}", p.summary, p.detail)
+            }),
+            receipt
+        );
+        unsafe {
+            let mask = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+            assert_eq!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & mask, mask);
+            if EXCLUDED.get() {
+                assert!(obstruction::safe_overlay(hwnd, false))
+            }
+            {
+                let _hidden = hide_for_capture();
+                assert!(HIDDEN.get());
+                assert_eq!(IsWindowVisible(hwnd), 0);
+            }
+            assert!(!HIDDEN.get());
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+            assert_eq!(confirmed.get(), None);
+            STATE.with_borrow_mut(|s| s.message.as_mut().unwrap().until = Instant::now());
+            refresh();
+            assert_eq!(
+                GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & mask,
+                mask & !WS_EX_TRANSPARENT
+            );
+            assert_eq!(
+                SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0),
+                MA_NOACTIVATE as isize
+            );
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+            assert_eq!(confirmed.get(), Some(1));
+            TEST_SCREEN.set(Some(null_mut()));
+            refresh();
+            assert!(VIEW.with_borrow(Option::is_none));
+            TEST_SCREEN.set(Some(monitor));
+            refresh();
+            assert!(VIEW.with_borrow(Option::is_some));
+            assert_eq!(hwnd, WINDOW.get());
+            change(|s| s.enabled = false).unwrap();
+            assert_eq!(IsWindow(hwnd), 0);
+        }
+    }
+    #[test]
+    fn closed_idle_setting_still_allows_receipts_and_rescheduling() {
+        fertilizer_set(Some(1)).unwrap();
+        fertilizer_set(Some(now_ms() + 40000)).unwrap();
+        confirm();
+        assert!(STATE.with_borrow(|s| s.deadline.unwrap() > now_ms()));
+        fertilizer_set(None).unwrap();
+        assert!(WINDOW.get().is_null());
+        assert!(unlock_notice("已录入"));
+        assert!(!WINDOW.get().is_null());
+        dismiss();
+        assert!(WINDOW.get().is_null());
+    }
+}

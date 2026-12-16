@@ -1,0 +1,880 @@
+//! Native island painting. The owner supplies the clip region and the viewport origin.
+use std::ptr::null_mut;
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::{RECT, SIZE},
+        Graphics::Gdi::*,
+    },
+};
+
+// RGB as written in theme.css. A top-down BGRX DIB uses these values directly.
+struct Theme {
+    card: u32,
+    ink: u32,
+    muted: u32,
+    line: u32,
+    blue: u32,
+    green: u32,
+    coral: u32,
+    lavender: u32,
+}
+const DAY: Theme = Theme {
+    card: 0xfffdf7,
+    ink: 0x493c2e,
+    muted: 0x9b8873,
+    line: 0xdfd1b3,
+    blue: 0x355888,
+    green: 0x276e42,
+    coral: 0xa83344,
+    lavender: 0x4f429e,
+};
+const NIGHT: Theme = Theme {
+    card: 0x1a2642,
+    ink: 0xf6efe0,
+    muted: 0x8f9bb8,
+    line: 0x3d5485,
+    blue: 0x9cc8ff,
+    green: 0x8ee3a8,
+    coral: 0xffaca0,
+    lavender: 0xc7bfff,
+};
+
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
+}
+impl Surface {
+    unsafe fn new(target: HDC, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 || width.checked_mul(height)? > 16_777_216 {
+            return None;
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut surface = Self {
+            dc: CreateCompatibleDC(target),
+            bitmap: null_mut(),
+            previous: null_mut(),
+            bits: null_mut(),
+            width,
+            height,
+        };
+        if surface.dc.is_null() {
+            return None;
+        }
+        let mut ptr = null_mut();
+        surface.bitmap =
+            CreateDIBSection(surface.dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if surface.bitmap.is_null() || ptr.is_null() {
+            return None;
+        }
+        surface.bits = ptr.cast();
+        surface.previous = SelectObject(surface.dc, surface.bitmap);
+        if surface.previous.is_null() {
+            return None;
+        }
+        SetBkMode(surface.dc, TRANSPARENT as i32);
+        Some(surface)
+    }
+    // Only access the DIB before GDI painting, or after flushing the thread's GDI batch.
+    unsafe fn pixels(&mut self) -> &mut [u32] {
+        std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
+    }
+    unsafe fn present(&self, target: HDC, visible: i32) {
+        BitBlt(
+            target,
+            0,
+            0,
+            visible,
+            self.height,
+            self.dc,
+            self.width / 2 - visible / 2,
+            0,
+            SRCCOPY,
+        );
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.previous.is_null() {
+                SelectObject(self.dc, self.previous);
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
+
+struct Font(HDC, HFONT, HGDIOBJ);
+impl Font {
+    unsafe fn select(dc: HDC, size: i32, weight: i32) -> Self {
+        let font = CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+        Self(
+            dc,
+            font,
+            if font.is_null() {
+                null_mut()
+            } else {
+                SelectObject(dc, font)
+            },
+        )
+    }
+}
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.2.is_null() {
+                SelectObject(self.0, self.2);
+            }
+            if !self.1.is_null() {
+                DeleteObject(self.1);
+            }
+        }
+    }
+}
+
+unsafe fn label(dc: HDC, text: &str, rgb: u32, mut rect: RECT, flags: u32) {
+    if text.is_empty() || rect.left >= rect.right {
+        return;
+    }
+    let utf: Vec<_> = text.encode_utf16().collect();
+    SetTextColor(dc, rgb.swap_bytes() >> 8);
+    DrawTextW(
+        dc,
+        utf.as_ptr(),
+        utf.len() as i32,
+        &mut rect,
+        flags | DT_NOPREFIX,
+    );
+}
+
+fn mix(a: u32, b: u32, amount: f32) -> u32 {
+    let t = (amount.clamp(0., 1.) * 256.).round() as u32;
+    let channel = |shift: u32| {
+        ((((a >> shift) & 255) * (256 - t) + ((b >> shift) & 255) * t + 128) >> 8) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+// Transparent offline neighbor portraits, one square per row. Row zero is 云果.
+pub(super) const PORTRAITS: usize = 17;
+const SIDE: usize = 48;
+fn portrait(index: usize) -> &'static [u8] {
+    const BYTES: usize = SIDE * SIDE * 4;
+    static FACES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let pixels = FACES.get_or_init(|| {
+        let png = std::io::Cursor::new(include_bytes!("neighbors.png").as_slice());
+        let mut reader = png::Decoder::new(png).read_info().expect("友邻头像");
+        let mut data = vec![0; BYTES * PORTRAITS];
+        let info = reader.next_frame(&mut data).expect("解码友邻头像");
+        assert_eq!(
+            (info.width, info.height, info.color_type),
+            (SIDE as u32, (SIDE * PORTRAITS) as u32, png::ColorType::Rgba)
+        );
+        data
+    });
+    &pixels[index * BYTES..(index + 1) * BYTES]
+}
+
+fn avatar(pixels: &mut [u32], width: i32, cx: i32, top: i32, size: i32, index: usize) {
+    let face = portrait(index);
+    for y in 0..size {
+        let row = (top - size) / 2 + y;
+        if row < 0 || row >= top {
+            continue;
+        }
+        for x in 0..size {
+            let col = cx - size / 2 + x;
+            if col < 0 || col >= width {
+                continue;
+            }
+            let Some(dest) = pixels.get_mut((row * width + col) as usize) else {
+                continue;
+            };
+            // Average premultiplied samples so transparent edges stay clean on both themes.
+            let mut rgb = [0u32; 3];
+            let mut alpha = 0;
+            let sample = |n: i32| ((n * 2 + 1) * SIDE as i32 / (size * 4)) as usize;
+            for v in [sample(y * 2), sample(y * 2 + 1)] {
+                for u in [sample(x * 2), sample(x * 2 + 1)] {
+                    let k = (v * SIDE + u) * 4;
+                    let a = face[k + 3] as u32;
+                    alpha += a;
+                    for i in 0..3 {
+                        rgb[i] += face[k + i] as u32 * a;
+                    }
+                }
+            }
+            let channel = |i: usize, shift: u32| {
+                ((rgb[i] + ((*dest >> shift) & 255) * (1020 - alpha) + 510) / 1020) << shift
+            };
+            *dest = channel(0, 16) | channel(1, 8) | channel(2, 0);
+        }
+    }
+}
+
+const WRAP: u32 = DT_WORDBREAK | DT_NOPREFIX | DT_LEFT | DT_EDITCONTROL;
+fn scaled(n: i32, dpi: i32) -> i32 {
+    (n * dpi.clamp(1, 960) + 48) / 96
+}
+
+// DrawText may widen DT_CALCRECT past the requested width for unbroken words.
+// Fall back to explicit UTF-16 line breaks only for those paragraphs.
+unsafe fn layout(dc: HDC, text: &str, limit: i32) -> (Vec<u16>, i32, i32) {
+    let calc = |chars: &[u16]| {
+        let mut rect = RECT {
+            right: limit,
+            ..Default::default()
+        };
+        DrawTextW(
+            dc,
+            chars.as_ptr(),
+            chars.len() as i32,
+            &mut rect,
+            WRAP | DT_CALCRECT,
+        );
+        (rect.right - rect.left, rect.bottom - rect.top)
+    };
+    let mut utf: Vec<_> = text.encode_utf16().collect();
+    let (w, h) = calc(&utf);
+    if w <= limit {
+        return (utf, w, h);
+    }
+    let mut out = Vec::with_capacity(utf.len());
+    for (i, line) in utf.split(|&c| c == 10).enumerate() {
+        if i != 0 {
+            out.push(10);
+        }
+        let mut rest = line.strip_suffix(&[13]).unwrap_or(line);
+        if calc(rest).0 > limit {
+            while !rest.is_empty() {
+                let mut fit = 0;
+                if GetTextExtentExPointW(
+                    dc,
+                    rest.as_ptr(),
+                    rest.len() as i32,
+                    limit,
+                    &mut fit,
+                    null_mut(),
+                    &mut SIZE::default(),
+                ) == 0
+                {
+                    break;
+                }
+                let mut end = fit.max(1) as usize;
+                if end >= rest.len() {
+                    break;
+                }
+                if (0xd800..=0xdbff).contains(&rest[end - 1]) {
+                    end = if end == 1 { 2 } else { end - 1 };
+                }
+                if end >= rest.len() {
+                    break;
+                }
+                out.extend_from_slice(&rest[..end]);
+                out.push(10);
+                rest = &rest[end..];
+            }
+        }
+        out.extend_from_slice(rest);
+    }
+    utf = out;
+    let (_, h) = calc(&utf);
+    (utf, limit, h)
+}
+
+const HEAD: i32 = 30;
+const BASE: i32 = 222;
+pub(super) fn compact(dpi: i32, max_width: i32) -> (i32, i32) {
+    (scaled(BASE, dpi).min(max_width.max(1)), scaled(HEAD, dpi))
+}
+fn header(width: i32, dpi: i32) -> ([i32; 4], [i32; 3]) {
+    let base = scaled(BASE, dpi).min(width);
+    let left = width / 2 - base / 2;
+    let x = |n| left + base * n / BASE;
+    ([x(0), x(66), x(136), x(BASE)], [x(16), x(82), x(150)])
+}
+
+// All measurements and drawing use the same line breaks, even for a long
+// uninterrupted path. The tag occupies only the first row of the card.
+struct Block {
+    text: Vec<u16>,
+    rect: RECT,
+    size: i32,
+    weight: i32,
+}
+impl Block {
+    unsafe fn new(
+        dc: HDC,
+        text: &str,
+        size: i32,
+        weight: i32,
+        left: i32,
+        top: i32,
+        width: i32,
+    ) -> Self {
+        let _font = Font::select(dc, size, weight);
+        let (text, _, h) = layout(dc, text, width.max(1));
+        Self {
+            text,
+            size,
+            weight,
+            rect: RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + h,
+            },
+        }
+    }
+    unsafe fn paint(&self, dc: HDC, color: u32, center: bool) {
+        if self.text.is_empty() {
+            return;
+        }
+        let _font = Font::select(dc, self.size, self.weight);
+        let mut rect = self.rect;
+        SetTextColor(dc, color.swap_bytes() >> 8);
+        DrawTextW(
+            dc,
+            self.text.as_ptr(),
+            self.text.len() as i32,
+            &mut rect,
+            WRAP | if center { DT_CENTER } else { 0 },
+        );
+    }
+}
+unsafe fn extent(dc: HDC, text: &str) -> i32 {
+    let utf: Vec<_> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    GetTextExtentPoint32W(dc, utf.as_ptr(), utf.len() as i32, &mut size);
+    size.cx
+}
+struct Body {
+    badge: RECT,
+    name: Block,
+    summary: Block,
+    detail: Option<Block>,
+    bottom: i32,
+}
+unsafe fn body(dc: HDC, dpi: i32, width: i32, name: &str, summary: &str, detail: &str) -> Body {
+    let px = |n| scaled(n, dpi);
+    let pad = px(12);
+    let content = (width - 2 * pad).max(1);
+    let top = px(HEAD + 7);
+    let tag_w = {
+        let _font = Font::select(dc, px(12), 600);
+        (extent(dc, name) + px(14)).min(content / 2).max(1)
+    };
+    let mut name = Block::new(
+        dc,
+        name,
+        px(12),
+        600,
+        pad + px(5),
+        top,
+        (tag_w - px(10)).max(1),
+    );
+    let tag_h = (name.rect.bottom - top + px(4)).max(px(21));
+    let badge = RECT {
+        left: pad,
+        top,
+        right: pad + tag_w,
+        bottom: top + tag_h,
+    };
+    let name_dy = (tag_h - (name.rect.bottom - top)) / 2;
+    name.rect.top += name_dy;
+    name.rect.bottom += name_dy;
+    let x = badge.right + px(8);
+    let mut summary = Block::new(dc, summary, px(13), 600, x, top, (width - pad - x).max(1));
+    let dy = ((tag_h - (summary.rect.bottom - top)) / 2).max(0);
+    summary.rect.top += dy;
+    summary.rect.bottom += dy;
+    let first = badge.bottom.max(summary.rect.bottom);
+    let detail = (!detail.is_empty())
+        .then(|| Block::new(dc, detail, px(12), 400, pad, first + px(4), content));
+    let bottom = detail.as_ref().map_or(first, |d| d.rect.bottom) + px(9);
+    Body {
+        badge,
+        name,
+        summary,
+        detail,
+        bottom,
+    }
+}
+
+pub(super) unsafe fn measure(
+    dc: HDC,
+    dpi: i32,
+    max_width: i32,
+    name: &str,
+    summary: &str,
+    detail: &str,
+) -> (i32, i32) {
+    let px = |n| scaled(n, dpi);
+    let limit = max_width.max(1).min(px(404));
+    if name.is_empty() {
+        return compact(dpi, limit);
+    }
+    let tag = {
+        let _font = Font::select(dc, px(12), 600);
+        extent(dc, name) + px(14)
+    };
+    let natural = |text: &str, size, weight| {
+        let _font = Font::select(dc, px(size), weight);
+        text.lines().map(|line| extent(dc, line)).max().unwrap_or(0)
+    };
+    let row = tag + px(8) + natural(summary, 13, 600);
+    let width = (px(26) + row.max(natural(detail, 12, 400)))
+        .max(px(306))
+        .min(limit);
+    (width, body(dc, dpi, width, name, summary, detail).bottom)
+}
+
+// Analytic antialiasing keeps the tiny clock hands and leaf readable at 125%.
+fn segment(x: f32, y: f32, dx: f32, dy: f32) -> f32 {
+    let t = ((x * dx + y * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+    (x - t * dx).hypot(y - t * dy)
+}
+fn icon(kind: usize, x: f32, y: f32, scale: f32, t: &Theme) -> u32 {
+    let ink = |base, c, d: f32| mix(base, c, 0.5 - d * scale);
+    if kind == 1 {
+        let r = x.hypot(y);
+        let face = ink(t.card, mix(t.card, t.blue, 0.09), r - 6.);
+        let d = (r - 5.9)
+            .abs()
+            .min(segment(x, y, 0., -3.4))
+            .min(segment(x, y, 2.7, 1.6));
+        return ink(face, t.blue, d - 0.73);
+    }
+    // A sprout in a small clay pot, matching the fermentation countdown.
+    let leaf = |u: f32, v: f32| {
+        (0.86 * u - 0.51 * v).abs() * 0.55 + (0.51 * u + 0.86 * v).abs().powf(1.6) * 0.53 - 1.86
+    };
+    let stem = segment(x, y - 2., 0., -4.6) - 0.72;
+    let d = leaf(x - 2.9, y + 4.3)
+        .min(leaf(-x - 2.7, y + 2.8))
+        .min(stem);
+    let plant = ink(t.card, t.green, d);
+    let rim = segment(x + 4.8, y - 1.5, 9.6, 0.) - 0.93;
+    let pot = (x.abs() + 0.23 * (y - 2.) - 4.5).max((y - 4.).abs() - 2.4);
+    ink(
+        plant,
+        if t.card == DAY.card {
+            0xad6632
+        } else {
+            0xf2bd7e
+        },
+        rim.min(pot),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw(
+    dc: HDC,
+    visible: i32,
+    layout_width: i32,
+    opacity: f32,
+    height: i32,
+    dpi: i32,
+    dark: bool,
+    face: usize,
+    engine: &str,
+    clock: &str,
+    fertilizer: &str,
+    name: &str,
+    summary: &str,
+    detail: &str,
+) {
+    let width = if opacity <= 0. {
+        visible
+    } else {
+        visible.max(layout_width)
+    };
+    let Some(mut canvas) = Surface::new(dc, width, height) else {
+        return;
+    };
+    let t = if dark { &NIGHT } else { &DAY };
+    let px = |n| scaled(n, dpi);
+    let scale = dpi.max(1) as f32 / 96.;
+    let top = px(HEAD);
+    let color = match engine {
+        "WGC" => t.green,
+        "GDI" => t.blue,
+        "混合" => t.lavender,
+        "重试" => t.coral,
+        _ => mix(t.ink, t.muted, 0.4),
+    };
+    let (columns, centers) = header(width, dpi);
+    // Muted labels show the configured engine without claiming a live frame.
+    let engine = match engine {
+        "待机" => "WGC",
+        "GDI待机" => "GDI",
+        other => other,
+    };
+    let texts = [engine, clock, fertilizer];
+    let colors = [
+        color,
+        t.ink,
+        if fertilizer == "已好" {
+            t.green
+        } else if fertilizer == "--:--" {
+            mix(t.ink, t.muted, 0.6)
+        } else {
+            t.ink
+        },
+    ];
+    let body = (!name.is_empty()).then(|| body(canvas.dc, dpi, width, name, summary, detail));
+    let _font = Font::select(canvas.dc, px(12), 600);
+    let pixels = canvas.pixels();
+    pixels.fill(t.card);
+    for (y, row) in pixels.chunks_exact_mut(width as usize).enumerate() {
+        let y = y as i32;
+        if y < top {
+            let v = (y as f32 + 0.5 - top as f32 / 2.) / scale;
+            for (i, cx) in centers.iter().copied().enumerate() {
+                if i > 0 && v.abs() < 6.5 {
+                    row[columns[i] as usize..(columns[i] + px(1).max(1)).min(width) as usize]
+                        .fill(t.line);
+                }
+                if i != 0 && v.abs() < 10. {
+                    for x in (cx - px(10)).max(0)..(cx + px(10)).min(width) {
+                        row[x as usize] =
+                            icon(i, (x as f32 + 0.5 - cx as f32) / scale, v, scale, t);
+                    }
+                }
+            }
+        } else if let Some(b) = &body {
+            if y < top + px(1).max(1) && width > 2 * px(12) {
+                row[px(12) as usize..(width - px(12)) as usize].fill(mix(t.card, t.line, 0.76));
+            }
+            let r = b.badge;
+            if y >= r.top && y < r.bottom {
+                let radius = px(6).min((r.right - r.left) / 2) as f32;
+                let dist = |p: i32, l: i32, h: i32| {
+                    (radius - ((p - l).min(h - 1 - p) as f32 + 0.5)).max(0.)
+                };
+                let v = dist(y, r.top, r.bottom);
+                for x in r.left..r.right.min(width) {
+                    let coverage = radius + 0.5 - v.hypot(dist(x, r.left, r.right));
+                    row[x as usize] = mix(
+                        t.card,
+                        mix(t.card, t.blue, if dark { 0.17 } else { 0.11 }),
+                        coverage,
+                    );
+                }
+            }
+        }
+    }
+    avatar(pixels, width, centers[0], top, px(20), face);
+    for i in 0..3 {
+        label(
+            canvas.dc,
+            texts[i],
+            colors[i],
+            RECT {
+                left: centers[i] + px(12),
+                top: 0,
+                right: columns[i + 1] - px(2),
+                bottom: top,
+            },
+            DT_SINGLELINE | DT_VCENTER,
+        );
+    }
+    if let Some(b) = body {
+        b.name.paint(canvas.dc, t.blue, true);
+        b.summary.paint(canvas.dc, t.ink, false);
+        if let Some(detail) = b.detail {
+            detail.paint(canvas.dc, mix(t.ink, t.muted, 0.42), false);
+        }
+    }
+    if opacity < 1. && height > top {
+        GdiFlush();
+        for pixel in &mut canvas.pixels()[(top * width) as usize..] {
+            *pixel = mix(t.card, *pixel, opacity);
+        }
+    }
+    canvas.present(dc, visible);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::Path};
+    #[test]
+    fn stationary_header_at_every_width_and_dpi() {
+        for dpi in [96, 120, 144, 168, 192] {
+            let base = scaled(BASE, dpi);
+            let (cols, icons) = header(base, dpi);
+            for w in base..=scaled(404, dpi) {
+                let (c, a) = header(w, dpi);
+                let delta = w / 2 - base / 2;
+                assert_eq!(c.map(|x| x - delta), cols);
+                assert_eq!(a.map(|x| x - delta), icons);
+            }
+            unsafe {
+                let top = scaled(HEAD, dpi);
+                let mut sheet = Surface::new(null_mut(), scaled(410, dpi), top * 3).unwrap();
+                let mut reference = vec![];
+                for (width, layout, opacity) in [
+                    (base, base, 0.),
+                    (base + 19, scaled(306, dpi), 0.5),
+                    (scaled(306, dpi), scaled(306, dpi), 1.),
+                ] {
+                    draw(
+                        sheet.dc,
+                        width,
+                        layout,
+                        opacity,
+                        sheet.height,
+                        dpi,
+                        false,
+                        1,
+                        "WGC",
+                        "18:28",
+                        "1:12:34",
+                        "烹饪",
+                        "等待出锅",
+                        "高品质开",
+                    );
+                    GdiFlush();
+                    let left = (width / 2 - base / 2) as usize;
+                    let stride = sheet.width as usize;
+                    let row: Vec<_> = sheet
+                        .pixels()
+                        .chunks_exact(stride)
+                        .take(top as usize)
+                        .flat_map(|r| r[left..left + base as usize].iter().copied())
+                        .collect();
+                    if reference.is_empty() {
+                        reference = row;
+                    } else {
+                        assert!(reference == row, "dpi={dpi} width={width}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "离屏导出展开与收起动画"]
+    fn preview_motion() {
+        use super::super::{pace, status, Frame, Motion};
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../artifacts/本地归档/island1828");
+        fs::create_dir_all(&path).unwrap();
+        let mut out = std::io::BufWriter::new(fs::File::create(path.join("frames.rgb")).unwrap());
+        unsafe {
+            let mut sheet = Surface::new(null_mut(), 640, 208).unwrap();
+            let dpi = 144;
+            let panel = status::Status {
+                name: "烹饪",
+                summary: "第 2 / 5 轮 · 等待出锅".into(),
+                detail: "高品质开启 · 食材变化时停止".into(),
+                source: Some(1),
+            };
+            let full = Frame::new(
+                measure(
+                    sheet.dc,
+                    dpi,
+                    600,
+                    panel.name,
+                    &panel.summary,
+                    &panel.detail,
+                ),
+                true,
+            );
+            let small = Frame::new(compact(dpi, 600), false);
+            for (from, to, ms) in [(small, full, pace::OPEN_MS), (full, small, pace::CLOSE_MS)] {
+                let start = Instant::now();
+                let m = Motion {
+                    from,
+                    to,
+                    start,
+                    current: from,
+                    body: panel.clone(),
+                    layout_width: full.width,
+                };
+                for elapsed in (0..=ms).step_by(10) {
+                    let f = m.at(start + Duration::from_millis(elapsed as u64));
+                    sheet.pixels().fill(0xdbe7eb);
+                    let x = 320 - f.width / 2;
+                    let dc = sheet.dc;
+                    let clip = CreateRoundRectRgn(
+                        x,
+                        20,
+                        x + f.width + 1,
+                        20 + f.height + 1,
+                        f.round(dpi),
+                        f.round(dpi),
+                    );
+                    SelectClipRgn(dc, clip);
+                    DeleteObject(clip);
+                    SetViewportOrgEx(dc, x, 20, null_mut());
+                    draw(
+                        dc,
+                        f.width,
+                        full.width,
+                        f.opacity(),
+                        f.height,
+                        dpi,
+                        false,
+                        if f.open == 0. { 0 } else { 2 },
+                        "WGC",
+                        "18:28",
+                        "1:12:34",
+                        panel.name,
+                        &panel.summary,
+                        &panel.detail,
+                    );
+                    SetViewportOrgEx(dc, 0, 0, null_mut());
+                    SelectClipRgn(dc, null_mut());
+                    GdiFlush();
+                    let rgb: Vec<_> = sheet
+                        .pixels()
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                        .collect();
+                    out.write_all(&rgb).unwrap();
+                }
+            }
+        }
+    }
+    #[test]
+    fn portraits_are_distinct_and_visible_at_each_scale() {
+        for i in 0..PORTRAITS {
+            for j in 0..i {
+                assert_ne!(portrait(i), portrait(j));
+            }
+            for dpi in [96, 120, 144, 192] {
+                let mut canvas = vec![0x123456; 64 * 64];
+                avatar(&mut canvas, 64, 32, 64, scaled(20, dpi), i);
+                assert!(canvas.iter().filter(|&&p| p != 0x123456).count() > 80);
+                assert_eq!(canvas[0], 0x123456);
+            }
+        }
+    }
+    #[test]
+    #[ignore = "离屏绘制顶部浮窗日夜主题，写入本地归档"]
+    fn island_paint_preview() {
+        unsafe {
+            let samples = [
+                ("待机", "08:05", "--:--", "", "", ""),
+                (
+                    "WGC",
+                    "10:21",
+                    "1:12:34",
+                    "烹饪",
+                    "2/5 轮 · 等待出锅",
+                    "高品质开 · 换料停止",
+                ),
+                (
+                    "GDI",
+                    "12:30",
+                    "12:34",
+                    "购买",
+                    "蛋 × 10 · 核对扣款",
+                    "已核对 20/30 件",
+                ),
+                (
+                    "WGC",
+                    "16:42",
+                    "00:08",
+                    "收杆",
+                    "提竿控线",
+                    "根据线色自动拉扯",
+                ),
+                ("待机", "18:36", "已好", "肥料", "发酵完成 · 点击确认", ""),
+                (
+                    "WGC",
+                    "21:18",
+                    "--:--",
+                    "自动录入",
+                    "手账已有记录，未修改",
+                    "美丽月蝶鱼，保留3星",
+                ),
+            ];
+            let dpi = 144;
+            let mut sheet = Surface::new(null_mut(), 1140, 1180).unwrap();
+            let dc = sheet.dc;
+            sheet.pixels().fill(0xe3e8ef);
+            for d in [96, 120, 144, 192] {
+                avatar(sheet.pixels(), 1140, 20, 40, scaled(20, d), 0);
+                let max = scaled(270, d);
+                let (w, h) = measure(dc, d, max, "游戏截图", "保存成功", &"W".repeat(150));
+                assert!(w <= max && h > scaled(90, d));
+                assert_eq!(
+                    measure(dc, d, max, "", "隐藏", "隐藏"),
+                    (scaled(BASE, d), scaled(HEAD, d))
+                );
+            }
+            sheet.pixels().fill(0xe3e8ef);
+            let mut y = 24;
+            for (face, (engine, clock, fertilizer, name, summary, detail)) in
+                samples.into_iter().enumerate()
+            {
+                let (w, h) = measure(dc, dpi, 520, name, summary, detail);
+                assert!(w <= 520 && y + h + 24 <= sheet.height);
+                for (center, dark) in [(285, false), (855, true)] {
+                    let x = center - w / 2;
+                    let round = if name.is_empty() { h } else { scaled(24, dpi) };
+                    let clip = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, round, round);
+                    SelectClipRgn(dc, clip);
+                    DeleteObject(clip);
+                    SetViewportOrgEx(dc, x, y, null_mut());
+                    draw(
+                        dc, w, w, 1., h, dpi, dark, face, engine, clock, fertilizer, name, summary,
+                        detail,
+                    );
+                    SetViewportOrgEx(dc, 0, 0, null_mut());
+                    SelectClipRgn(dc, null_mut());
+                }
+                y += h + 18;
+            }
+            assert_ne!(GdiFlush(), 0);
+            let height = y + 6;
+            let count = (height * sheet.width) as usize;
+            let rgb: Vec<_> = sheet.pixels()[..count]
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                .collect();
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../artifacts/本地归档");
+            fs::create_dir_all(&dir).unwrap();
+            let file = fs::File::create(dir.join("友邻头像浮窗预览.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, sheet.width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&rgb).unwrap();
+            writer.finish().unwrap();
+        }
+    }
+}

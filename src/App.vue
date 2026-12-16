@@ -136,6 +136,45 @@ async function openWebsite() {
   try { await invoke('open_website') }
   catch { notify('无法打开浏览器，请访问 https://xbgd.pid.im') }
 }
+type GdiPolicy = { enabled: boolean; forced: boolean; readable: boolean }
+const gdi = ref<GdiPolicy>({ enabled: false, forced: false, readable: false })
+const gdiBusy = ref(false)
+async function syncGdi(enabled?: boolean) {
+  if (!native || gdiBusy.value) return
+  gdiBusy.value = true
+  try {
+    // Native setup restores the preference before capture starts. Mounting the
+    // WebView must never write its default over an existing preference.
+    gdi.value = enabled === undefined
+      ? await invoke<GdiPolicy>('gdi_status')
+      : await invoke<GdiPolicy>('gdi_set', { enabled })
+    if (!gdi.value.readable) notify('无法读取 GDI 备用设置，已保留原文件')
+  } catch (error) {
+    notify(typeof error === 'string' ? error : '无法同步 GDI 备用设置，请重试')
+  } finally { gdiBusy.value = false }
+}
+const islandKey = 'xingjian.toolbox.island'
+const islandEnabled = ref(true)
+const islandBusy = ref(false)
+async function syncIsland(enabled = islandEnabled.value) {
+  if (!native || islandBusy.value) return
+  islandBusy.value = true
+  const dark = night.value
+  try {
+    await invoke<void>('island_set', { enabled, dark })
+    if (enabled !== islandEnabled.value) {
+      islandEnabled.value = enabled
+      try { localStorage.setItem(islandKey, String(enabled)) }
+      catch { notify('顶部悬浮窗偏好仅在本次运行生效') }
+    }
+  } catch { notify('顶部悬浮窗设置未生效，请重试') }
+  finally {
+    islandBusy.value = false
+    // A theme change during a native call must use the confirmed switch state.
+    if (night.value !== dark) void syncIsland()
+  }
+}
+watch(night, () => { void syncIsland() })
 const pinned = ref(false)
 const hotkey = ref(false)
 const busy = ref(native)
@@ -267,6 +306,10 @@ onMounted(() => {
   focusSearch()
   window.addEventListener('keydown', keys)
   if (!native) return
+  try { islandEnabled.value = localStorage.getItem(islandKey) !== 'false' }
+  catch { notify('无法读取顶部悬浮窗偏好，已使用默认设置') }
+  void syncIsland()
+  void syncGdi()
   invoke<boolean>('is_pinned').then(async value => {
     pinned.value = value
     const saved = localStorage.getItem('xingjian.toolbox.pinned')
@@ -337,6 +380,8 @@ onUnmounted(() => {
       <Tools v-show="tab === 'tools'" :visible="windowVisible && tab === 'tools'" @notify="notify" />
       <Daily v-if="tab === 'daily'" ref="daily" />
       <Settings v-if="settingsLoaded" :visible="windowVisible && tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
+        :gdi="gdi" :gdi-busy="gdiBusy" @gdi="syncGdi(!gdi.enabled)"
+        :island-enabled="islandEnabled" :island-busy="islandBusy" @island="syncIsland(!islandEnabled)"
         :native="native" :pinned="pinned" :busy="busy" @pin="pin" :status="status" :refreshing="refreshing" @theme="switchTheme" @save-opacity="saveOpacity" @refresh="refresh" />
       <template v-if="tab !== 'settings' && tab !== 'daily' && tab !== 'tools'">
         <div v-if="tab === 'atlas'" class="subnav atlas" role="group" aria-label="图鉴分类">
