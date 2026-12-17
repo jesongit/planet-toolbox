@@ -231,6 +231,7 @@ fn main() {
             codex::codex_notice,
             codex::win::toolbox_notice,
             codex::win::island::island_set,
+            codex::win::island::island_creatures,
             codex::win::reader::gdi_status,
             codex::win::reader::gdi_set,
             codex::fertilizer_set,

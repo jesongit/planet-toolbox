@@ -116,8 +116,36 @@ struct Message {
     anchor: NoticeAnchor,
     token: Option<u32>,
 }
+#[derive(Clone, PartialEq, Debug, serde::Deserialize)]
+pub(crate) struct Creature {
+    name: String,
+    stars: u8,
+}
+#[derive(Clone, Default, PartialEq)]
+struct Roster {
+    total: usize,
+    // Some(empty) shows the empty state. None leaves the island collapsed.
+    rows: Option<Vec<Creature>>,
+    page: usize,
+}
+const PER_PAGE: usize = 6;
+fn game_day(now: u64) -> u64 {
+    now.saturating_add(2 * 3600_000) / 86_400_000
+}
+impl Roster {
+    fn new(entries: &[Creature], hover: Option<u64>) -> Self {
+        let total = entries.len();
+        let pages = total.div_ceil(PER_PAGE).max(1);
+        let page = (hover.unwrap_or(0) / pace::PAGE_MS % pages as u64) as usize;
+        let first = page * PER_PAGE;
+        let rows = hover.map(|_| entries[first..(first + PER_PAGE).min(total)].to_vec());
+        Self { total, rows, page }
+    }
+}
 #[derive(Default, Clone)]
 struct State {
+    day: u64,
+    entries: std::rc::Rc<[Creature]>,
     enabled: bool,
     dark: bool,
     deadline: Option<u64>,
@@ -125,6 +153,7 @@ struct State {
 }
 #[derive(PartialEq, Clone)]
 struct View {
+    roster: Roster,
     clock: String,
     fertilizer: String,
     engine: &'static str,
@@ -167,6 +196,7 @@ struct Motion {
     current: Frame,
     // Retain the old body while it fades. Click authorization always comes from VIEW.
     body: status::Status,
+    roster: Roster,
     layout_width: i32,
 }
 impl Motion {
@@ -201,6 +231,7 @@ impl Motion {
 }
 const MOTION_TIMER: usize = 2;
 thread_local! {
+ static HOVER:Cell<Option<(u64,u64)>>=const{Cell::new(None)};
  static MOTION:RefCell<Option<Motion>>=const{RefCell::new(None)};
  static STATE:RefCell<State>=RefCell::default();
  static VIEW:RefCell<Option<View>>=const{RefCell::new(None)};
@@ -271,6 +302,13 @@ fn fertilizer(deadline: Option<u64>, now: u64) -> String {
     }
 }
 impl State {
+    fn today(&self, now: u64) -> &[Creature] {
+        if self.day == game_day(now) {
+            &self.entries
+        } else {
+            &[]
+        }
+    }
     fn view(
         &self,
         now: u64,
@@ -294,6 +332,7 @@ impl State {
             status
         };
         View {
+            roster: Roster::new(self.today(now), None),
             engine: activity(tick, reads, panel.source),
             clock: beijing_time(now),
             fertilizer: fertilizer(self.deadline, now),
@@ -326,6 +365,31 @@ pub(crate) fn island_set(window: WebviewWindow, enabled: bool, dark: bool) -> Re
     change(|s| {
         s.enabled = enabled;
         s.dark = dark
+    })
+}
+#[tauri::command]
+pub(crate) fn island_creatures(
+    window: WebviewWindow,
+    day: u64,
+    entries: Vec<Creature>,
+) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    if window.label() != "main"
+        || entries.len() > 999
+        || entries.iter().any(|e| {
+            !(1..=4).contains(&e.stars)
+                || e.name.trim().is_empty()
+                || e.name.chars().count() > 32
+                || e.name.chars().any(char::is_control)
+                || !names.insert(&e.name)
+        })
+    {
+        return Err("今日生物记录无效".into());
+    }
+    HOVER.set(None);
+    change(|s| {
+        s.day = day;
+        s.entries = entries.into();
     })
 }
 pub fn fertilizer_set(deadline: Option<u64>) -> Result<(), String> {
@@ -441,7 +505,8 @@ unsafe fn ensure() -> Result<(), String> {
     if hwnd.is_null() {
         return Err("无法创建顶部悬浮窗".into());
     }
-    if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 || SetTimer(hwnd, 1, 250, None) == 0
+    if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0
+        || SetTimer(hwnd, 1, pace::REFRESH_MS, None) == 0
     {
         DestroyWindow(hwnd);
         return Err("无法启动顶部悬浮窗".into());
@@ -526,6 +591,7 @@ unsafe fn target_monitor(message: Option<&Message>) -> Option<HMONITOR> {
     Some(monitor)
 }
 unsafe fn hide_unbound(hwnd: HWND) {
+    HOVER.set(None);
     KillTimer(hwnd, MOTION_TIMER);
     MOTION.set(None);
     VIEW.set(None);
@@ -576,7 +642,7 @@ unsafe fn animate(hwnd: HWND, finish: bool) {
 }
 unsafe fn transition(hwnd: HWND, view: &View, size: (i32, i32), reset: bool) {
     let now = Instant::now();
-    let expanded = !view.panel.name.is_empty();
+    let expanded = !view.panel.name.is_empty() || view.roster.rows.is_some();
     let target = Frame::new(size, expanded);
     let base = Frame::new(paint::compact(view.dpi, size.0), false);
     let active = MOTION.with_borrow_mut(|slot| {
@@ -587,6 +653,7 @@ unsafe fn transition(hwnd: HWND, view: &View, size: (i32, i32), reset: bool) {
             if old.to == target {
                 if expanded {
                     old.body = view.panel.clone();
+                    old.roster = view.roster.clone();
                     old.layout_width = size.0;
                 }
                 return old.current != target;
@@ -597,7 +664,12 @@ unsafe fn transition(hwnd: HWND, view: &View, size: (i32, i32), reset: bool) {
             Some(old) if !expanded => (old.body.clone(), old.layout_width),
             _ => (view.panel.clone(), size.0),
         };
+        let roster = match slot.as_ref() {
+            Some(old) if !expanded && old.roster.total == view.roster.total => old.roster.clone(),
+            _ => view.roster.clone(),
+        };
         *slot = Some(Motion {
+            roster,
             start: now,
             from,
             to: target,
@@ -609,6 +681,20 @@ unsafe fn transition(hwnd: HWND, view: &View, size: (i32, i32), reset: bool) {
     });
     let instant = !active || SetTimer(hwnd, MOTION_TIMER, pace::FRAME_MS, None) == 0;
     animate(hwnd, instant);
+}
+// WS_EX_TRANSPARENT deliberately prevents WM_MOUSEMOVE. Sample the pointer
+// without stealing focus, clicks, wheel events or input from the game.
+unsafe fn hovering(hwnd: HWND) -> Option<(i32, i32, i32)> {
+    let mut pt = POINT::default();
+    let mut rect = RECT::default();
+    (IsWindowVisible(hwnd) != 0
+        && GetCursorPos(&mut pt) != 0
+        && GetWindowRect(hwnd, &mut rect) != 0
+        && pt.x >= rect.left
+        && pt.x < rect.right
+        && pt.y >= rect.top
+        && pt.y < rect.bottom)
+        .then_some((rect.right - rect.left, pt.x - rect.left, rect.bottom - pt.y))
 }
 unsafe fn refresh() {
     let hwnd = WINDOW.get();
@@ -670,6 +756,21 @@ unsafe fn refresh() {
         dpi,
         [r.left, r.top, r.right, r.bottom],
     );
+    if let Some((width, x, bottom)) = hovering(hwnd).filter(|_| s.enabled) {
+        let tick = ticks();
+        let (start, offset) = HOVER.get().unwrap_or((tick, 0));
+        let stable = MOTION.with_borrow(|slot| {
+            slot.as_ref()
+                .is_some_and(|m| m.current == m.to && m.roster.rows.is_some())
+        });
+        let selected = paint::page_at(view.roster.total, dpi, width, x, bottom).filter(|_| stable);
+        let (start, offset) =
+            selected.map_or((start, offset), |page| (tick, page as u64 * pace::PAGE_MS));
+        HOVER.set(Some((start, offset)));
+        view.roster = Roster::new(s.today(now), Some(tick.saturating_sub(start) + offset));
+    } else {
+        HOVER.set(None);
+    }
     if policy.forced && view.engine == "待机" {
         view.engine = "GDI待机";
     }
@@ -681,6 +782,7 @@ unsafe fn refresh() {
                 old.dpi != dpi
                     || old.work != view.work
                     || old.panel != view.panel
+                    || old.roster != view.roster
                     || old.clickable != view.clickable
             })
         });
@@ -696,6 +798,7 @@ unsafe fn refresh() {
                 view.panel.name,
                 &view.panel.summary,
                 &view.panel.detail,
+                &view.roster,
             );
             ReleaseDC(hwnd, dc);
             Some(size)
@@ -729,6 +832,20 @@ unsafe fn refresh() {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }
+// Only the original reminder can acknowledge fertilizer. The list below it
+// must not enlarge the confirmation target, including during animation.
+fn over_list(y: i32) -> bool {
+    VIEW.with_borrow(|v| {
+        v.as_ref().is_some_and(|view| {
+            view.clickable
+                && MOTION.with_borrow(|slot| {
+                    slot.as_ref().is_some_and(|m| {
+                        y >= m.to.height - paint::roster_height(&view.roster, view.dpi)
+                    })
+                })
+        })
+    })
+}
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -741,8 +858,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             refresh();
             0
         }
+        WM_NCHITTEST if WINDOW.get() == hwnd => {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect) != 0
+                && over_list(((lp >> 16) as i16 as i32) - rect.top)
+            {
+                HTTRANSPARENT as LRESULT
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
         WM_LBUTTONUP if WINDOW.get() == hwnd => {
-            confirm();
+            if !over_list((lp >> 16) as i16 as i32) {
+                confirm();
+            }
             0
         }
         WM_PAINT => {
@@ -770,6 +899,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             if opacity > 0. { body.name } else { "" },
                             &body.summary,
                             &body.detail,
+                            if opacity > 0. && m.roster.total == v.roster.total {
+                                &m.roster
+                            } else {
+                                &v.roster
+                            },
                         );
                     }
                 });
@@ -796,6 +930,7 @@ mod tests {
             to: large,
             current: small,
             body: status::current(),
+            roster: Default::default(),
             layout_width: large.width,
         };
         assert_eq!(m.at(start), small);
@@ -817,6 +952,25 @@ mod tests {
             last = frame;
         }
         assert_eq!(last, small);
+    }
+    #[test]
+    fn creatures_reset_at_six_and_page_without_losing_the_last_entry() {
+        let mut state = State::default();
+        state.entries = (0..13)
+            .map(|n| Creature {
+                name: n.to_string(),
+                stars: 3,
+            })
+            .collect();
+        let reset = 22 * 3600_000;
+        assert_eq!(state.today(reset - 1).len(), 13);
+        assert!(state.today(reset).is_empty());
+        let list = |t| Roster::new(&state.entries, t);
+        assert!(list(None).rows.is_none());
+        assert_eq!(list(Some(0)).rows.unwrap().len(), PER_PAGE);
+        assert_eq!(list(Some(pace::PAGE_MS * 2)).rows.unwrap()[0].name, "12");
+        assert_eq!(list(Some(pace::PAGE_MS * 3)).page, 0);
+        assert_eq!(Roster::new(&[], Some(0)).rows, Some(vec![]));
     }
     #[test]
     fn activity_tracks_real_reads_and_expires() {

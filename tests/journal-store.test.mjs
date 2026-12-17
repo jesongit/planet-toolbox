@@ -11,6 +11,7 @@ Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
 globalThis.isTauri = true
 globalThis.window = { __TAURI_INTERNALS__: {
   async invoke(command, { name, expected, data: value }) {
+    if (command === 'island_creatures') return
     if (command === 'read_record') return data.get(name) ?? null
     assert.equal(command, 'write_record')
     await beforeWrite?.()

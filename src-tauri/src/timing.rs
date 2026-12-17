@@ -60,6 +60,8 @@ pub(crate) mod capture {
 }
 
 pub(crate) mod island {
+    pub(crate) const PAGE_MS: u64 = 5000;
+    pub(crate) const REFRESH_MS: u32 = 125;
     pub(crate) const OPEN_MS: u32 = 260;
     pub(crate) const CLOSE_MS: u32 = 210;
     pub(crate) const FRAME_MS: u32 = 10;

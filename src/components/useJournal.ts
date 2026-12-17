@@ -1,4 +1,5 @@
 import { ref, shallowRef } from 'vue'
+import { addCreatures, creatureIsland, creatureNames, readToday, type TodayCreatures } from '../today-creatures.ts'
 import { displayKey, journalKey, journalMax, normalizeFurnitureMarks, type Item } from '../catalog-core.ts'
 import { dailyRecord, openRecord, RecordCancelled, reminderRecord } from '../records.ts'
 
@@ -9,6 +10,7 @@ interface Journal {
   marks: Marks
   fixed: string[]
   recent: string[]
+  todayCreatures?: TodayCreatures
 }
 
 function keys(value: unknown): string[] {
@@ -18,7 +20,7 @@ function keys(value: unknown): string[] {
 
 export function readJournal(raw: string | null): Journal {
   if (raw === null) return { marks: {}, fixed: [], recent: [] }
-  const { marks, fixed, recent } = JSON.parse(raw)
+  const { marks, fixed, recent, todayCreatures } = JSON.parse(raw)
   if (!marks || typeof marks !== 'object' || Array.isArray(marks)) throw Error()
   for (const [key, value] of Object.entries(marks)) {
     const max = journalMax(journalKey(key)) ?? 4
@@ -26,7 +28,8 @@ export function readJournal(raw: string | null): Journal {
     const limit = key.startsWith('creatures:') && max === 3 ? 4 : max
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > limit) throw Error()
   }
-  return { marks: normalizeFurnitureMarks(marks), fixed: keys(fixed), recent: keys(recent) }
+  const today = readToday(todayCreatures)
+  return { marks: normalizeFurnitureMarks(marks), fixed: keys(fixed), recent: keys(recent), ...(today && { todayCreatures: today }) }
 }
 
 export function useJournal(notify: (message: string) => void) {
@@ -35,9 +38,11 @@ export function useJournal(notify: (message: string) => void) {
   const fixed = shallowRef<string[]>([])
   const recent = shallowRef<string[]>([])
   const store = openRecord('journal', storageKey, readJournal)
+  const publish = creatureIsland()
   let loaded = false
   const initialized = store.ready.then(ok => {
     if (!ok) {
+      publish()
       warning.value = '手账读取失败，已暂停写入。请检查本机数据和权限后重新打开。'
       return false
     }
@@ -46,6 +51,7 @@ export function useJournal(notify: (message: string) => void) {
     fixed.value = data.fixed
     recent.value = data.recent
     loaded = true
+    publish(data.todayCreatures)
     return true
   })
   const ready = Promise.all([initialized, dailyRecord.ready, reminderRecord.ready]).then(results => results.every(Boolean))
@@ -60,6 +66,7 @@ export function useJournal(notify: (message: string) => void) {
       if (changes.marks) marks.value = next.marks
       if (changes.fixed) fixed.value = next.fixed
       if (changes.recent) recent.value = next.recent
+      if (changes.todayCreatures) publish(next.todayCreatures)
       warning.value = ''
       return true
     } catch (error) {
@@ -91,12 +98,13 @@ export function useJournal(notify: (message: string) => void) {
 
   async function record(item: Item, value: number) {
     const previous = marks.value[item.key]
-    if (!await persist(({ marks, recent }) => {
+    if (!await persist(({ marks, recent, todayCreatures }) => {
       // A click made before the long press finished saving never confirmed a downgrade.
       if (item.kind === 'creatures' && marks[item.key] === 4 && previous !== 4 && value !== 4) throw new RecordCancelled()
+      const gains = item.kind === 'creatures' ? addCreatures(todayCreatures, marks, { [item.key]: value }, new Map([[item.key, item.name]])) : {}
       if (value) marks[item.key] = value
       else delete marks[item.key]
-      return { marks, recent: withRecent(item, recent) }
+      return { marks, recent: withRecent(item, recent), ...gains }
     })) return false
     if (!item.targets) {
       const label = item.kind === 'creatures' && value === 4 ? '焕彩' : `${value} 星`
@@ -118,10 +126,14 @@ export function useJournal(notify: (message: string) => void) {
     }
     if (source !== 'manual-capture' && source !== 'share-code' && Object.entries(snapshot).some(([key, value]) =>
       value === 4 && key.startsWith('creatures:') && base[key] !== 4 && key !== radiantKey)) return false
-    if (!await persist(() => {
+    // Recognition already loads this chunk. Keep it out of startup and share-code imports.
+    const names = source !== 'share-code' && Object.keys(snapshot).some(key => key.startsWith('creatures:') && snapshot[key] > (base[key] ?? 0))
+      ? await creatureNames() : undefined
+    if (!await persist(({ marks: current, todayCreatures }) => {
       // A manual edit may have completed between recognition/preview and this queued write.
       if (base !== marks.value) throw Error('手账已变化')
-      return { marks: snapshot }
+      const gains = names ? addCreatures(todayCreatures, current, snapshot, names) : {}
+      return { marks: snapshot, ...gains }
     }, canCommit)) return false
     if (!silent) notify('已合并手账')
     return true

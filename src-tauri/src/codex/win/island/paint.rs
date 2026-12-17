@@ -1,4 +1,5 @@
 //! Native island painting. The owner supplies the clip region and the viewport origin.
+use super::{Roster, PER_PAGE};
 use std::ptr::null_mut;
 use windows_sys::{
     core::w,
@@ -313,15 +314,18 @@ unsafe fn layout(dc: HDC, text: &str, limit: i32) -> (Vec<u16>, i32, i32) {
 }
 
 const HEAD: i32 = 30;
-const BASE: i32 = 222;
+const BASE: i32 = 270;
 pub(super) fn compact(dpi: i32, max_width: i32) -> (i32, i32) {
     (scaled(BASE, dpi).min(max_width.max(1)), scaled(HEAD, dpi))
 }
-fn header(width: i32, dpi: i32) -> ([i32; 4], [i32; 3]) {
+fn header(width: i32, dpi: i32) -> ([i32; 5], [i32; 4]) {
     let base = scaled(BASE, dpi).min(width);
     let left = width / 2 - base / 2;
     let x = |n| left + base * n / BASE;
-    ([x(0), x(66), x(136), x(BASE)], [x(16), x(82), x(150)])
+    (
+        [x(0), x(66), x(136), x(218), x(BASE)],
+        [x(16), x(82), x(150), x(233)],
+    )
 }
 
 // All measurements and drawing use the same line breaks, even for a long
@@ -438,10 +442,11 @@ pub(super) unsafe fn measure(
     name: &str,
     summary: &str,
     detail: &str,
+    roster: &Roster,
 ) -> (i32, i32) {
     let px = |n| scaled(n, dpi);
     let limit = max_width.max(1).min(px(404));
-    if name.is_empty() {
+    if name.is_empty() && roster.rows.is_none() {
         return compact(dpi, limit);
     }
     let tag = {
@@ -456,7 +461,12 @@ pub(super) unsafe fn measure(
     let width = (px(26) + row.max(natural(detail, 12, 400)))
         .max(px(306))
         .min(limit);
-    (width, body(dc, dpi, width, name, summary, detail).bottom)
+    let bottom = if name.is_empty() {
+        px(HEAD)
+    } else {
+        body(dc, dpi, width, name, summary, detail).bottom
+    };
+    (width, bottom + roster_height(roster, dpi))
 }
 
 // Analytic antialiasing keeps the tiny clock hands and leaf readable at 125%.
@@ -466,6 +476,22 @@ fn segment(x: f32, y: f32, dx: f32, dy: f32) -> f32 {
 }
 fn icon(kind: usize, x: f32, y: f32, scale: f32, t: &Theme) -> u32 {
     let ink = |base, c, d: f32| mix(base, c, 0.5 - d * scale);
+    if kind == 3 {
+        // A warm paw with four separated toes and a softly lobed pad.
+        let u = x.abs();
+        let toes = ((u - 2.05).hypot((y + 4.65) * 0.81) - 1.65)
+            .min((u - 5.45).hypot((y + 1.7) * 0.82) - 1.58);
+        let pad = ((u - 2.).hypot((y - 3.45) * 0.95) - 2.85).min(x.hypot(y - 1.7) - 2.95);
+        return ink(
+            t.card,
+            if t.card == DAY.card {
+                0xbd6442
+            } else {
+                0xffb488
+            },
+            toes.min(pad),
+        );
+    }
     if kind == 1 {
         let r = x.hypot(y);
         let face = ink(t.card, mix(t.card, t.blue, 0.09), r - 6.);
@@ -497,6 +523,147 @@ fn icon(kind: usize, x: f32, y: f32, scale: f32, t: &Theme) -> u32 {
     )
 }
 
+pub(super) fn page_at(total: usize, dpi: i32, width: i32, x: i32, bottom: i32) -> Option<usize> {
+    let pad = scaled(14, dpi);
+    let span = width - 2 * pad;
+    if total <= PER_PAGE || span <= 0 || !(1..=scaled(18, dpi)).contains(&bottom) {
+        return None;
+    }
+    Some((x - pad).clamp(0, span - 1) as usize * total.div_ceil(PER_PAGE) / span as usize)
+}
+pub(super) fn roster_height(roster: &Roster, dpi: i32) -> i32 {
+    if roster.rows.is_none() {
+        return 0;
+    }
+    scaled(if roster.total > PER_PAGE { 51 } else { 40 }, dpi)
+        + scaled(23, dpi) * roster.total.clamp(1, PER_PAGE) as i32
+}
+unsafe fn draw_roster(canvas: &mut Surface, t: &Theme, dpi: i32, top: i32, roster: &Roster) {
+    let Some(rows) = &roster.rows else {
+        return;
+    };
+    let px = |x| scaled(x, dpi);
+    let w = canvas.width;
+    let dc = canvas.dc;
+    let line = |left, right, y, h| RECT {
+        left,
+        top: y,
+        right,
+        bottom: y + h,
+    };
+    let text = DT_SINGLELINE | DT_VCENTER;
+    let pad = px(14);
+    let edge = w - pad;
+    let heading = top + px(7);
+    let mut y = top + px(32);
+    let row = px(23);
+    let brush = CreateSolidBrush(mix(t.card, t.line, 0.76).swap_bytes() >> 8);
+    FillRect(dc, &line(pad, edge, top, px(1).max(1)), brush);
+    DeleteObject(brush);
+    let tag = line(pad, pad + px(63), heading, px(21));
+    let tag_brush = CreateSolidBrush(mix(t.card, t.blue, 0.13).swap_bytes() >> 8);
+    let clip = CreateRoundRectRgn(
+        tag.left,
+        tag.top,
+        tag.right + 1,
+        tag.bottom + 1,
+        px(12),
+        px(12),
+    );
+    FillRgn(dc, clip, tag_brush);
+    DeleteObject(clip);
+    DeleteObject(tag_brush);
+    let _font = Font::select(dc, px(12), 600);
+    label(dc, "今日生物", t.blue, tag, text | DT_CENTER);
+    label(
+        dc,
+        &format!("解锁 / 升星 · {} 种", roster.total),
+        t.ink,
+        line(tag.right + px(8), edge, heading, px(21)),
+        text,
+    );
+    if roster.total > PER_PAGE {
+        let pages = roster.total.div_ceil(PER_PAGE) as i32;
+        let x = |n| pad + (edge - pad) * n / pages;
+        let track = top + roster_height(roster, dpi) - px(12);
+        for i in 0..pages {
+            let c = if i == roster.page as i32 {
+                t.blue
+            } else {
+                mix(t.card, t.line, 0.82)
+            };
+            let brush = CreateSolidBrush(c.swap_bytes() >> 8);
+            FillRect(
+                dc,
+                &line(x(i), (x(i + 1) - px(2)).max(x(i) + 1), track, px(4)),
+                brush,
+            );
+            DeleteObject(brush);
+        }
+        label(
+            dc,
+            &format!("{} / {}", roster.page + 1, roster.total.div_ceil(PER_PAGE)),
+            mix(t.ink, t.muted, 0.5),
+            line(pad, edge, heading, px(21)),
+            text | DT_RIGHT,
+        );
+    }
+    let _font = Font::select(dc, px(13), 400);
+    if rows.is_empty() {
+        label(
+            dc,
+            "今天还没有新记录",
+            mix(t.ink, t.muted, 0.45),
+            line(pad, edge, y, row),
+            text | DT_CENTER,
+        );
+    }
+    for entry in rows {
+        let radiant = entry.stars == 4;
+        let limit = edge - px(if radiant { 88 } else { 52 });
+        let available = (limit - pad).max(1);
+        let natural = extent(dc, &entry.name).max(1);
+        let fitted = (px(13) * available / natural).clamp(px(9), px(13));
+        let font = (natural > available).then(|| Font::select(dc, fitted, 400));
+        label(
+            dc,
+            &entry.name,
+            t.ink,
+            line(pad + px(2), limit, y, row),
+            text,
+        );
+        drop(font);
+        if radiant {
+            let _small = Font::select(dc, px(11), 600);
+            label(
+                dc,
+                "焕彩",
+                t.lavender,
+                line(limit, edge - px(52), y, row),
+                text | DT_RIGHT,
+            );
+        }
+        let _stars = Font::select(dc, px(16), 600);
+        for n in 0..entry.stars.min(3) as i32 {
+            let color = if radiant {
+                [t.lavender, t.blue, t.coral][n as usize]
+            } else if t.card == DAY.card {
+                0xd88a18
+            } else {
+                0xffcb65
+            };
+            label(
+                dc,
+                "★",
+                color,
+                line(edge - px(16 * (n + 1)), edge - px(16 * n), y, row),
+                text | DT_CENTER,
+            );
+        }
+        y += row;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw(
     dc: HDC,
@@ -513,6 +680,7 @@ pub(super) unsafe fn draw(
     name: &str,
     summary: &str,
     detail: &str,
+    roster: &Roster,
 ) {
     let width = if opacity <= 0. {
         visible
@@ -540,7 +708,8 @@ pub(super) unsafe fn draw(
         "GDI待机" => "GDI",
         other => other,
     };
-    let texts = [engine, clock, fertilizer];
+    let count = roster.total.to_string();
+    let texts = [engine, clock, fertilizer, &count];
     let colors = [
         color,
         t.ink,
@@ -551,6 +720,7 @@ pub(super) unsafe fn draw(
         } else {
             t.ink
         },
+        t.ink,
     ];
     let body = (!name.is_empty()).then(|| body(canvas.dc, dpi, width, name, summary, detail));
     let _font = Font::select(canvas.dc, px(12), 600);
@@ -595,7 +765,7 @@ pub(super) unsafe fn draw(
         }
     }
     avatar(pixels, width, centers[0], top, px(20), face);
-    for i in 0..3 {
+    for i in 0..texts.len() {
         label(
             canvas.dc,
             texts[i],
@@ -609,12 +779,16 @@ pub(super) unsafe fn draw(
             DT_SINGLELINE | DT_VCENTER,
         );
     }
+    let list_top = body.as_ref().map_or(top, |b| b.bottom);
     if let Some(b) = body {
         b.name.paint(canvas.dc, t.blue, true);
         b.summary.paint(canvas.dc, t.ink, false);
         if let Some(detail) = b.detail {
             detail.paint(canvas.dc, mix(t.ink, t.muted, 0.42), false);
         }
+    }
+    if roster.rows.is_some() && height > list_top {
+        draw_roster(&mut canvas, t, dpi, list_top, roster);
     }
     if opacity < 1. && height > top {
         GdiFlush();
@@ -629,6 +803,17 @@ pub(super) unsafe fn draw(
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+    #[test]
+    fn page_strip_handles_large_lists_and_uneven_last_pages() {
+        for dpi in [96, 120, 144, 192] {
+            let w = scaled(306, dpi);
+            assert_eq!(page_at(6, dpi, w, 10, 8), None);
+            assert_eq!(page_at(319, dpi, w, 0, 8), Some(0));
+            assert_eq!(page_at(319, dpi, w, w - 1, 8), Some(53));
+            assert_eq!(page_at(13, dpi, w, w / 2, 8), Some(1));
+            assert_eq!(page_at(13, dpi, w, w / 2, scaled(19, dpi)), None);
+        }
+    }
     #[test]
     fn stationary_header_at_every_width_and_dpi() {
         for dpi in [96, 120, 144, 168, 192] {
@@ -664,6 +849,10 @@ mod tests {
                         "烹饪",
                         "等待出锅",
                         "高品质开",
+                        &Roster {
+                            total: 128,
+                            ..Default::default()
+                        },
                     );
                     GdiFlush();
                     let left = (width / 2 - base / 2) as usize;
@@ -709,6 +898,7 @@ mod tests {
                     panel.name,
                     &panel.summary,
                     &panel.detail,
+                    &Roster::default(),
                 ),
                 true,
             );
@@ -721,6 +911,7 @@ mod tests {
                     start,
                     current: from,
                     body: panel.clone(),
+                    roster: Default::default(),
                     layout_width: full.width,
                 };
                 for elapsed in (0..=ms).step_by(10) {
@@ -754,6 +945,7 @@ mod tests {
                         panel.name,
                         &panel.summary,
                         &panel.detail,
+                        &Roster::default(),
                     );
                     SetViewportOrgEx(dc, 0, 0, null_mut());
                     SelectClipRgn(dc, null_mut());
@@ -780,6 +972,85 @@ mod tests {
                 assert!(canvas.iter().filter(|&&p| p != 0x123456).count() > 80);
                 assert_eq!(canvas[0], 0x123456);
             }
+        }
+    }
+    #[test]
+    #[ignore = "仅在本地离屏导出今日生物浮窗"]
+    fn roster_preview() {
+        let entries =
+            [("美丽月蝶鱼", 4), ("蓝闪蝶", 3), ("金鱼", 2), ("小丑鱼", 1)].map(|(name, stars)| {
+                super::super::Creature {
+                    name: name.into(),
+                    stars,
+                }
+            });
+        unsafe {
+            let dpi = 144;
+            let mut sheet = Surface::new(null_mut(), 1032, 900).unwrap();
+            let dc = sheet.dc;
+            sheet.pixels().fill(0xe2e8ef);
+            let mut y = 24;
+            for (list, name, summary, detail) in [
+                (Roster::new(&entries, None), "", "", ""),
+                (Roster::new(&entries, Some(0)), "", "", ""),
+                (
+                    Roster::new(&entries, Some(0)),
+                    "烹饪",
+                    "第 2 / 5 轮 · 等待出锅",
+                    "高品质开启 · 食材变化时停止",
+                ),
+                (Roster::new(&[], Some(0)), "", "", ""),
+            ] {
+                let (w, h) = measure(dc, dpi, 480, name, summary, detail, &list);
+                assert!(y + h < sheet.height);
+                for (cx, dark) in [(258, false), (774, true)] {
+                    let x = cx - w / 2;
+                    let radius = if list.rows.is_none() {
+                        h
+                    } else {
+                        scaled(24, dpi)
+                    };
+                    let clip = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, radius, radius);
+                    SelectClipRgn(dc, clip);
+                    DeleteObject(clip);
+                    SetViewportOrgEx(dc, x, y, null_mut());
+                    draw(
+                        dc,
+                        w,
+                        w,
+                        1.,
+                        h,
+                        dpi,
+                        dark,
+                        if name.is_empty() { 0 } else { 4 },
+                        "WGC",
+                        "11:08",
+                        "1:12:34",
+                        name,
+                        summary,
+                        detail,
+                        &list,
+                    );
+                    SetViewportOrgEx(dc, 0, 0, null_mut());
+                    SelectClipRgn(dc, null_mut());
+                }
+                y += h + 20;
+            }
+            GdiFlush();
+            let count = (y * sheet.width) as usize;
+            let rgb: Vec<_> = sheet.pixels()[..count]
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                .collect();
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../artifacts/本地归档/今日生物");
+            fs::create_dir_all(&dir).unwrap();
+            let file = fs::File::create(dir.join("浮窗预览.png")).unwrap();
+            let mut encoder = png::Encoder::new(file, sheet.width as u32, y as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&rgb).unwrap();
+            writer.finish().unwrap();
         }
     }
     #[test]
@@ -829,10 +1100,18 @@ mod tests {
             for d in [96, 120, 144, 192] {
                 avatar(sheet.pixels(), 1140, 20, 40, scaled(20, d), 0);
                 let max = scaled(270, d);
-                let (w, h) = measure(dc, d, max, "游戏截图", "保存成功", &"W".repeat(150));
+                let (w, h) = measure(
+                    dc,
+                    d,
+                    max,
+                    "游戏截图",
+                    "保存成功",
+                    &"W".repeat(150),
+                    &Roster::default(),
+                );
                 assert!(w <= max && h > scaled(90, d));
                 assert_eq!(
-                    measure(dc, d, max, "", "隐藏", "隐藏"),
+                    measure(dc, d, max, "", "隐藏", "隐藏", &Roster::default()),
                     (scaled(BASE, d), scaled(HEAD, d))
                 );
             }
@@ -841,7 +1120,7 @@ mod tests {
             for (face, (engine, clock, fertilizer, name, summary, detail)) in
                 samples.into_iter().enumerate()
             {
-                let (w, h) = measure(dc, dpi, 520, name, summary, detail);
+                let (w, h) = measure(dc, dpi, 520, name, summary, detail, &Roster::default());
                 assert!(w <= 520 && y + h + 24 <= sheet.height);
                 for (center, dark) in [(285, false), (855, true)] {
                     let x = center - w / 2;
@@ -851,8 +1130,21 @@ mod tests {
                     DeleteObject(clip);
                     SetViewportOrgEx(dc, x, y, null_mut());
                     draw(
-                        dc, w, w, 1., h, dpi, dark, face, engine, clock, fertilizer, name, summary,
+                        dc,
+                        w,
+                        w,
+                        1.,
+                        h,
+                        dpi,
+                        dark,
+                        face,
+                        engine,
+                        clock,
+                        fertilizer,
+                        name,
+                        summary,
                         detail,
+                        &Roster::default(),
                     );
                     SetViewportOrgEx(dc, 0, 0, null_mut());
                     SelectClipRgn(dc, null_mut());
