@@ -102,6 +102,14 @@ pub(crate) fn reel_event(event: &str, reason: &str, interval: Duration, age: Dur
 #[derive(Default, Serialize, Clone, Copy)]
 pub(crate) struct WgcTrace {
     pub event_waits: u32,
+    pub event_signals: u32,
+    pub gpu_waits: u32,
+    pub max_wake_delay_us: u64,
+    pub queued_age_us: Option<u64>,
+    pub frame_gap_us: Option<u64>,
+    pub prefetch_us: u64,
+    pub consecutive_misses: u32,
+    pub rebuild: bool,
     pub empty_polls: u32,
     pub drained: u32,
     pub rejected_time: u32,

@@ -234,6 +234,15 @@ impl Use {
         }
     }
 }
+fn observation_boundary(begin: Instant, now: Instant) -> Instant {
+    // Scheduler jitter must never increase the maximum accepted frame age.
+    begin
+        .max(
+            now.checked_sub(crate::timing::assist::IDLE_INTERVAL)
+                .unwrap_or(now),
+        )
+        .min(now)
+}
 fn fresh(start: Instant, captured: Instant, now: Instant, deadline: Instant) -> bool {
     captured >= start && captured <= now && now <= deadline
 }
@@ -257,6 +266,10 @@ pub(crate) struct WindowReader {
     pixels: Vec<u8>,
     delivered: bool,
     retrying_sample: bool,
+    misses: u32,
+    rebuild_pending: bool,
+    last_rebuild: Option<Instant>,
+    prepared: Option<Instant>,
 }
 const STOPPED: &str = "WGC 采集中断，已停止当前操作，请稍后重试";
 const REVOKED: &str = "GDI 备用设置已变化，已停止当前采集，请重试";
@@ -279,18 +292,31 @@ impl WindowReader {
         Ok(())
     }
 
-    // Only a running cooking or shop session can discard a missed sample. The caller
-    // invalidates its candidates and rechecks cancellation before the next poll.
-    fn retry_sample(&mut self, usage: Use, failure: Reason) -> bool {
-        if self.delivered
-            && !self.retrying_sample
-            && matches!(usage, Use::Cooking | Use::Shop)
-            && matches!(failure, Reason::Timeout)
-        {
-            self.retrying_sample = true;
-            return true;
+    // Every continuous caller treats None as a break in consecutive evidence.
+    // One-shot readers cannot return None. Reel has its own 180 ms watchdog.
+    fn recover(&mut self, usage: Use, failure: Reason, now: Instant) -> bool {
+        if !matches!(failure, Reason::Timeout | Reason::Stale) {
+            return false;
         }
-        false
+        let limit = match usage {
+            Use::Tree => u32::MAX, // Independent input owner enforces TREE_NO_FRAME.
+            Use::Cooking | Use::Shop | Use::Realtime => 2,
+            Use::Manual | Use::Unlock | Use::Reel => 0,
+        };
+        if self.misses >= limit {
+            return false;
+        }
+        self.misses = self.misses.saturating_add(1);
+        self.retrying_sample = true;
+        if self.misses == 2
+            && self
+                .last_rebuild
+                .is_none_or(|at| now.saturating_duration_since(at) >= limits::WGC_REBUILD_INTERVAL)
+        {
+            self.rebuild_pending = true;
+            self.last_rebuild = Some(now);
+        }
+        true
     }
     // Callers bind to one immutable game/client per reader and must recheck
     // foreground, identity and geometry after capture before consuming bytes.
@@ -331,6 +357,15 @@ impl WindowReader {
         let (wgc_label, gdi_label) = usage.labels();
         check()?;
         let policy = Policy::current();
+        if std::mem::take(&mut self.rebuild_pending) {
+            // Defer teardown until the input owner has been sent the missing sample.
+            if let Backend::Wgc(engine) = &self.backend {
+                engine.retire();
+            }
+            self.backend = Backend::Pending;
+            self.prepared = None;
+            check()?;
+        }
         if matches!(self.backend, Backend::Pending) {
             let retry = if policy.allowed() {
                 *RETRY_AT[usage as usize].lock().unwrap()
@@ -351,6 +386,17 @@ impl WindowReader {
             engine.trace = diag::is_enabled().then(diag::WgcTrace::default);
             engine.received = None;
             let start = Instant::now();
+            let boundary = self
+                .prepared
+                .take()
+                .filter(|_| matches!(requested, Use::Tree))
+                .map_or_else(|| engine.fence(), |t| Ok(observation_boundary(t, start)));
+            if let Some(t) = &mut engine.trace {
+                t.prefetch_us = boundary
+                    .map(|b| start.saturating_duration_since(b).as_micros() as u64)
+                    .unwrap_or_default();
+                t.consecutive_misses = self.misses;
+            }
             let mut direct_blank = false;
             let mut mapped_at = None;
             let can_render = render.is_some();
@@ -364,12 +410,15 @@ impl WindowReader {
                 }
             };
             let failure = loop {
+                let Ok(boundary) = boundary else {
+                    break Reason::Readback;
+                };
                 if Instant::now() >= usage.deadline(start, engine.received) {
                     break Reason::Timeout;
                 }
                 let call = engine.trace.as_ref().map(|_| Instant::now());
                 let mut sink = can_render.then_some(&mut consume as &mut dyn FnMut(&[u8]));
-                let frame = engine.frame(area, start, &mut self.pixels, &mut sink);
+                let frame = engine.frame(area, boundary, &mut self.pixels, &mut sink);
                 let rendered = can_render && sink.is_none();
                 if let (Some(t), Some(call)) = (&mut engine.trace, call) {
                     t.max_call_us = t.max_call_us.max(call.elapsed().as_micros() as u64);
@@ -377,7 +426,7 @@ impl WindowReader {
                 match frame {
                     Ok(Some(captured)) => {
                         if !fresh(
-                            start,
+                            boundary,
                             captured,
                             mapped_at.unwrap_or_else(Instant::now),
                             usage.deadline(start, engine.received),
@@ -402,11 +451,15 @@ impl WindowReader {
                         }
                         self.delivered = true;
                         self.retrying_sample = false;
+                        self.misses = 0;
                         island::sample(wgc_label, true);
                         diag::timing(
                             wgc_label,
                             mapped_at.unwrap_or_else(Instant::now).duration_since(start),
                         );
+                        if matches!(requested, Use::Tree) {
+                            self.prepared = Some(Instant::now());
+                        }
                         return Ok(Some((&self.pixels, captured)));
                     }
                     Ok(None) => {
@@ -425,16 +478,21 @@ impl WindowReader {
                     Err(_) => break Reason::Readback,
                 }
             };
-            if let Some(t) = engine.trace.take() {
-                t.finish(
-                    wgc_label,
-                    Some(failure),
-                    self.retrying_sample,
-                    start.elapsed(),
-                );
+            let trace = engine.trace.take();
+            let was_retry = self.retrying_sample;
+            let retry = self.recover(requested, failure, Instant::now());
+            if let Some(mut t) = trace {
+                t.rebuild = self.rebuild_pending;
+                t.consecutive_misses = self.misses;
+                t.finish(wgc_label, Some(failure), was_retry, start.elapsed());
             }
             check()?;
-            if self.retry_sample(requested, failure) {
+            if matches!(failure, Reason::Readback) {
+                if let Backend::Wgc(engine) = &self.backend {
+                    engine.retire();
+                }
+            }
+            if retry {
                 diag::blocked(wgc_label, failure);
                 return Ok(None);
             }
@@ -580,30 +638,57 @@ mod tests {
         assert_eq!(std::fs::read(invalid).unwrap(), b"true!!");
     }
     #[test]
-    fn only_one_missed_cooking_frame_can_be_retried() {
-        let mut reader = WindowReader::default();
-        assert!(!reader.retry_sample(Use::Cooking, Reason::Timeout));
-        reader.delivered = true;
+    fn recovery_is_bounded_and_never_retries_invalid_pixels() {
+        let t = Instant::now();
         for usage in [
-            Use::Realtime,
-            Use::Manual,
-            Use::Reel,
             Use::Tree,
+            Use::Realtime,
+            Use::Cooking,
+            Use::Shop,
+            Use::Reel,
             Use::Unlock,
+            Use::Manual,
         ] {
-            assert!(!reader.retry_sample(usage, Reason::Timeout));
+            let mut reader = WindowReader::default();
+            for error in [
+                Reason::Black,
+                Reason::Readback,
+                Reason::Init,
+                Reason::Blocked,
+            ] {
+                assert!(!reader.recover(usage, error, t));
+            }
+            if matches!(usage, Use::Reel | Use::Manual | Use::Unlock) {
+                assert!(!reader.recover(usage, Reason::Timeout, t));
+                continue;
+            }
+            assert!(reader.recover(usage, Reason::Timeout, t));
+            assert!(!reader.rebuild_pending);
+            assert!(reader.recover(usage, Reason::Stale, t));
+            assert!(std::mem::take(&mut reader.rebuild_pending));
+            assert_eq!(
+                reader.recover(usage, Reason::Timeout, t),
+                matches!(usage, Use::Tree)
+            );
+            assert!(!reader.rebuild_pending);
+            reader.misses = 0;
+            for _ in 0..2 {
+                assert!(reader.recover(usage, Reason::Timeout, t));
+            }
+            assert!(!reader.rebuild_pending);
         }
-        for failure in [Reason::Black, Reason::Stale, Reason::Readback, Reason::Init] {
-            assert!(!reader.retry_sample(Use::Cooking, failure));
-        }
-        assert!(reader.retry_sample(Use::Cooking, Reason::Timeout));
-        assert!(!reader.retry_sample(Use::Cooking, Reason::Timeout));
-        assert!(reader.delivered);
-        let mut shop = WindowReader::default();
-        assert!(!shop.retry_sample(Use::Shop, Reason::Timeout));
-        shop.delivered = true;
-        assert!(shop.retry_sample(Use::Shop, Reason::Timeout));
-        assert!(!shop.retry_sample(Use::Shop, Reason::Timeout));
+    }
+    #[test]
+    fn prefetch_never_outlives_the_sampling_interval() {
+        let now = Instant::now();
+        let tick = crate::timing::assist::IDLE_INTERVAL;
+        assert_eq!(observation_boundary(now - tick, now), now - tick);
+        assert_eq!(
+            observation_boundary(now - tick - Duration::from_nanos(1), now),
+            now - tick
+        );
+        assert_eq!(observation_boundary(now, now), now);
+        assert_eq!(observation_boundary(now + tick, now), now);
     }
     #[test]
     fn late_arrivals_only_get_bounded_readback_time_on_relaxed_channels() {

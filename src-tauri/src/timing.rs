@@ -43,6 +43,8 @@ pub(crate) mod assist {
 pub(crate) mod capture {
     use super::Duration;
     pub(crate) const WGC_FRAME_WAIT: Duration = Duration::from_millis(120);
+    pub(crate) const WGC_REBUILD_INTERVAL: Duration = Duration::from_secs(5);
+    pub(crate) const WGC_GPU_WAIT: Duration = Duration::from_millis(6);
     pub(crate) const WGC_COOK_WAIT: Duration = Duration::from_millis(160);
     pub(crate) const WGC_SHOP_WAIT: Duration = Duration::from_millis(150);
     pub(crate) const WGC_UNLOCK_WAIT: Duration = Duration::from_millis(160);

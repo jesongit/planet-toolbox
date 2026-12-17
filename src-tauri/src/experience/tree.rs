@@ -192,7 +192,7 @@ fn sample(
     tx: &mpsc::SyncSender<Sample>,
     done: &AtomicBool,
 ) -> Result<(), &'static str> {
-    let mut source = Source::with_region(hwnd as HWND, rect, Some(hud), false, false)?;
+    let mut source = Source::tree(hwnd as HWND, rect, hud)?;
     while !done.load(SeqCst) {
         let start = Instant::now();
         let reading = match source.next()? {
@@ -202,8 +202,7 @@ fn sample(
         if tx.send(Ok(reading)).is_err() {
             break;
         }
-        let interval = IDLE_INTERVAL;
-        thread::sleep(interval.saturating_sub(start.elapsed()));
+        thread::sleep(IDLE_INTERVAL.saturating_sub(start.elapsed()));
     }
     Ok(())
 }
@@ -427,6 +426,30 @@ mod tests {
             p.observe(Some(true));
             assert_eq!(p.clear, 0);
         }
+    }
+    #[test]
+    fn missing_sample_interrupts_hold_until_two_new_confirmations() {
+        let start = Instant::now();
+        let mut p = Progress {
+            index: 2,
+            started: Some(start),
+            clear: 2,
+            ..Default::default()
+        };
+        let timeout = start + Duration::from_micros(133271);
+        p.observe(Reading::from_pixels(start, &[]).low);
+        assert_eq!(p.clear, 0);
+        p.pause(timeout);
+        let left = p.remaining(timeout);
+        assert!(p.started.is_none());
+        for _ in 0..8 {
+            p.observe(None);
+        }
+        p.observe(Some(false));
+        assert_eq!(p.clear, 1);
+        p.observe(Some(false));
+        assert_eq!(p.clear, 2);
+        assert_eq!(p.remaining(timeout + Duration::from_secs(1)), left);
     }
     #[test]
     fn studio_cycle_keeps_individual_holds_and_delays() {

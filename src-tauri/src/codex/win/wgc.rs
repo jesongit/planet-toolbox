@@ -1,5 +1,6 @@
 //! 只捕获调用方已验证的 HWND。client 和 area 均为屏幕物理像素坐标。
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use windows::{
     core::{factory, Interface},
@@ -19,7 +20,7 @@ use windows::{
             Direct3D11::*,
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                IDXGIDevice, DXGI_ERROR_WAS_STILL_DRAWING,
+                IDXGIDevice, IDXGIDevice2, DXGI_ERROR_WAS_STILL_DRAWING,
             },
         },
         System::{
@@ -129,79 +130,318 @@ struct Staging {
     pending: Option<(RECT, Instant)>,
 }
 
-// A single coalesced hint. The callback never accesses the frame or D3D context.
-struct Arrival {
-    token: i64,
-    rx: Receiver<()>,
+// Consumers share the GPU frame only. Each owns its own cursor, crop, staging
+// texture and deadline. No frame or CPU copy survives the last subscriber.
+#[derive(Default)]
+struct Latest {
+    ticks: i64,
+    captured: Option<Instant>,
+    gap: Option<Duration>,
+    frame: Option<Arc<Close<Direct3D11CaptureFrame>>>,
+    failed: bool,
 }
-impl Arrival {
-    fn subscribe(pool: &Direct3D11CaptureFramePool) -> Option<Self> {
-        let (tx, rx) = sync_channel(1);
-        let handler = TypedEventHandler::new(move |_, _| {
-            let _ = tx.try_send(());
-            Ok(())
-        });
-        let token = pool.FrameArrived(&handler).ok()?;
-        Some(Self { token, rx })
+impl Latest {
+    fn publish(&mut self, ticks: i64, at: Instant) -> bool {
+        if ticks <= self.ticks || self.captured.is_some_and(|old| at <= old) {
+            return false;
+        }
+        self.ticks = ticks;
+        self.gap = self.captured.map(|old| at.saturating_duration_since(old));
+        self.captured = Some(at);
+        true
+    }
+    fn ready(&self, last: i64) -> bool {
+        self.failed || self.ticks > last
     }
 }
-struct Mapping<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+#[derive(Default)]
+struct Inbox {
+    dequeue: Mutex<()>,
+    latest: Mutex<Latest>,
+    changed: Condvar,
+}
+impl Inbox {
+    fn arrived(
+        &self,
+        pool: &Direct3D11CaptureFramePool,
+        frequency: i64,
+        window: usize,
+    ) -> windows::core::Result<()> {
+        let _guard = self.dequeue.lock().unwrap_or_else(|e| e.into_inner());
+        let began = Instant::now();
+        let frame = match pool.TryGetNextFrame() {
+            Ok(f) => Close(f),
+            Err(e) if e.code().is_ok() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        #[cfg(not(test))]
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as usize
+            != window
+        {
+            let mut state = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+            state.failed = true;
+            let old = state.frame.take();
+            drop(state);
+            self.changed.notify_all();
+            drop(old);
+            return Ok(());
+        }
+        #[cfg(test)]
+        let _ = window;
+        let ticks = frame.0.SystemRelativeTime()?.Duration;
+        let now = Instant::now();
+        let mut counter = 0;
+        unsafe {
+            QueryPerformanceCounter(&mut counter)?;
+        }
+        // Freeze the age on arrival. A predicted presentation time must not
+        // make a frame captured before a later action look new at read time.
+        let Some(at) = timestamp(now, counter, frequency, ticks) else {
+            return Ok(());
+        };
+        let mut state = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.failed && state.publish(ticks, at.min(began)) {
+            let old = state.frame.replace(Arc::new(frame));
+            drop(state);
+            self.changed.notify_all();
+            drop(old);
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    window: usize,
+    pid: u32,
+    rect: [i32; 4],
+}
+struct Stream {
+    identity: Identity,
+    frequency: i64,
+    origin: RECT,
+    size: SizeInt32,
+    token: i64,
+    inbox: Arc<Inbox>,
+    _session: Close<GraphicsCaptureSession>,
+    pool: Close<Direct3D11CaptureFramePool>,
+    _item: GraphicsCaptureItem,
+    context: Mutex<ID3D11DeviceContext>,
+    device: ID3D11Device,
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.pool.0.RemoveFrameArrived(self.token);
+    }
+}
+static ACTIVE: Mutex<Weak<Stream>> = Mutex::new(Weak::new());
+// One auto-reset event per reader, signaled after the pending GPU copy. The
+// nonblocking Map remains authoritative even after a delayed or stale signal.
+struct Completion {
+    device: IDXGIDevice2,
+    event: OwnedHandle,
+    armed: bool,
+}
+impl Completion {
+    fn new(dxgi: &IDXGIDevice) -> Option<Self> {
+        let device = dxgi.cast().ok()?;
+        let h = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if h.is_null() {
+            return None;
+        }
+        Some(Self {
+            device,
+            event: unsafe { OwnedHandle::from_raw_handle(h) },
+            armed: false,
+        })
+    }
+    fn wait(&mut self, budget: Duration) -> bool {
+        if !self.armed {
+            if unsafe {
+                self.device
+                    .EnqueueSetEvent(windows::Win32::Foundation::HANDLE(
+                        self.event.as_raw_handle(),
+                    ))
+            }
+            .is_err()
+            {
+                return false;
+            }
+            self.armed = true;
+        }
+        let result = unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                self.event.as_raw_handle(),
+                budget.as_millis() as u32,
+            )
+        };
+        if result == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+            self.armed = false;
+            return true;
+        }
+        result == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+    }
+}
+struct Mapping<'a>(&'a Mutex<ID3D11DeviceContext>, &'a ID3D11Texture2D);
 impl Drop for Mapping<'_> {
     fn drop(&mut self) {
-        unsafe { self.0.Unmap(self.1, 0) }
+        unsafe {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .Unmap(self.1, 0)
+        }
     }
 }
-
 pub(super) struct Engine {
-    // HWND 是原始指针，保持 !Send 和 !Sync。WinRT 必须在所有接口释放后在原线程反初始化。
     hwnd: HWND,
     client: RECT,
     origin: RECT,
     size: SizeInt32,
-    frequency: i64,
     last_ticks: i64,
     request: Option<Instant>,
-    arrival: Option<Arrival>,
+    completion: Option<Completion>,
     pub(super) received: Option<Instant>,
     pub(super) trace: Option<crate::diagnostics::WgcTrace>,
-    _session: Close<GraphicsCaptureSession>,
-    pool: Close<Direct3D11CaptureFramePool>,
-    _item: GraphicsCaptureItem,
-    _direct: Close<IDirect3DDevice>,
     staging: Option<Staging>,
-    context: ID3D11DeviceContext,
-    device: ID3D11Device,
+    stream: Arc<Stream>,
     _apartment: Apartment,
 }
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        if let Some(a) = self.arrival.take() {
-            let _ = self.pool.0.RemoveFrameArrived(a.token);
-        }
-    }
-}
 impl Engine {
-    pub(super) fn wait(&self, remaining: Duration) -> bool {
-        use crate::timing::capture::{WGC_EVENT_WAIT, WGC_POLL};
+    pub(super) fn wait(&mut self, remaining: Duration) -> bool {
+        use crate::timing::capture::{WGC_EVENT_WAIT, WGC_GPU_WAIT, WGC_POLL};
+        let began = self.trace.as_ref().map(|_| Instant::now());
+        let mut budget = remaining.min(WGC_POLL);
+        let mut event = false;
+        let mut waited = false;
         if self.received.is_none() {
-            if let Some(a) = &self.arrival {
-                match a.rx.recv_timeout(remaining.min(WGC_EVENT_WAIT)) {
-                    Ok(()) | Err(RecvTimeoutError::Timeout) => return true,
-                    Err(RecvTimeoutError::Disconnected) => (),
+            let inbox = &self.stream.inbox;
+            budget = remaining.min(WGC_EVENT_WAIT);
+            let state = inbox.latest.lock().unwrap_or_else(|e| e.into_inner());
+            let (state, _) = inbox
+                .changed
+                .wait_timeout_while(state, budget, |s| !s.ready(self.last_ticks))
+                .unwrap_or_else(|e| e.into_inner());
+            if state.ready(self.last_ticks) {
+                if let Some(t) = &mut self.trace {
+                    t.event_signals += 1;
                 }
             }
+            event = true;
+            waited = true;
+        } else if let Some(gpu) = &mut self.completion {
+            let timeout = remaining.min(WGC_GPU_WAIT);
+            if timeout.as_millis() > 0 && gpu.wait(timeout) {
+                if let Some(t) = &mut self.trace {
+                    t.gpu_waits += 1;
+                }
+                budget = timeout;
+                waited = true;
+            }
         }
-        std::thread::sleep(remaining.min(WGC_POLL));
-        false
+        if !waited {
+            std::thread::sleep(budget);
+        }
+        if let (Some(t), Some(began)) = (&mut self.trace, began) {
+            t.max_wake_delay_us = t
+                .max_wake_delay_us
+                .max(began.elapsed().saturating_sub(budget).as_micros() as u64);
+        }
+        event
     }
 
+    // A delayed callback may still be queued with a future presentation time.
+    // Publish any outstanding pool frames to other subscribers before setting
+    // a strict action boundary. It never clears the shared frame or their cursors.
+    pub(super) fn fence(&self) -> Result<Instant, &'static str> {
+        let s = &self.stream;
+        for _ in 0..3 {
+            let before = s
+                .inbox
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ticks;
+            s.inbox
+                .arrived(&s.pool.0, s.frequency, s.identity.window)
+                .map_err(|_| "WGC 取帧失败")?;
+            if s.inbox
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ticks
+                == before
+            {
+                break;
+            }
+        }
+        Ok(Instant::now())
+    }
+    pub(super) fn retire(&self) {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ptr() == Arc::as_ptr(&self.stream) {
+            *active = Weak::new();
+        }
+    }
+    fn attach(hwnd: HWND, client: RECT, stream: Arc<Stream>, apartment: Apartment) -> Self {
+        let completion = stream
+            .device
+            .cast::<IDXGIDevice>()
+            .ok()
+            .and_then(|d| Completion::new(&d));
+        Self {
+            hwnd,
+            client,
+            origin: stream.origin,
+            size: stream.size,
+            last_ticks: 0,
+            request: None,
+            received: None,
+            completion,
+            trace: None,
+            staging: None,
+            stream,
+            _apartment: apartment,
+        }
+    }
     pub(super) unsafe fn new(hwnd: HWND, client: RECT) -> Result<Self, &'static str> {
         let apartment = match RoInitialize(RO_INIT_MULTITHREADED) {
             Ok(()) => Apartment(true),
             Err(e) if e.code() == RPC_E_CHANGED_MODE => Apartment(false),
             _ => return Err("WGC 初始化 WinRT 失败"),
         };
+        let mut pid = 0;
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return Err("WGC 窗口已失效");
+        }
+        let identity = Identity {
+            window: hwnd as usize,
+            pid,
+            rect: [client.left, client.top, client.right, client.bottom],
+        };
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stream) = active.upgrade().filter(|s| {
+            s.identity == identity
+                && !s
+                    .inbox
+                    .latest
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failed
+        }) {
+            let current = bounds(hwnd, client, stream.size)?;
+            if current.left != stream.origin.left || current.top != stream.origin.top {
+                return Err("WGC 窗口位置已变化");
+            }
+            return Ok(Self::attach(hwnd, client, stream, apartment));
+        }
         let mut frequency = 0;
         QueryPerformanceFrequency(&mut frequency).map_err(|_| "WGC 读取时钟频率失败")?;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
@@ -227,16 +467,16 @@ impl Engine {
         let device = device.ok_or("WGC 缺少 D3D11 设备")?;
         let context = context.ok_or("WGC 缺少 D3D11 上下文")?;
         let dxgi: IDXGIDevice = device.cast().map_err(|_| "WGC 获取 DXGI 设备失败")?;
-        let direct = Close(
-            CreateDirect3D11DeviceFromDXGIDevice(&dxgi)
-                .and_then(|d| d.cast::<IDirect3DDevice>())
-                .map_err(|_| "WGC 转换 WinRT 设备失败")?,
-        );
+        // The free-threaded pool retains its own device reference. Keep the local
+        // WinRT interface on this apartment and release it without closing the pool device.
+        let direct = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)
+            .and_then(|d| d.cast::<IDirect3DDevice>())
+            .map_err(|_| "WGC 转换 WinRT 设备失败")?;
         let pool = Close(
             Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &direct.0,
+                &direct,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 size,
             )
             .map_err(|_| "WGC 创建帧池失败")?,
@@ -254,50 +494,48 @@ impl Engine {
         // Older Windows versions may lack this property. Windows policy or another
         // capturer may still require a border. Neither is a capture failure.
         let _ = session.0.SetIsBorderRequired(false);
-        session.0.StartCapture().map_err(|_| "WGC 启动捕获失败")?;
-        Ok(Self {
-            hwnd,
-            client,
+        let inbox = Arc::new(Inbox::default());
+        let sink = Arc::downgrade(&inbox);
+        let handler =
+            TypedEventHandler::<Direct3D11CaptureFramePool, windows::core::IInspectable>::new(
+                move |sender, _| {
+                    if let (Some(inbox), Some(pool)) = (sink.upgrade(), sender.as_ref()) {
+                        if inbox.arrived(pool, frequency, identity.window).is_err() {
+                            inbox
+                                .latest
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .failed = true;
+                            inbox.changed.notify_all();
+                        }
+                    }
+                    Ok(())
+                },
+            );
+        let token = pool
+            .0
+            .FrameArrived(&handler)
+            .map_err(|_| "WGC 无法订阅帧事件")?;
+        let stream = Arc::new(Stream {
+            identity,
+            frequency,
             origin,
             size,
-            frequency,
-            last_ticks: 0,
-            request: None,
-            received: None,
-            arrival: Arrival::subscribe(&pool.0),
-            trace: None,
+            inbox,
+            token,
             _session: session,
             pool,
             _item: item,
-            _direct: direct,
-            staging: None,
-            context,
+            context: Mutex::new(context),
             device,
-            _apartment: apartment,
-        })
-    }
-
-    fn latest(&mut self) -> Result<Option<Close<Direct3D11CaptureFrame>>, &'static str> {
-        let mut latest = None;
-        // 最多取帧池容量，避免生产端不断补帧导致轮询无法返回。
-        for _ in 0..2 {
-            let frame = match self.pool.0.TryGetNextFrame() {
-                Ok(f) => Close(f),
-                // 成功但返回空指针时，windows-core 的 from_abi 返回 Error::empty()。
-                Err(e) if e.code().is_ok() => break,
-                Err(_) => return Err("WGC 取帧失败"),
-            };
-            let ticks = frame
-                .0
-                .SystemRelativeTime()
-                .map_err(|_| "WGC 获取帧时间失败")?
-                .Duration;
-            if ticks > self.last_ticks {
-                self.last_ticks = ticks;
-                latest = Some(frame);
-            }
-        }
-        Ok(latest)
+        });
+        stream
+            ._session
+            .0
+            .StartCapture()
+            .map_err(|_| "WGC 启动捕获失败")?;
+        *active = Arc::downgrade(&stream);
+        Ok(Self::attach(hwnd, client, stream, apartment))
     }
 
     pub(super) unsafe fn frame(
@@ -308,24 +546,10 @@ impl Engine {
         direct: &mut Option<&mut dyn FnMut(&[u8])>,
     ) -> Result<Option<Instant>, &'static str> {
         let region = crop(self.origin, self.client, area)?;
-        // 预测呈现时间可能晚于下一次请求的起点。复用会话时主动丢弃上一轮积压的帧和回读。
-        if self
-            .request
-            .replace(not_before)
-            .is_some_and(|old| old != not_before)
-        {
-            if let Some(stage) = self.staging.as_mut() {
+        if self.request.replace(not_before) != Some(not_before) {
+            if let Some(stage) = &mut self.staging {
                 stage.pending = None;
             }
-            if let Some(a) = &self.arrival {
-                let _ = a.rx.try_recv();
-            }
-            let queued = self.latest()?;
-            if let Some(t) = &mut self.trace {
-                t.drained += u32::from(queued.is_some());
-            }
-            drop(queued);
-            // A post-drain arrival can be consumed immediately without a forced sleep.
         }
         // 优先完成同一次调用的 GPU 回读，否则高帧率下每次轮询都可能覆盖未完成的拷贝。
         let pending = self.staging.as_mut().is_some_and(|stage| {
@@ -335,23 +559,38 @@ impl Engine {
             stage.pending.is_some()
         });
         if !pending {
-            let Some(frame) = self.latest()? else {
+            let state = self
+                .stream
+                .inbox
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.failed {
+                return Err("WGC 取帧失败");
+            }
+            if !state.ready(self.last_ticks) {
                 if let Some(t) = &mut self.trace {
                     t.empty_polls += 1;
                 }
                 return Ok(None);
-            };
-            let mut counter = 0;
-            let now = Instant::now();
-            QueryPerformanceCounter(&mut counter).map_err(|_| "WGC 读取时钟失败")?;
-            let Some(at) = timestamp(now, counter, self.frequency, self.last_ticks)
-                .filter(|t| *t >= not_before)
-            else {
+            }
+            self.last_ticks = state.ticks;
+            let at = state.captured.ok_or("WGC 缺少帧时间")?;
+            if let Some(t) = &mut self.trace {
+                t.frame_gap_us = state.gap.map(|v| v.as_micros() as u64);
+                if t.queued_age_us.is_none() {
+                    t.queued_age_us = Some(at.elapsed().as_micros() as u64);
+                }
+            }
+            if at < not_before {
                 if let Some(t) = &mut self.trace {
+                    t.drained += 1;
                     t.rejected_time += 1;
                 }
                 return Ok(None);
-            };
+            }
+            let frame = state.frame.clone().ok_or("WGC 缺少帧")?;
+            drop(state);
             self.received = Some(Instant::now());
             if let Some(t) = &mut self.trace {
                 t.fresh_at_us = Some(not_before.elapsed().as_micros() as u64);
@@ -375,13 +614,18 @@ impl Engine {
             return Err("WGC 窗口位置已变化");
         }
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        match self.context.Map(
-            &stage.texture,
-            0,
-            D3D11_MAP_READ,
-            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
-            Some(&mut mapped),
-        ) {
+        match self
+            .stream
+            .context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .Map(
+                &stage.texture,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            ) {
             Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
                 if let Some(t) = &mut self.trace {
                     t.gpu_busy += 1;
@@ -395,7 +639,7 @@ impl Engine {
         if let Some(t) = &mut self.trace {
             t.mapped_at_us = Some(not_before.elapsed().as_micros() as u64);
         }
-        let _mapping = Mapping(&self.context, &stage.texture);
+        let _mapping = Mapping(&self.stream.context, &stage.texture);
         let (width, height) = stage.size;
         let row = width as usize * 4;
         let pitch = mapped.RowPitch as usize;
@@ -440,7 +684,8 @@ impl Engine {
                 ..Default::default()
             };
             let mut dst = None;
-            self.device
+            self.stream
+                .device
                 .CreateTexture2D(&desc, None, Some(&mut dst))
                 .map_err(|_| "WGC 创建回读纹理失败")?;
             self.staging = Some(Staging {
@@ -450,9 +695,13 @@ impl Engine {
             });
         }
         let stage = self.staging.as_mut().ok_or("WGC 回读纹理不可用")?;
-        self.context
-            .CopySubresourceRegion(&stage.texture, 0, 0, 0, 0, &texture, 0, Some(&region));
-        self.context.Flush();
+        let context = self
+            .stream
+            .context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        context.CopySubresourceRegion(&stage.texture, 0, 0, 0, 0, &texture, 0, Some(&region));
+        context.Flush();
         stage.pending = Some((area, at));
         Ok(())
     }
@@ -571,6 +820,25 @@ mod tests {
     }
 
     #[test]
+    fn subscribers_have_independent_cursors_and_no_replay() {
+        let mut latest = Latest::default();
+        let now = Instant::now();
+        let mut first = 0;
+        let second = 0;
+        assert!(!latest.ready(first));
+        assert!(latest.publish(10, now));
+        assert!(latest.ready(first));
+        first = latest.ticks;
+        assert!(!latest.ready(first));
+        assert!(latest.ready(second));
+        assert!(!latest.publish(9, now));
+        assert!(!latest.publish(10, now));
+        assert!(!latest.publish(11, now - Duration::from_millis(1)));
+        assert!(latest.publish(12, now + Duration::from_millis(16)));
+        assert!(latest.ready(first));
+        assert_eq!(latest.gap, Some(Duration::from_millis(16)));
+    }
+    #[test]
     fn qpc_time_uses_capture_age_and_rejects_future_values() {
         let now = Instant::now();
         let at = timestamp(now, 24_000_000, 12_000_000, 19_700_000).unwrap();
@@ -638,8 +906,11 @@ mod tests {
             let mut engine = Engine::new(hwnd, client).unwrap();
             eprintln!(
                 "WGC IsBorderRequired after start: {:?}",
-                engine._session.0.IsBorderRequired()
+                engine.stream._session.0.IsBorderRequired()
             );
+            let peer = Engine::new(hwnd, client).unwrap();
+            assert!(Arc::ptr_eq(&engine.stream, &peer.stream));
+            drop(peer);
             let mut bytes = Vec::new();
             for (area, color, expected) in [
                 (client, 0x0000ff, [0, 0, 255]),
