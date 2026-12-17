@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { items } from '../src/model.ts'
-import { indexGifts, recommendGifts } from '../src/gifts.ts'
+import { groupGifts, indexGifts, recommendGifts } from '../src/gifts.ts'
 import tags from '../offline/data/gift-tags.json' with { type: 'json' }
 
 const recommend = name => recommendGifts(items.find(i => i.name === name && i.friend).friend, items, tags, resolve)
@@ -67,4 +67,24 @@ test('偏爱和反感礼物都有对应卡片，重名时匹配编号', () => {
   assert.equal(resolve({ id: 0, name: '竹子' }), undefined)
   assert.equal(resolve({ id: 2010033, name: '果蔬沙拉' }).key, 'cooking:2110033')
   assert.equal(resolve({ id: 50367, name: '迎客松种子' }).icon, 'seed.webp')
+})
+
+test('按图鉴种类先分组，保留偏爱和好感顺序，花材、种子与未匹配礼物不丢失', () => {
+  const labels = { flowers: '花卉', cooking: '菜肴', appearance: '服饰', furniture: '家具' }
+  for (const { name } of items.filter(i => i.friend)) {
+    const list = recommend(name)
+    const groups = groupGifts(list, resolve)
+    const expected = ['采集物', '花卉', '菜肴', '服饰', '家具'].map(label => ({ label,
+      entries: list.filter(g => (labels[resolve(g)?.kind] ?? '采集物') === label),
+    })).filter(g => g.entries.length)
+    assert.deepEqual(groups.map(({ label, entries }) => ({ label, entries })), expected, name)
+  }
+  const groups = groupGifts(recommend('云果'), resolve)
+  assert.deepEqual(groups.map(g => g.label), ['采集物', '菜肴', '服饰', '家具'])
+  assert.equal(groups[1].entries[0].name, '外婆菜饭')
+  const full = groupGifts(recommend('绵朵莉'), resolve)
+  assert.deepEqual(full.map(g => g.label), ['采集物', '花卉', '菜肴', '服饰', '家具'])
+  assert.deepEqual(full[0].entries.map(g => g.name), ['杂草'])
+  assert.equal(full[1].entries.length, 31)
+  assert.equal(groupGifts([{ id: 0, name: '未知礼物' }], resolve)[0].label, '采集物')
 })

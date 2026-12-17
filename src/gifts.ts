@@ -29,6 +29,21 @@ export function recommendGifts(friend: Friend, candidates: Item[], tags: Record<
   return result
 }
 
+const categories = [
+  ['other', '采集物'], ['flowers', '花卉'], ['cooking', '菜肴'], ['appearance', '服饰'], ['furniture', '家具'],
+] as const
+
+// 先分组再截取预览，避免大量家具挤掉其他种类。组内沿用原来的偏爱和好感排序。
+export function groupGifts(list: Recommendation[], resolve: (gift: Gift) => Item | undefined) {
+  const groups = categories.map(([kind, label]) => ({ kind, label, entries: [] as Recommendation[] }))
+  for (const entry of list) {
+    const kind = resolve(entry)?.kind
+    const group = groups.find(g => g.kind === kind) ?? groups[0]
+    group.entries.push(entry)
+  }
+  return groups.filter(g => g.entries.length)
+}
+
 export function indexGifts(items: Item[], seedIcon: string) {
   const byName = new Map<string, Item[]>()
   for (const item of items) {
