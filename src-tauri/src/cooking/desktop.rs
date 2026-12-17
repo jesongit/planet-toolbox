@@ -39,6 +39,63 @@ fn occupied(pressed: impl FnMut(u16) -> bool) -> bool {
     // relevant; a completed tap must not cancel the session.
     (1..=254).any(pressed)
 }
+// Windows reports both VK_MENU and VK_LMENU for one left Alt press.
+// Only the icon click may exclude them, after our own successful key-down.
+fn alt_exclusive(mut pressed: impl FnMut(u16) -> bool) -> bool {
+    pressed(VK_LMENU) && !occupied(|key| !matches!(key, VK_MENU | VK_LMENU) && pressed(key))
+}
+fn send_left_alt(down: bool) -> bool {
+    let key = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_LMENU,
+                wScan: 0x38,
+                dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
+                dwExtraInfo: input::CLICK_TAG,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe { SendInput(1, &key, size_of::<INPUT>() as i32) == 1 }
+}
+struct AltGuard<'a, F: FnMut(bool) -> bool> {
+    control: &'a Control,
+    send: F,
+    down: bool,
+}
+impl<F: FnMut(bool) -> bool> AltGuard<'_, F> {
+    fn release(&mut self) -> Outcome {
+        if !std::mem::take(&mut self.down) {
+            return Ok(());
+        }
+        release_partial(self.control, || (self.send)(false))
+            .map_err(|_| "左 Alt 释放失败，请手动按下再松开左 Alt 并重启工具箱")
+    }
+}
+impl<F: FnMut(bool) -> bool> Drop for AltGuard<'_, F> {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+fn with_left_alt(
+    control: &Control,
+    send: impl FnMut(bool) -> bool,
+    click: impl FnOnce() -> Outcome<bool>,
+) -> Outcome<bool> {
+    let mut key = AltGuard {
+        control,
+        send,
+        down: false,
+    };
+    if !(key.send)(true) {
+        return Err("系统未接受左 Alt 按下，未移动鼠标");
+    }
+    key.down = true;
+    let result = click();
+    key.release()?;
+    result
+}
 fn size_ok(w: usize, h: usize) -> bool {
     w >= 1280 && h >= 720 && (w as f64 / h as f64 - 16. / 9.).abs() <= 0.006
 }
@@ -201,9 +258,67 @@ impl Game {
         feature: Option<Feature>,
         authorized: impl Fn() -> bool,
     ) -> Outcome<bool> {
+        self.click_inner(
+            control, x, y, captured, deadline, feature, authorized, false,
+        )
+    }
+    pub(crate) fn visit_icon(
+        &self,
+        control: &Control,
+        x: i32,
+        y: i32,
+        captured: Instant,
+        deadline: Instant,
+        authorized: impl Fn() -> bool,
+    ) -> Outcome<bool> {
+        self.check()?;
+        if occupied(held) {
+            return Err("检测到鼠标或按键占用，未按下左 Alt");
+        }
+        if !authorized() {
+            return Err("剪贴板已变化，拜访已停止");
+        }
+        fresh(Instant::now(), captured, deadline)?;
+        (self.check_cancel)()?;
+        if unsafe { GetForegroundWindow() } != self.hwnd {
+            return Err(LOST);
+        }
+        with_left_alt(control, send_left_alt, || {
+            thread::sleep(timing::visit::ALT_UNLOCK);
+            self.click_inner(
+                control,
+                x,
+                y,
+                captured,
+                deadline,
+                Some(Feature::Visit),
+                authorized,
+                true,
+            )
+        })
+    }
+    fn click_inner(
+        &self,
+        control: &Control,
+        x: i32,
+        y: i32,
+        captured: Instant,
+        deadline: Instant,
+        feature: Option<Feature>,
+        authorized: impl Fn() -> bool,
+        own_alt: bool,
+    ) -> Outcome<bool> {
+        let visit = matches!(feature, Some(Feature::Visit));
         let defer = |reason| {
             if let Some(feature) = feature {
                 diag::blocked(feature, reason);
+            }
+            if visit {
+                return Err(match reason {
+                    Reason::Pointer => "鼠标未停在目标位置，已停止拜访",
+                    Reason::Cancelled => "剪贴板已变化，拜访已停止",
+                    _ => "检测到鼠标或按键占用，已停止拜访",
+                });
             }
             Ok(false)
         };
@@ -219,7 +334,17 @@ impl Game {
             if unsafe { WindowFromPoint(point) } != self.hwnd {
                 return Err(POINT_BLOCKED);
             }
-            Ok(authorized() && !occupied(held))
+            let allowed = authorized();
+            if visit && !allowed {
+                return Err("剪贴板已变化，拜访已停止");
+            }
+            if own_alt {
+                if !alt_exclusive(held) {
+                    return Err("左 Alt 已松开或检测到其他输入，已停止拜访");
+                }
+                return Ok(allowed);
+            }
+            Ok(allowed && !occupied(held))
         };
         if !guard()? {
             return defer(Reason::Input);
@@ -230,6 +355,11 @@ impl Game {
         unsafe {
             if SetCursorPos(point.x, point.y) == 0 {
                 return Err("无法移动鼠标");
+            }
+            // Let the game process the pointer move before sending the pair.
+            // Never reposition over a manual movement or repeat a sent click.
+            if visit {
+                thread::sleep(timing::visit::HOVER);
             }
             if !guard()? {
                 return defer(Reason::Input);
@@ -264,13 +394,23 @@ impl Game {
             if !authorized() {
                 return defer(Reason::Cancelled);
             }
+            if own_alt && !alt_exclusive(held) {
+                return defer(Reason::Input);
+            }
             let sent = SendInput(2, pair.as_ptr(), size_of::<INPUT>() as i32);
             if sent != 2 {
                 if sent == 1 {
                     let released = release_partial(control, || {
                         SendInput(1, &pair[1], size_of::<INPUT>() as i32) == 1
                     });
-                    diag::blocked(Feature::Cooking, Reason::Partial);
+                    diag::blocked(
+                        if visit {
+                            Feature::Visit
+                        } else {
+                            Feature::Cooking
+                        },
+                        Reason::Partial,
+                    );
                     released?;
                 }
                 return Err("系统未接受点击，请检查游戏与工具箱的运行权限");
@@ -631,6 +771,78 @@ mod tests {
         assert_eq!(fresh(start + MAX_AGE + POLL, start, end), Err(STALE));
     }
 
+    #[test]
+    fn visit_alt_brackets_move_and_click_even_on_interruption() {
+        let control = Control::default();
+        for result in [Ok(true), Ok(false), Err(LOST)] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let outcome = with_left_alt(
+                &control,
+                |down| {
+                    events.borrow_mut().push(if down { "down" } else { "up" });
+                    true
+                },
+                || {
+                    events.borrow_mut().push("move");
+                    if result == Ok(true) {
+                        events.borrow_mut().push("click");
+                    }
+                    result
+                },
+            );
+            assert_eq!(outcome, result);
+            let expected: &[&str] = if result == Ok(true) {
+                &["down", "move", "click", "up"]
+            } else {
+                &["down", "move", "up"]
+            };
+            assert_eq!(events.into_inner(), expected);
+        }
+    }
+    #[test]
+    fn visit_alt_never_releases_unowned_key_or_replays_click() {
+        let control = Control::default();
+        let mut sent = vec![];
+        assert!(with_left_alt(
+            &control,
+            |down| {
+                sent.push(down);
+                false
+            },
+            || panic!("no click")
+        )
+        .is_err());
+        assert_eq!(sent, [true]);
+        sent.clear();
+        let mut clicks = 0;
+        assert!(with_left_alt(
+            &control,
+            |down| {
+                sent.push(down);
+                down
+            },
+            || {
+                clicks += 1;
+                Ok(true)
+            }
+        )
+        .is_err());
+        assert_eq!(sent, [true, false, false, false, false]);
+        assert_eq!(clicks, 1);
+        assert!(control.input_fault());
+    }
+    #[test]
+    fn visit_exempts_only_held_left_alt_and_its_alias() {
+        assert!(alt_exclusive(|key| matches!(key, VK_MENU | VK_LMENU)));
+        assert!(!alt_exclusive(|key| key == VK_MENU));
+        assert!(!alt_exclusive(|_| false));
+        for extra in [
+            VK_RMENU, VK_ESCAPE, VK_LBUTTON, VK_CONTROL, VK_SHIFT, VK_TAB,
+        ] {
+            assert!(!alt_exclusive(|key| key == VK_LMENU || key == extra));
+        }
+        assert!(occupied(|key| key == VK_LMENU));
+    }
     #[test]
     fn incomplete_input_retries_release_only_and_is_bounded() {
         let control = &Control::default();

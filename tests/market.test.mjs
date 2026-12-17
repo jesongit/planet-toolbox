@@ -177,27 +177,39 @@ test('三个市场星空码独立解析，缺失时不使用 UID', () => {
 })
 
 // 在内存里运行实际组件，直接触发 Vue 节点上的点击处理器。
-function renderOffers(section, label) {
+function renderOffers(section, label, busy = false) {
   const source = readFileSync(new URL('../src/components/Offers.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename: 'Offers.vue' })
   const { content } = compileScript(descriptor, { id: 'offers', inlineTemplate: true })
   const exports = {}
   const code = ts.transpile(content, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 })
-  new Function('require', 'exports', code)(createRequire(import.meta.url), exports)
+  new Function('require', 'exports', code)(createRequire(new URL('../src/components/Offers.vue', import.meta.url)), exports)
   const first = parseBoard(section, data(section, noon), lookup, noon, noon).rows[0]
   const second = { ...first, key: 'second', nick: '另一位', uid: '00000001', quotePrice: '9', copy: 'CODE_B' }
   const item = reactive({ name: '测试商品', section, offers: [first, second] })
   const events = []
   const emit = (...args) => events.push(args)
-  const render = exports.default.setup({ item, label }, { expose() {}, emit })
+  const render = exports.default.setup({ item, label, busy }, { expose() {}, emit })
   function nodes(vnode) {
     return [vnode, ...Array.isArray(vnode.children) ? vnode.children.flatMap(nodes) : []]
   }
-  const tree = () => nodes(render({ item, label, $emit: emit }, []))
+  const tree = () => nodes(render({ item, label, busy, $emit: emit }, []))
   const buttons = () => tree().filter(node => node.type === 'button').map(node => node.props)
   const text = () => tree().filter(node => node.type !== Comment).map(node => typeof node.children === 'string' ? node.children : '').join('')
   return { item, events, buttons, text, tree }
 }
+
+test('报价仅对有效星空码提示拜访，处理期间禁用两个号码按钮', () => {
+  const { item, events, buttons } = renderOffers('shop', '商店')
+  assert.doesNotMatch(buttons()[0].title, /拜访/)
+  item.offers[0].copy = 'ab01CD23'
+  assert.match(buttons()[0].title, /复制.*拜访/)
+  assert.match(buttons()[0]['aria-label'], /拜访/)
+  assert.doesNotMatch(buttons()[1].title, /拜访/)
+  buttons()[0].onClick()
+  assert.deepEqual(events, [['copy', { label: '星空码', value: 'ab01CD23' }]])
+  assert.deepEqual(renderOffers('shop', '商店', true).buttons().map(b => b.disabled), [true, true, false])
+})
 
 for (const [section, label, price] of [['crops', '菜市', '12'], ['consignments', '寄售', '10–12'], ['shop', '商店', '88']]) {
   test(`${label}市场名称后紧跟价格，星空码与 UID 分别复制`, () => {

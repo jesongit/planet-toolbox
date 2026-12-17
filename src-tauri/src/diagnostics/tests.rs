@@ -233,3 +233,22 @@ fn wgc_traces_are_opt_in_bounded_and_isolated() {
     assert_eq!(out["wgc_unlock"]["events"].as_array().unwrap().len(), 30);
     assert_eq!(m.drain(), json!({}));
 }
+
+#[test]
+fn visit_trace_keeps_stages_and_stop_reason_only_when_enabled() {
+    let m = Metrics::default();
+    let event = |label, why| m.record_visit(1, label, 2, 2, Duration::from_millis(400), why);
+    event("request", None);
+    assert_eq!(m.drain(), json!({}));
+    m.active.store(true, Release);
+    event("confirmed", None);
+    event("stop", Some("pointer"));
+    let out = m.drain();
+    let rows = out["visit"]["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["event"], "confirmed");
+    assert_eq!(rows[1]["step"], 1);
+    assert_eq!(rows[1]["reason"], "pointer");
+    assert_eq!(rows[1].as_object().unwrap().len(), 7);
+    assert_eq!(m.drain(), json!({}));
+}

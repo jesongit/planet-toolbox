@@ -62,6 +62,7 @@ fn activity(now: u64, reads: [u64; 7], source: Option<usize>) -> &'static str {
 #[derive(Clone, Copy)]
 pub(crate) enum Notice {
     General,
+    Visit,
     Cooking,
     Shop,
     Tree,
@@ -74,6 +75,7 @@ impl Notice {
     fn title(self) -> &'static str {
         match self {
             Self::General => "星笺",
+            Self::Visit => "星空码拜访",
             Self::Cooking => "烹饪",
             Self::Shop => "购买",
             Self::Tree => "砍树",
@@ -95,7 +97,7 @@ impl Notice {
             Self::Shop => Some(2),
             Self::Tree => Some(3),
             Self::Unlock => Some(5),
-            Self::Food => Some(6),
+            Self::Food | Self::Visit => Some(6),
         };
         status::Status {
             name: self.title(),
@@ -319,7 +321,10 @@ impl State {
         work: [i32; 4],
     ) -> View {
         let due = self.deadline.is_some_and(|end| end <= now);
-        let clickable = due && self.message.is_none() && !matches!(status.source, Some(1..=4));
+        let clickable = due
+            && self.message.is_none()
+            && !matches!(status.source, Some(1..=4))
+            && !crate::visit::running();
         let panel = if let Some(msg) = &self.message {
             msg.kind.panel(&msg.body)
         } else if clickable {
@@ -523,7 +528,7 @@ thread_local! {
 }
 // MonitorFromWindow chooses the display containing the largest window area.
 // Never use DEFAULTTOPRIMARY or a stale monitor from an asynchronous receipt.
-unsafe fn game_screen(hwnd: HWND) -> Option<HMONITOR> {
+pub(crate) unsafe fn game_screen(hwnd: HWND) -> Option<HMONITOR> {
     if hwnd.is_null()
         || IsWindowVisible(hwnd) == 0
         || IsIconic(hwnd) != 0

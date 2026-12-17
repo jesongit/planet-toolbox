@@ -41,7 +41,7 @@ macro_rules! labels {
         impl $name { const LABELS:&'static [&'static str]=&[$($label),+]; }
     }
 }
-labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcTree=>"wgc_tree",GdiTree=>"gdi_tree",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop");
+labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcTree=>"wgc_tree",GdiTree=>"gdi_tree",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",Visit=>"visit");
 const _: () = assert!(Feature::LABELS.len() <= u64::BITS as usize);
 labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed",Init=>"init",Readback=>"readback",RetryLater=>"retry_later",Forced=>"forced",Ingredients=>"ingredients_changed",RewardMissing=>"reward_missing",ClickFailed=>"click_failed",PointCovered=>"point_covered",WindowMoved=>"window_moved",Offscreen=>"offscreen",Obscured=>"obscured",CaptureFailed=>"capture_failed",Incomplete=>"incomplete_frame");
 
@@ -63,6 +63,38 @@ pub(crate) struct FeedPress {
     pub actual_hold_ms: Option<u64>,
     pub up_attempts: usize,
     pub interrupted: bool,
+}
+
+// Keep visit diagnostics independent from clipboard data and game frames.
+pub(crate) fn visit_event(
+    step: usize,
+    event: &'static str,
+    frames: usize,
+    hits: usize,
+    elapsed: Duration,
+    reason: Option<&'static str>,
+) {
+    metrics().record_visit(step, event, frames, hits, elapsed, reason);
+}
+impl Metrics {
+    fn record_visit(
+        &self,
+        step: usize,
+        event: &'static str,
+        frames: usize,
+        hits: usize,
+        elapsed: Duration,
+        reason: Option<&'static str>,
+    ) {
+        if !self.active.load(Acquire) {
+            return;
+        }
+        let mut events = self.visit_events.lock().unwrap_or_else(|e| e.into_inner());
+        if events.len() < 128 && self.active.load(Acquire) {
+            events.push(json!({"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+            "step":step,"event":event,"frames":frames,"hits":hits,"elapsed_ms":elapsed.as_millis(),"reason":reason}));
+        }
+    }
 }
 
 pub(crate) fn ingredient_event(
@@ -137,6 +169,7 @@ impl Default for Metrics {
         Self {
             wgc_events: Mutex::default(),
             reel_events: Mutex::default(),
+            visit_events: Mutex::default(),
             ingredient_events: Mutex::default(),
             feed_presses: Mutex::default(),
             active: AtomicBool::new(false),
@@ -149,6 +182,7 @@ impl Default for Metrics {
 struct Metrics {
     wgc_events: Mutex<Vec<(Feature, Value)>>,
     reel_events: Mutex<Vec<Value>>,
+    visit_events: Mutex<Vec<Value>>,
     ingredient_events: Mutex<Vec<Value>>,
     feed_presses: Mutex<Vec<FeedPress>>,
     active: AtomicBool,
@@ -279,6 +313,11 @@ impl Metrics {
             out["reel"]["red_phases"] = json!(phases("red"));
             out["reel"]["unknown_phases"] = json!(phases("unknown"));
             out["reel"]["events"] = Value::Array(events);
+        }
+        let visits =
+            std::mem::take(&mut *self.visit_events.lock().unwrap_or_else(|e| e.into_inner()));
+        if !visits.is_empty() {
+            out["visit"]["events"] = Value::Array(visits);
         }
         let ingredients = std::mem::take(&mut *self.ingredient_events.lock().unwrap());
         if !ingredients.is_empty() {

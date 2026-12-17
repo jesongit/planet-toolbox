@@ -19,6 +19,7 @@ mod timing;
 mod tool_settings;
 mod tool_startup;
 mod update;
+mod visit;
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -248,6 +249,7 @@ fn main() {
             market::read_market,
             nickname::recognize_nickname,
             shop_publish::publish_shop,
+            visit::visit_planet,
             shop_buy::shop_buy_status,
             shop_buy::shop_buy_configure,
             share::create_share_code,
@@ -411,6 +413,7 @@ fn shutdown(app: &AppHandle) {
     if EXITING.swap(true, Ordering::AcqRel) {
         return;
     }
+    visit::interrupt();
     shop_buy::interrupt();
     cooking::interrupt();
     experience::shutdown(app);

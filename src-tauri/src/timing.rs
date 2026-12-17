@@ -11,6 +11,19 @@ pub(crate) const SHORTCUT_POLL: Duration = Duration::from_millis(8);
 pub(crate) const REPEAT_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const SKIP_RETRY: Duration = Duration::from_millis(600);
 
+pub(crate) mod visit {
+    use super::Duration;
+    pub const STEP: Duration = Duration::from_secs(5);
+    pub const FOCUS: Duration = Duration::from_secs(2);
+    pub const READY: Duration = Duration::from_millis(360);
+    pub const ALT_UNLOCK: Duration = Duration::from_millis(120);
+    pub const HOVER: Duration = Duration::from_millis(65);
+    pub const SETTLE: Duration = Duration::from_millis(130);
+    pub const SAMPLE: Duration = Duration::from_millis(45);
+    pub const GAP: Duration = Duration::from_millis(450);
+    pub const NOTICE_MS: u32 = 5500;
+}
+
 pub(crate) mod assist {
     use super::Duration;
     pub(crate) const IDLE_INTERVAL: Duration = Duration::from_millis(80);

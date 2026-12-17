@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { Item } from '../model'
-const props = defineProps<{ item: Item; label?: string }>()
-defineEmits<{ copy: [contact: { label: '星空码' | 'UID'; value: string }] }>()
+import { canVisit, type OfferContact } from '../offer-contact.ts'
+const props = defineProps<{ item: Item; label?: string; busy?: boolean }>()
+defineEmits<{ copy: [contact: OfferContact] }>()
 const selected = ref('')
 const offers = computed(() => props.item.offers ?? [])
 const current = computed(() => Math.max(0, offers.value.findIndex(offer => offer.key === selected.value)))
@@ -22,9 +23,10 @@ function nextOffer() {
       </b>
     </div>
     <div class="identity">
-      <button :disabled="!offer.copy" :aria-label="`星空码 ${offer.copy || '暂无'}`" :title="offer.copy ? `点击复制星空码 ${offer.copy}` : '暂无星空码'"
+      <button :disabled="!!busy || !offer.copy" :aria-label="`星空码 ${offer.copy || '暂无'}${offer.copy && canVisit(offer.copy) ? '，复制并拜访' : ''}`"
+        :title="offer.copy ? `点击复制星空码 ${offer.copy}${canVisit(offer.copy) ? ' 并拜访' : ''}` : '暂无星空码'"
         @click="offer.copy && $emit('copy', { label: '星空码', value: offer.copy })">{{ offer.copy || (offer.extra ? '—' : '仅缓存') }}</button>
-      <button :disabled="!offer.uid" :aria-label="`UID ${offer.uid || '暂无'}`" :title="offer.uid ? `点击复制 UID ${offer.uid}` : '暂无 UID'"
+      <button :disabled="!!busy || !offer.uid" :aria-label="`UID ${offer.uid || '暂无'}`" :title="offer.uid ? `点击复制 UID ${offer.uid}` : '暂无 UID'"
         @click="offer.uid && $emit('copy', { label: 'UID', value: offer.uid })">{{ offer.uid || '—' }}</button>
     </div>
     <button class="next" aria-label="换一条" title="下一条报价" :disabled="offers.length < 2" @click="nextOffer">

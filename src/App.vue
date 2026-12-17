@@ -23,6 +23,7 @@ import ItemIcon from './components/ItemIcon.vue'
 import MarkButtons from './components/MarkButtons.vue'
 import { useJournal } from './components/useJournal'
 import { createNotice } from './notice'
+import { useOfferContact } from './offer-contact'
 
 const Islands = defineAsyncComponent(() => import('./Islands.vue'))
 const Achievement = defineAsyncComponent(() => import('./components/Achievement.vue'))
@@ -59,11 +60,12 @@ const native = isTauri()
 const windowVisible = useWindowVisible(native)
 const message = ref('')
 let timer: number
-const notify = createNotice(native ? invoke : undefined, text => {
+function showToast(text: string) {
   message.value = text
   clearTimeout(timer)
   if (text) timer = window.setTimeout(() => { message.value = '' }, 2400)
-})
+}
+const notify = createNotice(native ? invoke : undefined, showToast)
 const prefs = ref(parsePreferences(null))
 try { prefs.value = parsePreferences(localStorage.getItem(preferencesKey)) } catch { notify('无法读取偏好，已使用默认设置') }
 watch(prefs, value => {
@@ -79,13 +81,11 @@ watch(tab, (next, previous) => {
   if (next === 'settings') settingsLoaded.value = true
   if (previous === 'settings' && next !== previous) document.querySelector<HTMLDialogElement>('.backup-panel dialog[open]')?.close()
 })
-async function copyContact(item: Item, { label, value }: { label: string; value: string }) {
-  try {
-    await navigator.clipboard.writeText(value)
-    remember(item)
-    notify(`已复制${label}`)
-  } catch { notify(`复制失败，${label} ${value}`) }
-}
+const { contactBusy, copyContact } = useOfferContact({
+  copy: value => navigator.clipboard.writeText(value),
+  remember, notify, local: showToast,
+  visit: code => invoke<void>('visit_planet', { code }),
+})
 const pageSize = 30
 const index = ref(0)
 const selected = computed(() => rows.value[index.value])
@@ -418,7 +418,7 @@ onUnmounted(() => {
               </Islands>
               <div v-else-if="item.offers" class="market-line">
                 <ItemIcon v-if="!part" :item="item" />
-                <Offers :item="item" :label="tab === 'quick' ? labelOf(item) : undefined" @copy="copyContact(item, $event)" />
+                <Offers :item="item" :busy="contactBusy" :label="tab === 'quick' ? labelOf(item) : undefined" @copy="copyContact(item, $event)" />
                 <PinButton v-if="!part" :active="(card.parts ?? [card]).some(x => fixed.includes(x.key))" :name="card.name" @click="index = page * pageSize + i; toggleFixed(card)" />
               </div>
               <div v-else class="row-head" :class="{ secondary: part }">

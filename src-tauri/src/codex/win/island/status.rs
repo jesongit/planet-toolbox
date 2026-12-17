@@ -7,6 +7,7 @@ use std::{
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Task {
     Cooking,
+    Visit,
     Shop,
     Tree,
     Reel,
@@ -92,6 +93,7 @@ impl Feed {
             let (name, source) = match task {
                 Task::Cooking => ("烹饪", 1),
                 Task::Shop => ("购买", 2),
+                Task::Visit => ("星空码拜访", 6),
                 Task::Tree => ("砍树", 3),
                 Task::Reel => ("收杆", 4),
             };
