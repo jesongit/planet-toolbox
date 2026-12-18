@@ -31,8 +31,9 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
   let rows: Item[] = []
   let previous: Snapshot[] = []
   function render() {
-    const limited = boards.filter(b => b.limitedUntil > Date.now())
-    const failed = boards.filter(b => b.failed && !limited.includes(b)).map(b => names[b.section])
+    const now = Date.now()
+    const limited = boards.filter(b => b.limitedUntil > now)
+    const failed = boards.filter(b => b.failed && !b.pending && b.limitedUntil <= now)
     const busy = boards.some(b => b.pending)
     const snapshots = boards.flatMap(b => b.snapshot ? [b.snapshot] : [])
     if (snapshots.length !== previous.length || snapshots.some((s, i) => s !== previous[i])) {
@@ -40,10 +41,26 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       rows = snapshots.flatMap(s => s.rows)
     }
     let status = busy ? (rows.length ? '正在更新' : '读取中') : '等待更新'
+    const messages: string[] = []
+    if (failed.length) {
+      messages.push(`${failed.map(b => names[b.section]).join('、')}刷新失败`)
+      // 空列表和其他频道的报价都不能说明本频道保留了可查的报价。
+      const retained = failed.filter(b => b.snapshot?.rows.length && b.snapshot.received <= now && now < b.snapshot.expires)
+      if (retained.length) {
+        const source = retained.length === failed.length ? '' : retained.map(b => names[b.section]).join('、')
+        messages.push(`${source}保留当期报价`)
+      }
+      const retrying = failed.filter(b => b.retry)
+      if (active && retrying.length) {
+        const source = retrying.length === failed.length ? '' : retrying.map(b => names[b.section]).join('、')
+        messages.push(`${source}稍后重试`)
+      }
+    }
     if (limited.length) {
       const until = new Date(Math.min(...limited.map(b => b.limitedUntil)))
-      status = `${limited.map(b => names[b.section]).join('、')}限流 · ${until.toLocaleTimeString('zh-CN', { hour12: false })} 后重试`
-    } else if (failed.length) status = `${failed.join('、')}刷新失败${rows.length ? ' · 保留当期数据' : ''}`
+      messages.push(`${limited.map(b => names[b.section]).join('、')}限流 · ${until.toLocaleTimeString('zh-CN', { hour12: false })} 后重试`)
+    }
+    if (messages.length) status = messages.join(' · ')
     else if (!busy && snapshots.length) {
       const updated = new Date(Math.min(...snapshots.map(s => s.received)))
       status = rows.length ? `${updated.toLocaleTimeString('zh-CN', { hour12: false })} 更新` : '本期暂无报价'
@@ -72,13 +89,16 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       saveBoard(board.section, snapshot)
     } catch (error) {
       if (stopped || generation !== board.generation) return
-      // A pre-reset response may arrive just after the boundary. Retry it once.
-      if (error instanceof PeriodEnded && !board.failed) board.retry = true
       if (error && typeof error === 'object' && 'status' in error && error.status === 429) {
         const now = Date.now()
         const delay = retryDelay('retryAfter' in error ? error.retryAfter : null, now)
         const fallback = Math.min(3_600_000, interval(board.section, minutes) * 2 ** board.strikes++)
         board.limitedUntil = now + Math.max(delay, fallback)
+      } else if (!board.failed) {
+        // 同一期连续失败只补一次。仅接受原生确认已中断的传输和跨期响应，
+        // 前端超时时原请求可能仍在进行，不能再发一个并行请求。
+        board.retry = error instanceof PeriodEnded || !!error && typeof error === 'object' &&
+          !('status' in error) && 'retryable' in error && error.retryable === true
       }
       board.failed = true
     } finally {
@@ -109,6 +129,7 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
         board.reset = nextReset(board.section, now)
         board.pending = false
         board.failed = false
+        board.retry = false
         board.snapshot = undefined
         saveBoard(board.section)
         board.next = 0

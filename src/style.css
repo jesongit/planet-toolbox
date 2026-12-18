@@ -108,6 +108,8 @@ article.clickable { cursor: pointer; }
 .subnav button[aria-pressed=true] { color: var(--blue-ink); background: var(--paper-card); box-shadow: 0 1px 3px #48250018; }
 .refresh { font-size: 12px; color: var(--blue-ink); }
 .market-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--ink-2); }
+.tools.market-issue { flex-wrap: wrap; row-gap: 2px; }
+.market-issue .market-status { order: 1; flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; color: var(--coral-ink); }
 .copy { padding: 7px 0; line-height: 1.4; }
 .copy em { font: 600 11px/1.5 var(--font-sans); padding: 2px 4px; border-radius: 5px; margin-right: 5px; background: var(--blue-soft); color: var(--blue-ink); vertical-align: 1px; }
 .copy em.traded { background: var(--green-soft); color: var(--green-dark); }

@@ -23,7 +23,9 @@ function range(min: number, max: number) {
 }
 
 function consignment(entry: ConsignmentInput) {
-  return [`单价 ${range(entry.priceMin, entry.priceMax)}`, `×${range(entry.quantityMin, entry.quantityMax)}`,
+  // 公开寄售板会返回明确的 0 碎钱单价，只有上下限均为数字 0 时才是这类报价。
+  const price = entry.priceMin === 0 && entry.priceMax === 0 ? '0' : range(entry.priceMin, entry.priceMax)
+  return [`单价 ${price}`, `×${range(entry.quantityMin, entry.quantityMax)}`,
     entry.stars && `${positive(entry.stars)}星`, entry.shiny && '焕彩',
     entry.sizeTag === 'max' ? 'MAX' : entry.sizeTag === 'min' ? 'MIN' : '',
     typeof entry.size === 'number' ? `尺寸 ${entry.size}` : ''].filter(Boolean).join(' · ')

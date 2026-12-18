@@ -418,7 +418,7 @@ onUnmounted(() => {
         <div v-if="tab === 'market'" class="subnav" role="group" aria-label="市场分类">
           <button v-for="(label, id) in channels" :key="id" :aria-pressed="channel === id" @click="channel = id; focusSearch()">{{ label }}</button>
         </div>
-        <div class="tools">
+        <div class="tools" :class="{ 'market-issue': marketVisible && /失败|限流/.test(status) }">
           <span v-if="quick">{{ prefs.showRecent ? '固定优先 · 最近查看' : '仅显示固定' }}</span>
           <span v-else-if="tab === 'market' && channel === 'consignments'">{{ rows.length }} 种 · 最近 200 条寄售</span>
           <span v-else>{{ rows.length }} {{ tab === 'market' ? '种商品' : '项' }}</span>
