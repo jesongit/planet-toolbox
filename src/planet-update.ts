@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { confirmDataShell, update } from './updates.ts'
 import type { Snapshot } from './runtime-data.ts'
 
@@ -10,20 +11,46 @@ const prepare: Prepare = async (snapshot, activate) => {
 }
 
 // Vue 只跟踪状态，避免给整份资料创建响应式代理。
-export const planet = reactive({ active: 0, pending: 0, busy: false, status: '', error: '' })
+const stages = {
+  checking: '正在请求资料版本信息',
+  indexing: '正在获取资料下载清单',
+  downloading: '正在下载游戏资料',
+  verifying: '正在校验游戏资料',
+}
+interface DataProgress { phase: keyof typeof stages; downloaded: number; total: number }
+export const planet = reactive({ active: 0, pending: 0, busy: false, status: '', error: '', progress: null as DataProgress | null })
 
 function problem(error: unknown) {
   return (typeof error === 'string' ? error : error instanceof Error ? error.message : '') || '暂时无法获取游戏资料，请稍后重试。'
 }
 
+// 下载可跨设置页切换，监听器与本次请求共用生命周期。缓存命中时不会产生下载事件。
+async function fetchSnapshot(knownSequence?: number) {
+  let active = true
+  const stop = await listen<DataProgress>('planet-data-progress', ({ payload }) => {
+    if (!active) return
+    planet.progress = payload.phase === 'downloading' || payload.phase === 'verifying' ? payload : null
+    planet.status = stages[payload.phase]
+  }).catch(() => undefined)
+  try {
+    const args = knownSequence ? { refresh: true, knownSequence } : { refresh: true }
+    return await invoke<Snapshot | null>('planet_data', args)
+  } finally {
+    active = false
+    planet.progress = null
+    if (stop) await Promise.resolve(stop()).catch(() => {})
+  }
+}
+
 async function download(activate: boolean, convert: Prepare) {
-  planet.status = activate ? '正在下载游戏资料' : '正在检查资料更新'
-  const snapshot = await invoke<Snapshot | null>('planet_data', { refresh: true })
+  planet.status = stages.checking
+  // 只有运行中的完整资料才可复用同版响应。冷启动和本地修复必须请求完整快照。
+  const current = planet.pending || planet.active
+  const snapshot = await fetchSnapshot(activate ? undefined : current)
   if (!snapshot) throw Error('未能获取可用的游戏资料。')
   const { sequence } = snapshot
-  const current = planet.pending || planet.active
   if (sequence < current) throw Error('下载的资料版本低于本地版本。')
-  if (sequence === current) return
+  if (!activate && sequence === current) return
   planet.status = `正在核对资料 data-${sequence}`
   await convert(snapshot, activate)
   await invoke('planet_accept', { sequence })
@@ -40,6 +67,7 @@ export async function loadPlanetData(convert: Prepare = prepare) {
     const cached = await invoke<Snapshot | null>('planet_data', { refresh: false })
     if (cached) {
       try {
+        planet.status = '正在整理本地资料'
         await convert(cached, true)
         planet.active = cached.sequence
         return true

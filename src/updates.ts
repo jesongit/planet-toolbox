@@ -5,12 +5,25 @@ import pkg from '../package.json' with { type: 'json' }
 
 interface Release { current: string; version: string; available: boolean; notes: string; size: number }
 const phases = {
-  downloading: '正在下载',
-  verifying: '下载完成，正在校验更新包…',
+  downloading: '正在下载更新包',
+  verifying: '正在校验更新包…',
   preparing: '校验通过，正在启动更新助手…',
-  restarting: '正在备份并重启，完成后请从托盘打开工具箱。',
+  restarting: '正在备份、安装并重启，完成后请从托盘打开工具箱。',
 }
 interface Progress { phase: keyof typeof phases; downloaded: number; total: number }
+export function mib(bytes: number) {
+  return (bytes / 1048576).toFixed(2) + ' MiB'
+}
+export function downloadDetails(downloaded: number, total: number, images = false) {
+  const known = Number.isSafeInteger(total) && total > 0 && downloaded <= total
+  const amount = images ? `离线图片 ${downloaded}` : mib(downloaded)
+  // 按实际字节数向下取整，最后一个字节到达前不显示 100%。
+  if (!known) return { text: amount, percentage: null }
+  return {
+    text: `${amount} / ${images ? total : mib(total)}`,
+    percentage: Math.floor(downloaded * 100 / total),
+  }
+}
 const preference = 'xingjian.toolbox.update.auto'
 const skipKey = 'xingjian.toolbox.update.skipped'
 const state = reactive({
@@ -40,6 +53,7 @@ export const promptedRelease = computed(() => {
     && newer(r.version, r.current) && (!state.skipped || newer(r.version, state.skipped)) ? r : null
 })
 export function deferUpdate() {
+  if (state.installing) return
   state.promptVersion = ''
   state.skipError = ''
 }

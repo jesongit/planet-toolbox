@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { checkPlanetData, planet } from '../planet-update'
 import { update } from '../updates'
+import DownloadProgress from './DownloadProgress.vue'
 
 const props = defineProps<{ visible: boolean }>()
 type ImageStatus = { ready: number; total: number; retrying: boolean }
@@ -36,15 +37,17 @@ watch(() => props.visible, (visible, _, cleanup) => {
       <span>当前资料 data-{{ planet.active }}</span>
       <button class="refresh" :disabled="planet.busy || update.installing" @click="checkPlanetData()">{{ planet.busy ? '检查中…' : '检查资料更新' }}</button>
     </div>
-    <small v-if="unavailable">暂时无法读取离线图片状态</small>
-    <small v-else-if="images?.total">
-      <template v-if="images.ready === images.total">图片已全部缓存，可离线使用</template>
-      <template v-else>离线图片 {{ images.ready }} / {{ images.total }} · {{ images.retrying ? '等待重试' : '下载中' }}</template>
-    </small>
-    <small v-else>正在读取离线图片状态</small>
     <small v-if="planet.pending" role="status">data-{{ planet.pending }} 已下载，退出并重新打开工具箱后生效。</small>
     <small v-if="planet.status" role="status">{{ planet.status }}</small>
+    <DownloadProgress v-if="planet.progress" label="游戏资料下载进度" :downloaded="planet.progress.downloaded" :total="planet.progress.total" />
     <small v-if="planet.error" class="warning" role="alert">资料检查失败，已保留当前版本。{{ planet.error }}</small>
+    <small v-if="unavailable">暂时无法读取离线图片状态</small>
+    <template v-else-if="images?.total">
+      <small v-if="images.ready === images.total">图片已全部缓存，可离线使用</small>
+      <small v-else>{{ images.retrying ? '离线图片等待重试' : '正在下载离线图片' }}</small>
+      <DownloadProgress images label="离线图片缓存进度" :downloaded="images.ready" :total="images.total" />
+    </template>
+    <small v-else>正在读取离线图片状态</small>
   </div>
 </template>
 

@@ -30,6 +30,15 @@ export default defineConfig({
   }, {
     name: 'check-startup-dependencies',
     apply: 'build',
+    transformIndexHtml(_, { bundle }) {
+      // 读取本地资料的同时预取并解析主界面脚本。modulepreload 不执行模块，
+      // 手账、识别等依赖仍须等 main.ts 确认资料可用后才由动态 import 初始化。
+      for (const chunk of Object.values(bundle ?? {})) {
+        if (chunk.type === 'chunk' && chunk.isDynamicEntry && chunk.facadeModuleId?.replaceAll('\\', '/').endsWith('/src/App.vue')) {
+          return [{ tag: 'link', attrs: { rel: 'modulepreload', crossorigin: '', href: `/${chunk.fileName}` } }]
+        }
+      }
+    },
     generateBundle(_, bundle) {
       // 资料准备之前只能加载启动界面。App 和它的静态依赖也计入首屏大小。
       const startup = new Set<string>()

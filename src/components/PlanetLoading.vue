@@ -3,12 +3,13 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { planet } from '../planet-update'
-import { update } from '../updates'
+import { preserveBackups, update } from '../updates'
+import DownloadProgress from './DownloadProgress.vue'
 
 defineEmits<{ retry: [] }>()
 const native = isTauri()
 const windowError = ref('')
-try { if (localStorage.getItem('xingjian.toolbox.theme') === 'night') document.documentElement.dataset.theme = 'night' } catch { /* 默认日间主题 */ }
+try { if (localStorage.getItem('xingjian.toolbox.theme') === 'night') document.documentElement.dataset.theme = 'night' } catch { preserveBackups() }
 async function hide() {
   try { await invoke('hide_window') }
   catch { windowError.value = '无法收起窗口，请从托盘退出工具箱。' }
@@ -51,9 +52,10 @@ onUnmounted(() => {
         <p>{{ planet.error }}</p>
         <button v-if="native" class="soft" :disabled="planet.busy" @click="$emit('retry')">重新尝试</button>
       </div>
-      <div v-else role="status">
-        <h2>{{ planet.status || '正在打开工具箱' }}</h2>
-        <progress aria-label="准备游戏资料" />
+      <div v-else>
+        <div role="status"><h2>{{ planet.status || '正在打开工具箱' }}</h2></div>
+        <DownloadProgress v-if="planet.progress" label="游戏资料下载进度" :downloaded="planet.progress.downloaded" :total="planet.progress.total" />
+        <progress v-else aria-label="准备游戏资料" />
       </div>
       <p v-if="update.recovery" class="warning" role="alert">{{ update.recovery }}</p>
       <p v-if="windowError" class="warning" role="alert">{{ windowError }}</p>

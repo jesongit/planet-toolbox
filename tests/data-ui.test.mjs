@@ -59,8 +59,9 @@ test('缓存直接启动，后台串行核对新资料，不热切换也不重�
   assert.equal(await loadPlanetData(convert), true)
   assert.deepEqual(calls, [['planet_data', { refresh: false }], ['convert', 6, true]])
   await Promise.all([checkPlanetData(convert), checkPlanetData(convert)])
-  assert.deepEqual(calls.slice(2), [['planet_data', { refresh: true }], ['convert', 7, false], ['planet_accept', { sequence: 7 }]])
+  assert.deepEqual(calls.slice(2), [['planet_data', { refresh: true, knownSequence: 6 }], ['convert', 7, false], ['planet_accept', { sequence: 7 }]])
   await checkPlanetData(convert)
+  assert.deepEqual(calls.at(-1), ['planet_data', { refresh: true, knownSequence: 7 }])
   remote = 8
   await checkPlanetData(convert)
   assert.equal(planet.error, '关联异常')
@@ -105,4 +106,32 @@ test('首次资料保存失败不进入主界面，重试成功才标记资料�
   assert.equal(await loadPlanetData(convert), false)
   assert.equal(planet.active, 9)
   assert.equal(planet.error, '')
+})
+
+test('本地记录不可用时同版修复也要取完整快照，后台检查才复用版本号', async t => {
+  const { loadPlanetData, planet } = await import('../src/planet-update.ts?repair')
+  let requests = 0, converted = 0
+  native(t, async (cmd, args) => {
+    if (cmd !== 'planet_data') return null
+    if (!args.refresh) return null
+    requests++
+    assert.deepEqual(args, { refresh: true })
+    return snapshot(6)
+  })
+  planet.active = 6
+  assert.equal(await loadPlanetData(async s => { converted++; assert.equal(s.sequence, 6) }), false)
+  assert.equal(requests, 1)
+  assert.equal(converted, 1)
+})
+
+test('静态预取只添加主界面模块的 modulepreload，不执行应用或预取可选面板', async () => {
+  const { default: config } = await import('../vite.config.ts')
+  const plugin = config.plugins.find(p => p.name === 'check-startup-dependencies')
+  const chunk = (fileName, facadeModuleId) => ({ type: 'chunk', isDynamicEntry: true, facadeModuleId, fileName })
+  const bundle = { settings: chunk('assets/settings.js', '/src/components/Settings.vue') }
+  assert.equal(plugin.transformIndexHtml('', { bundle }), undefined)
+  bundle.app = chunk('assets/app-123.js', 'D:\\code\\src\\App.vue')
+  assert.deepEqual(plugin.transformIndexHtml('', { bundle }), [
+    { tag: 'link', attrs: { rel: 'modulepreload', crossorigin: '', href: '/assets/app-123.js' } },
+  ])
 })

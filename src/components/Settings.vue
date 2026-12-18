@@ -36,11 +36,11 @@ function persist(value: LocalProfile) {
 }
 import BackupPanel from '../BackupPanel.vue'
 import DiagnosticsSettings from './DiagnosticsSettings.vue'
-import { update, checkUpdate, installUpdate, toggleAutomatic } from '../updates'
+import { update, checkUpdate, installUpdate, mib, toggleAutomatic } from '../updates'
+import DownloadProgress from './DownloadProgress.vue'
 import PlanetSettings from './PlanetSettings.vue'
 import changelog from '../../CHANGELOG.md?raw'
 import cookingLicense from '../../offline/maapetit/v0.2.6-beta.3/LICENSE?raw'
-const mib = (bytes: number) => (bytes / 1048576).toFixed(1) + ' MiB'
 import type { Marks, ShareRestore } from '../backup'
 import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
@@ -123,10 +123,7 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
         <small v-if="update.installError" class="warning" role="alert" @vue:mounted="$event.el?.scrollIntoView({ block: 'nearest' })">更新未完成。{{ update.installError }}</small>
         <small v-if="update.recovery" class="warning" role="alert">{{ update.recovery }}</small>
         <small v-if="update.status" role="status">{{ update.status }}</small>
-        <template v-if="update.progress?.phase === 'downloading'">
-          <progress aria-label="更新下载进度" :value="update.progress.downloaded" :max="update.progress.total || 1" />
-          <small>{{ mib(update.progress.downloaded) }} / {{ mib(update.progress.total) }}</small>
-        </template>
+        <DownloadProgress v-if="update.progress" label="更新下载进度" :downloaded="update.progress.downloaded" :total="update.progress.total" />
         <div v-if="showVersion" class="version-info">
           <p class="capture-result" tabindex="0" aria-label="更新记录">{{ changelog }}</p>
           <small>烹饪模板 · MaaPetit v0.2.6-beta.3 · AGPL-3.0</small>
@@ -134,7 +131,7 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
         </div>
         <div class="pref">后台自动检查<button role="switch" aria-label="后台自动检查更新" :aria-checked="update.automatic" @click="toggleAutomatic" /></div>
         <template v-if="update.release?.available">
-          <small>更新包 {{ mib(update.release.size) }} · 成功后清理本次回滚备份</small>
+          <small><template v-if="update.release.size > 0">更新包 {{ mib(update.release.size) }} · </template>成功后清理本次回滚备份</small>
           <p class="capture-result">{{ update.release.notes }}</p>
         </template>
         <small v-if="update.checked">上次检查 {{ update.checked }}</small>
@@ -192,7 +189,6 @@ small, p { color: var(--ink-2); font-size: 12px; }
 .version-info p { max-height: 160px; overflow: auto; }
 .last-capture summary { color: var(--blue-ink); font-size: 12px; padding: 6px 0; cursor: pointer; }
 .updates pre { max-height: 160px; margin: 5px 0; overflow: auto; white-space: pre-wrap; font-size: 12px; }
-.updates progress { width: 100%; height: 7px; accent-color: var(--blue-book); }
 .update-header { flex-wrap: wrap; padding: 6px 0; }
 .update-header > span { white-space: nowrap; }
 .update-actions { display: flex; margin-left: auto; gap: 4px; }

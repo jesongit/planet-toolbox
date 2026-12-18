@@ -12,8 +12,9 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tauri::{AppHandle, Emitter};
 
 const KEY: &str = include_str!("../planet-data.pub");
 const RELEASES: &str = "https://github.com/jesongit/planet-data/releases";
@@ -154,47 +155,151 @@ fn data_asset(release: &Release, index: &[u8]) -> Result<(Value, Asset)> {
     Ok((packages, asset))
 }
 
-async fn download(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let client = crate::update::client()?;
-    crate::update::via_sources(url, |url| {
-        let client = &client;
-        async move {
-            let timeout = if limit <= INDEX_LIMIT { 15 } else { 100 };
-            let Ok(mut res) = client
-                .get(url)
-                .timeout(Duration::from_secs(timeout))
-                .send()
-                .await
-            else {
-                return Ok(None);
-            };
-            if res.status() != reqwest::StatusCode::OK {
-                return Ok(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct Progress {
+    phase: &'static str,
+    downloaded: u64,
+    total: u64,
+}
+
+type Reporter<'a> = Option<&'a (dyn Fn(Progress) + Sync)>;
+
+fn phase(report: Reporter<'_>, phase: &'static str, size: u64) {
+    if let Some(send) = report {
+        send(Progress {
+            phase,
+            downloaded: size,
+            total: size,
+        });
+    }
+}
+
+// 每条下载线路独立计时，代理重试必须先把上次已收到的字节数归零。
+struct Transfer<'a> {
+    send: Reporter<'a>,
+    total: u64,
+    last: Option<(Instant, u64)>,
+}
+
+impl<'a> Transfer<'a> {
+    fn start(send: Reporter<'a>, total: u64) -> Self {
+        let mut transfer = Self {
+            send,
+            total,
+            last: None,
+        };
+        transfer.received(0, Instant::now());
+        transfer
+    }
+
+    fn received(&mut self, downloaded: u64, now: Instant) {
+        let Some(send) = self.send else { return };
+        if let Some((at, count)) = self.last {
+            if downloaded <= count
+                || (downloaded < self.total && now.duration_since(at) < Duration::from_millis(100))
+            {
+                return;
             }
-            let mut bytes = Vec::new();
-            loop {
-                match res.chunk().await {
-                    Ok(Some(chunk)) if (bytes.len() + chunk.len()) as u64 <= limit => {
-                        bytes.extend_from_slice(&chunk)
-                    }
-                    Ok(Some(_)) => return Err("资料下载超出大小限制".into()),
-                    Ok(None) => return Ok(Some(bytes)),
-                    Err(_) => return Ok(None),
+        }
+        self.last = Some((now, downloaded));
+        send(Progress {
+            phase: "downloading",
+            downloaded,
+            total: self.total,
+        });
+    }
+}
+
+// 同一进程的清单、附件索引、资料包和图片分片共用连接池。初始化失败不写入单元。
+async fn client() -> Result<&'static reqwest::Client> {
+    static CLIENT: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+    CLIENT
+        .get_or_try_init(|| async { crate::update::client() })
+        .await
+}
+
+enum Attempt {
+    Received(Vec<u8>),
+    TransportFailure,
+    HeaderTimeout,
+}
+
+async fn via_data_sources<F: std::future::Future<Output = Result<Attempt>>>(
+    url: &str,
+    first_load: bool,
+    mut attempt: impl FnMut(String, bool) -> F,
+) -> Result<Vec<u8>> {
+    let retry_direct = match attempt(url.to_owned(), first_load).await? {
+        Attempt::Received(bytes) => return Ok(bytes),
+        Attempt::TransportFailure => false,
+        Attempt::HeaderTimeout => first_load,
+    };
+    if let Attempt::Received(bytes) = attempt(format!("https://gh.pid.im/{url}"), false).await? {
+        return Ok(bytes);
+    }
+    // 只有首次直连被短超时取消、且代理也传输失败时才补一次正常时限的直连。
+    if retry_direct {
+        if let Attempt::Received(bytes) = attempt(url.to_owned(), false).await? {
+            return Ok(bytes);
+        }
+    }
+    Err("连接游戏资料仓库失败，请检查网络后重试".into())
+}
+
+async fn download(
+    url: &str,
+    limit: u64,
+    report: Reporter<'_>,
+    first_load: bool,
+) -> Result<Vec<u8>> {
+    let client = client().await?;
+    via_data_sources(url, first_load, |url, short_headers| async move {
+        let mut transfer = Transfer::start(report, limit);
+        let timeout = if limit <= INDEX_LIMIT { 15 } else { 100 };
+        let headers = client.get(url).timeout(Duration::from_secs(timeout)).send();
+        // 仅限制获取响应头的等待，读取包体仍沿用原请求时限。
+        let response = if short_headers {
+            match tokio::time::timeout(Duration::from_secs(4), headers).await {
+                Ok(response) => response,
+                Err(_) => return Ok(Attempt::HeaderTimeout),
+            }
+        } else {
+            headers.await
+        };
+        let Ok(mut res) = response else {
+            return Ok(Attempt::TransportFailure);
+        };
+        if res.status() != reqwest::StatusCode::OK {
+            return Ok(Attempt::TransportFailure);
+        }
+        let mut bytes = Vec::new();
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) if (bytes.len() + chunk.len()) as u64 <= limit => {
+                    bytes.extend_from_slice(&chunk);
+                    transfer.received(bytes.len() as u64, Instant::now());
                 }
+                Ok(Some(_)) => return Err("资料下载超出大小限制".into()),
+                Ok(None) => return Ok(Attempt::Received(bytes)),
+                Err(_) => return Ok(Attempt::TransportFailure),
             }
         }
     })
     .await
-    .map_err(|e| {
-        if e == "更新连接失败" {
-            "连接游戏资料仓库失败，请检查网络后重试".into()
-        } else {
-            e
-        }
-    })
 }
 
 pub(super) async fn fetch_asset(tag: &str, name: &str, size: u64, sha256: &str) -> Result<Vec<u8>> {
+    fetch_with_progress(tag, name, size, sha256, None, false).await
+}
+
+async fn fetch_with_progress(
+    tag: &str,
+    name: &str,
+    size: u64,
+    sha256: &str,
+    report: Reporter<'_>,
+    first_load: bool,
+) -> Result<Vec<u8>> {
     let limit = match name {
         "index-packages.json" | "history.json" => INDEX_LIMIT,
         "data.zip" => ZIP_LIMIT,
@@ -218,7 +323,17 @@ pub(super) async fn fetch_asset(tag: &str, name: &str, size: u64, sha256: &str) 
     if tag_number(tag).is_none() || !(1..=limit).contains(&size) || !valid_digest(sha256) {
         return Err("资料下载参数无效".into());
     }
-    let bytes = download(&format!("{RELEASES}/download/{tag}/{name}"), size).await?;
+    let report = report.filter(|_| name == "data.zip");
+    let bytes = download(
+        &format!("{RELEASES}/download/{tag}/{name}"),
+        size,
+        report,
+        first_load,
+    )
+    .await?;
+    if bytes.len() as u64 == size {
+        phase(report, "verifying", size);
+    }
     check(&bytes, size, sha256)?;
     Ok(bytes)
 }
@@ -258,7 +373,7 @@ fn choose_history(latest: &Header, bytes: &[u8]) -> Result<Historical> {
 }
 
 // 仅全新安装可根据已签名历史索引选择旧结构，不能降低已有用户的版本记录。
-async fn initial_version(raw: Vec<u8>, key: &str) -> Result<Vec<u8>> {
+async fn initial_version(raw: Vec<u8>, key: &str, first_load: bool) -> Result<Vec<u8>> {
     let latest: Header =
         serde_json::from_slice(&authenticate(&raw, key)?).map_err(|_| "资料版本头无效")?;
     if compatible(&latest.schema_version) {
@@ -266,11 +381,13 @@ async fn initial_version(raw: Vec<u8>, key: &str) -> Result<Vec<u8>> {
     }
     let h = &latest.history;
     h.validate(latest.sequence, "history.json", INDEX_LIMIT)?;
-    let history = fetch_asset(&h.tag, &h.name, h.size, &h.sha256).await?;
+    let history = fetch_with_progress(&h.tag, &h.name, h.size, &h.sha256, None, first_load).await?;
     let chosen = choose_history(&latest, &history)?;
     let raw = download(
         &format!("{RELEASES}/download/{}/planet-data.json", chosen.tag),
         ENVELOPE_LIMIT,
+        None,
+        first_load,
     )
     .await?;
     let (_, release) = verify(&raw, key)?;
@@ -329,6 +446,14 @@ pub(super) fn image_index(sequence: u64) -> Result<Value> {
         .map(|s| s.images.clone())
         .ok_or_else(|| "资料尚未验证".into())
 }
+
+// 仅供后台清理，读取与清理期间不能接受或发布其他候选。任何不确定性都保留文件。
+pub(super) fn with_image_indexes(sequence: u64, callback: impl FnOnce(&Value, &Value)) {
+    if let Ok(dir) = root() {
+        session().with_image_indexes(&dir, KEY, sequence, callback);
+    }
+}
+
 pub(super) fn packages(sequence: u64) -> Result<Value> {
     session()
         .offered
@@ -340,11 +465,21 @@ pub(super) fn packages(sequence: u64) -> Result<Value> {
 }
 
 #[tauri::command]
-pub(super) async fn planet_data(refresh: bool) -> Result<Option<Snapshot>> {
+pub(super) async fn planet_data(
+    app: AppHandle,
+    refresh: bool,
+    known_sequence: Option<u64>,
+) -> Result<Option<Snapshot>> {
     let _guard = session().gate.lock().await;
     let dir = root()?;
     if refresh {
-        session().refresh(&dir, KEY).await.map(Some)
+        let report = |progress: Progress| {
+            let _ = app.emit("planet-data-progress", progress);
+        };
+        session()
+            .refresh(&dir, KEY, Some(&report), known_sequence)
+            .await
+            .map(Some)
     } else {
         tauri::async_runtime::spawn_blocking(move || session().offline(&dir, KEY))
             .await

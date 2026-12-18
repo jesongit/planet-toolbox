@@ -114,20 +114,90 @@ impl Stamp {
         check(&bytes, asset.size, &asset.sha256)?;
         Ok((release, packages, bytes))
     }
-    async fn asset(&self, dir: &Path, suffix: &str, asset: &Asset) -> Result<Vec<u8>> {
+    fn checked_images(&self, dir: &Path, key: &str) -> Option<Value> {
+        let (release, _, bytes) = self.stored(dir, key).ok()?;
+        archive::decode(&bytes, &release)
+            .ok()?
+            .files
+            .remove("assets/images.json")
+            .filter(|index| {
+                index["files"]
+                    .as_object()
+                    .is_some_and(|files| !files.is_empty())
+            })
+    }
+    async fn asset(
+        &self,
+        dir: &Path,
+        suffix: &str,
+        asset: &Asset,
+        report: Reporter<'_>,
+        first_load: bool,
+    ) -> Result<Vec<u8>> {
         let path = self.path(dir, suffix);
         if let Ok(bytes) = read(&path, asset.size) {
             if check(&bytes, asset.size, &asset.sha256).is_ok() {
+                // 缓存命中时只显示接下来的解压及逐文件校验，不模拟下载。
+                phase(report, "verifying", asset.size);
                 return Ok(bytes);
             }
         }
-        let bytes = fetch_asset(&asset.tag, &asset.name, asset.size, &asset.sha256).await?;
+        let bytes = fetch_with_progress(
+            &asset.tag,
+            &asset.name,
+            asset.size,
+            &asset.sha256,
+            report,
+            first_load,
+        )
+        .await?;
         replace(&path, &bytes)?;
         Ok(bytes)
     }
 }
 
 impl Session {
+    pub(super) fn with_image_indexes(
+        &self,
+        dir: &Path,
+        key: &str,
+        sequence: u64,
+        callback: impl FnOnce(&Value, &Value),
+    ) {
+        let Ok(_gate) = self.gate.try_lock() else {
+            return;
+        };
+        let Ok(State {
+            current: Some(current),
+            previous: Some(previous),
+        }) = State::load(dir)
+        else {
+            return;
+        };
+        if current.sequence != sequence {
+            return;
+        }
+        {
+            let Ok(offered) = self.offered.lock() else {
+                return;
+            };
+            if !offered.get(&sequence).is_some_and(|s| s.stamp == current)
+                || offered
+                    .values()
+                    .any(|s| s.stamp != current && s.stamp != previous)
+            {
+                return;
+            }
+        }
+        let Some(current_images) = current.checked_images(dir, key) else {
+            return;
+        };
+        let Some(previous_images) = previous.checked_images(dir, key) else {
+            return;
+        };
+        callback(&current_images, &previous_images);
+    }
+
     pub(super) fn offer(
         &self,
         stamp: Stamp,
@@ -170,25 +240,63 @@ impl Session {
         }
         Ok(None)
     }
-    pub(super) async fn refresh(&self, dir: &Path, key: &str) -> Result<Snapshot> {
+    pub(super) async fn refresh(
+        &self,
+        dir: &Path,
+        key: &str,
+        report: Reporter<'_>,
+        known_sequence: Option<u64>,
+    ) -> Result<Snapshot> {
+        phase(report, "checking", 0);
         let raw = download(
             &format!("{RELEASES}/latest/download/planet-data.json"),
             ENVELOPE_LIMIT,
+            None,
+            known_sequence.is_none(),
         )
         .await?;
         let raw = if State::load(dir)?.current.is_none() {
-            initial_version(raw, key).await?
+            initial_version(raw, key, known_sequence.is_none()).await?
         } else {
             raw
         };
-        self.stage(dir, &raw, key).await
+        self.stage(dir, &raw, key, report, known_sequence).await
     }
-    pub(super) async fn stage(&self, dir: &Path, raw: &[u8], key: &str) -> Result<Snapshot> {
+    pub(super) async fn stage(
+        &self,
+        dir: &Path,
+        raw: &[u8],
+        key: &str,
+        report: Reporter<'_>,
+        known_sequence: Option<u64>,
+    ) -> Result<Snapshot> {
         let (stamp, release) = verify(raw, key)?;
-        State::load(dir)?.allow(&stamp)?;
-        let index = stamp.asset(dir, "index", &release.packages).await?;
+        let state = State::load(dir)?;
+        state.allow(&stamp)?;
+        // 只省略前端明确已持有的完整快照，损坏或缺失的缓存仍走逐件修复。
+        if known_sequence == Some(stamp.sequence)
+            && state.current.as_ref() == Some(&stamp)
+            && self
+                .offered
+                .lock()
+                .map_err(|_| "无法读取已验证版本")?
+                .get(&stamp.sequence)
+                .is_some_and(|s| s.stamp == stamp)
+            && stamp.stored(dir, key).is_ok()
+        {
+            return Ok(Snapshot {
+                sequence: stamp.sequence,
+                schema_version: release.schema_version,
+                files: BTreeMap::new(),
+            });
+        }
+        phase(report, "indexing", 0);
+        let first_load = known_sequence.is_none();
+        let index = stamp
+            .asset(dir, "index", &release.packages, None, first_load)
+            .await?;
         let (packages, asset) = data_asset(&release, &index)?;
-        let bytes = stamp.asset(dir, "zip", &asset).await?;
+        let bytes = stamp.asset(dir, "zip", &asset, report, first_load).await?;
         let data = tauri::async_runtime::spawn_blocking(move || archive::decode(&bytes, &release))
             .await
             .map_err(|_| "无法解析资料压缩包")??;
