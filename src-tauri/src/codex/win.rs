@@ -33,6 +33,14 @@ pub(crate) const MOVED: &str = "游戏窗口位置、大小或缩放已变化，
 const UNVERIFIED: &str = "无法确认游戏窗口是否完整可见，请切回游戏后重试";
 const FAILED: &str = "无法截取游戏画面，请使用窗口或无边框模式重试";
 
+// 演练程序不匹配任何游戏进程。让 Release 构建也保留可供验收脚本核对的隔离标识。
+#[cfg(all(feature = "update-test", not(test)))]
+fn game_name(_: &[u16]) -> bool {
+    std::hint::black_box(b"planet-toolbox/update-test/no-game-process/v1");
+    false
+}
+
+#[cfg(not(all(feature = "update-test", not(test))))]
 fn game_name(path: &[u16]) -> bool {
     const GAME: &[u8] = b"PetitPlanet.exe";
     let name = path

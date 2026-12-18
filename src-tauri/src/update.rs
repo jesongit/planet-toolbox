@@ -119,7 +119,7 @@ fn newer(version: &Version, current: &str) -> Result<bool> {
     Ok(version.cmp_precedence(&old).is_gt())
 }
 
-fn client() -> Result<reqwest::Client> {
+pub(super) fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(6))
@@ -148,8 +148,7 @@ fn fixture(name: &str) -> Result<File> {
 }
 
 // 仅传输失败时换线路。校验、文件写入等错误直接返回，不因重试而跳过。
-#[cfg(any(test, not(feature = "update-test")))]
-async fn via_sources<T, F: std::future::Future<Output = Result<Option<T>>>>(
+pub(super) async fn via_sources<T, F: std::future::Future<Output = Result<Option<T>>>>(
     url: &str,
     mut attempt: impl FnMut(String) -> F,
 ) -> Result<T> {
@@ -353,14 +352,32 @@ pub async fn install_update(app: AppHandle, version: String) -> Result<()> {
     result
 }
 
+// 资料首次下载可能耗时较长。外壳可先确认升级，但在手账和监听器就绪前不能恢复工具。
+static TOOLS_PENDING: AtomicBool = AtomicBool::new(false);
+
 #[tauri::command]
-pub fn update_ready(app: AppHandle, failed: Option<bool>) -> Option<String> {
+pub fn planet_tools_ready(app: AppHandle) {
+    if TOOLS_PENDING.swap(false, Ordering::AcqRel) {
+        crate::tool_startup::initialize(&app, true);
+    }
+}
+
+#[tauri::command]
+pub fn update_ready(
+    app: AppHandle,
+    failed: Option<bool>,
+    defer_tools: Option<bool>,
+) -> Option<String> {
     static STARTUP: std::sync::Once = std::sync::Once::new();
     let mut recovery = None;
     STARTUP.call_once(|| {
         let (ready, message) = install::ready(&app, failed.unwrap_or(false));
         recovery = message;
-        crate::tool_startup::initialize(&app, ready);
+        if ready && defer_tools.unwrap_or(false) {
+            TOOLS_PENDING.store(true, Ordering::Release);
+        } else {
+            crate::tool_startup::initialize(&app, ready);
+        }
     });
     recovery
 }

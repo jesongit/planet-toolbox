@@ -5,9 +5,11 @@ mod cooking;
 mod diagnostics;
 mod experience;
 mod game_focus;
+mod images;
 mod journal;
 mod market;
 mod nickname;
+mod planet_data;
 mod realtime;
 mod repeat;
 mod screenshot;
@@ -186,12 +188,12 @@ fn finish_exit(app: AppHandle) {
     }
 }
 
-fn request_exit(app: &AppHandle) {
+#[tauri::command]
+fn request_exit(app: AppHandle) {
     if update::busy() || QUIT_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
     // Allow queued record writes to finish, even when the panel is hidden.
-    let app = app.clone();
     let _ = app.emit("toolbox-before-exit", ());
     tauri::async_runtime::spawn_blocking(move || {
         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -206,7 +208,8 @@ fn main() {
         &context.config().identifier,
         &context.package_info().version.to_string(),
     );
-    tauri::Builder::default()
+    planet_data::init(&context.config().identifier);
+    images::register(tauri::Builder::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             activate(app)
         }))
@@ -215,11 +218,17 @@ fn main() {
             update::check_update,
             update::install_update,
             update::update_ready,
+            update::planet_tools_ready,
+            planet_data::planet_data,
+            planet_data::planet_accept,
+            images::planet_images,
+            images::planet_image_status,
             journal::read_record,
             journal::write_record,
             storage::storage_usage,
             storage::clear_disk_cache,
             toolbox_visible,
+            request_exit,
             finish_exit,
             open_website,
             hide_window,
@@ -332,7 +341,7 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => activate(app),
-                    "quit" => request_exit(app),
+                    "quit" => request_exit(app.clone()),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {

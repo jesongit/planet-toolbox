@@ -1,0 +1,244 @@
+use super::*;
+use std::{
+    fs,
+    io::{Read, Write},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
+
+pub(super) fn pin_root(dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(dir).map_err(|_| "无法创建游戏资料目录")?;
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .map_err(|_| "无法锁定资料目录")?;
+    let meta = handle.metadata().map_err(|_| "无法检查资料目录")?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("资料目录无效或为重解析点".into());
+    }
+    Ok(handle)
+}
+
+fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| "资料缓存不可读")?;
+    let meta = file.metadata().map_err(|_| "资料文件属性不可读")?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || meta.len() > max
+    {
+        return Err("资料缓存文件无效".into());
+    }
+    let mut buf = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "无法读取资料缓存")?;
+    if buf.len() as u64 > max {
+        return Err("资料缓存过大".into());
+    }
+    Ok(buf)
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("资料缓存路径无效")?)
+        .map_err(|_| "无法创建资料暂存文件")?;
+    file.write_all(bytes)
+        .and_then(|_| file.as_file().sync_all())
+        .map_err(|_| "无法写入游戏资料，请检查磁盘空间")?;
+    file.persist(path).map_err(|_| "无法切换资料文件")?;
+    Ok(())
+}
+
+// 最高已接受版本与上版一起原子切换。离线降级读取不修改此记录。
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct State {
+    current: Option<Stamp>,
+    previous: Option<Stamp>,
+}
+impl State {
+    pub(super) fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("active.json");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(_) => return Err("无法检查资料版本记录".into()),
+            Ok(_) => (),
+        }
+        let state: Self =
+            serde_json::from_slice(&read(&path, 4096)?).map_err(|_| "资料版本记录损坏")?;
+        let current = state.current.as_ref().ok_or("资料版本记录不完整")?;
+        if current.sequence == 0
+            || !valid_digest(&current.digest)
+            || state
+                .previous
+                .as_ref()
+                .is_some_and(|p| p.sequence >= current.sequence || !valid_digest(&p.digest))
+        {
+            return Err("资料版本记录异常".into());
+        }
+        Ok(state)
+    }
+    pub(super) fn allow(&self, stamp: &Stamp) -> Result<()> {
+        if let Some(active) = &self.current {
+            if stamp.sequence < active.sequence {
+                return Err("已拒绝旧版游戏资料".into());
+            }
+            if stamp.sequence == active.sequence && stamp.digest != active.digest {
+                return Err("同版本资料签名内容不同".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Stamp {
+    pub(super) fn path(&self, dir: &Path, suffix: &str) -> PathBuf {
+        dir.join(format!("data-{}-{}.{suffix}", self.sequence, self.digest))
+    }
+    fn stored(&self, dir: &Path, key: &str) -> Result<(Release, Value, Vec<u8>)> {
+        let (actual, release) = verify(&read(&self.path(dir, "json"), ENVELOPE_LIMIT)?, key)?;
+        if &actual != self {
+            return Err("本机资料签名与版本记录不匹配".into());
+        }
+        let (packages, asset) =
+            data_asset(&release, &read(&self.path(dir, "index"), INDEX_LIMIT)?)?;
+        let bytes = read(&self.path(dir, "zip"), asset.size)?;
+        check(&bytes, asset.size, &asset.sha256)?;
+        Ok((release, packages, bytes))
+    }
+    async fn asset(&self, dir: &Path, suffix: &str, asset: &Asset) -> Result<Vec<u8>> {
+        let path = self.path(dir, suffix);
+        if let Ok(bytes) = read(&path, asset.size) {
+            if check(&bytes, asset.size, &asset.sha256).is_ok() {
+                return Ok(bytes);
+            }
+        }
+        let bytes = fetch_asset(&asset.tag, &asset.name, asset.size, &asset.sha256).await?;
+        replace(&path, &bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl Session {
+    pub(super) fn offer(
+        &self,
+        stamp: Stamp,
+        packages: Value,
+        snapshot: Snapshot,
+    ) -> Result<Snapshot> {
+        let images = snapshot
+            .files
+            .get("assets/images.json")
+            .filter(|index| index["files"].is_object())
+            .ok_or("缺少图片索引")?
+            .clone();
+        let mut offered = self.offered.lock().map_err(|_| "无法保存已验证版本")?;
+        if offered
+            .get(&stamp.sequence)
+            .is_some_and(|s| s.stamp != stamp)
+        {
+            return Err("候选资料版本冲突".into());
+        }
+        offered.insert(
+            stamp.sequence,
+            Offered {
+                stamp,
+                images,
+                packages,
+            },
+        );
+        Ok(snapshot)
+    }
+    pub(super) fn offline(&self, dir: &Path, key: &str) -> Result<Option<Snapshot>> {
+        let state = State::load(dir)?;
+        for stamp in [state.current, state.previous].into_iter().flatten() {
+            let Ok((release, packages, bytes)) = stamp.stored(dir, key) else {
+                continue;
+            };
+            let Ok(data) = archive::decode(&bytes, &release) else {
+                continue;
+            };
+            return self.offer(stamp, packages, data).map(Some);
+        }
+        Ok(None)
+    }
+    pub(super) async fn refresh(&self, dir: &Path, key: &str) -> Result<Snapshot> {
+        let raw = download(
+            &format!("{RELEASES}/latest/download/planet-data.json"),
+            ENVELOPE_LIMIT,
+        )
+        .await?;
+        let raw = if State::load(dir)?.current.is_none() {
+            initial_version(raw, key).await?
+        } else {
+            raw
+        };
+        self.stage(dir, &raw, key).await
+    }
+    pub(super) async fn stage(&self, dir: &Path, raw: &[u8], key: &str) -> Result<Snapshot> {
+        let (stamp, release) = verify(raw, key)?;
+        State::load(dir)?.allow(&stamp)?;
+        let index = stamp.asset(dir, "index", &release.packages).await?;
+        let (packages, asset) = data_asset(&release, &index)?;
+        let bytes = stamp.asset(dir, "zip", &asset).await?;
+        let data = tauri::async_runtime::spawn_blocking(move || archive::decode(&bytes, &release))
+            .await
+            .map_err(|_| "无法解析资料压缩包")??;
+        let path = stamp.path(dir, "json");
+        if read(&path, ENVELOPE_LIMIT).as_deref() != Ok(raw) {
+            replace(&path, raw)?;
+        }
+        self.offer(stamp, packages, data)
+    }
+    pub(super) fn accept(&self, dir: &Path, sequence: u64, key: &str) -> Result<()> {
+        let stamp = self
+            .offered
+            .lock()
+            .map_err(|_| "读取候选版本失败")?
+            .get(&sequence)
+            .ok_or("资料版本未经验证")?
+            .stamp
+            .clone();
+        let mut state = State::load(dir)?;
+        // 激活前重新检查磁盘内容，防止候选在前端转换过程中损坏。
+        stamp.stored(dir, key)?;
+        if state.current.as_ref() == Some(&stamp) {
+            return Ok(());
+        }
+        if state.previous.as_ref() == Some(&stamp)
+            && state
+                .current
+                .as_ref()
+                .is_some_and(|s| s.stored(dir, key).is_err())
+        {
+            return Ok(());
+        }
+        state.allow(&stamp)?;
+        let mut expired = None;
+        if let Some(active) = state.current.replace(stamp) {
+            if active.stored(dir, key).is_ok() {
+                expired = state.previous.replace(active);
+            } else {
+                expired = Some(active);
+            }
+        }
+        replace(
+            &dir.join("active.json"),
+            &serde_json::to_vec(&state).map_err(|_| "写入资料状态失败")?,
+        )?;
+        if let Some(old) = expired {
+            for suffix in ["zip", "index", "json"] {
+                let _ = fs::remove_file(old.path(dir, suffix));
+            }
+        }
+        Ok(())
+    }
+}
