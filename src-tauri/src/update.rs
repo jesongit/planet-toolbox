@@ -29,6 +29,8 @@ const KEY: &str = include_str!("../tests/update.pub");
 #[cfg(not(feature = "update-test"))]
 const KEY: &str = include_str!("../update.pub");
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+// A background prune must never hold the OS update lock during worker handoff.
+static MAINTENANCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn busy() -> bool {
     INSTALLING.load(Ordering::Acquire)
@@ -345,6 +347,7 @@ pub async fn install_update(app: AppHandle, version: String) -> Result<()> {
     if INSTALLING.swap(true, Ordering::AcqRel) {
         return Err("正在安装更新".into());
     }
+    let _maintenance = MAINTENANCE.lock().await;
     let result = prepare(&app, &version).await;
     if result.is_err() {
         INSTALLING.store(false, Ordering::Release);
@@ -355,10 +358,21 @@ pub async fn install_update(app: AppHandle, version: String) -> Result<()> {
 // 资料首次下载可能耗时较长。外壳可先确认升级，但在手账和监听器就绪前不能恢复工具。
 static TOOLS_PENDING: AtomicBool = AtomicBool::new(false);
 
+fn cleanup_allowed(ready: bool, settings_ok: bool, allow_cleanup: Option<bool>) -> bool {
+    ready && settings_ok && allow_cleanup == Some(true)
+}
+
+fn finish_startup(app: &AppHandle, ready: bool, allow_cleanup: Option<bool>) {
+    let settings_ok = crate::tool_startup::initialize(app, ready);
+    if cleanup_allowed(ready, settings_ok, allow_cleanup) {
+        install::frontend_confirmed(&app.config().identifier, &app.package_info().version);
+    }
+}
+
 #[tauri::command]
-pub fn planet_tools_ready(app: AppHandle) {
+pub fn planet_tools_ready(app: AppHandle, allow_cleanup: Option<bool>) {
     if TOOLS_PENDING.swap(false, Ordering::AcqRel) {
-        crate::tool_startup::initialize(&app, true);
+        finish_startup(&app, true, allow_cleanup);
     }
 }
 
@@ -367,6 +381,7 @@ pub fn update_ready(
     app: AppHandle,
     failed: Option<bool>,
     defer_tools: Option<bool>,
+    allow_cleanup: Option<bool>,
 ) -> Option<String> {
     static STARTUP: std::sync::Once = std::sync::Once::new();
     let mut recovery = None;
@@ -376,7 +391,7 @@ pub fn update_ready(
         if ready && defer_tools.unwrap_or(false) {
             TOOLS_PENDING.store(true, Ordering::Release);
         } else {
-            crate::tool_startup::initialize(&app, ready);
+            finish_startup(&app, ready, allow_cleanup);
         }
     });
     recovery

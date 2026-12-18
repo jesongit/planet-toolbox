@@ -148,19 +148,42 @@ async function checkLocalRecords() {
 
 // 挂载失败和异步读回共享一次性确认，失败后不得再发送成功信号。
 let confirmed = false, deferredTools = false
+// 设置读取异常只禁止清理，不能让正常的程序升级回滚或停用辅助。
+let keepBackups = false
+export function preserveBackups() { keepBackups = true }
+
+// 只在启动握手前等待已发出的读取。超时后固定保留备份，迟到的成功结果不再授权。
+export async function waitForSettings(reads: Promise<boolean>[], timeout = 500): Promise<boolean> {
+  if (!reads.length) return false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      Promise.all(reads).then(results => results.every(Boolean)),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeout) }),
+    ])
+  } catch { return false }
+  finally { clearTimeout(timer) }
+}
+
 export async function confirmDataShell() {
   if (!confirmed) await confirmStartup(checkLocalRecords(), undefined, true)
 }
-export async function confirmStartup(ready: Promise<boolean>, disposed: () => boolean = () => false, deferTools = false) {
+export async function confirmStartup(ready: Promise<boolean>, disposed: () => boolean = () => false, deferTools = false,
+  settingsReady?: () => boolean) {
   const ok = await ready.catch(() => false)
   await nextTick()
   if (disposed()) return
+  function cleanupOptions() {
+    try {
+      if (!keepBackups && !state.recovery && settingsReady?.() === true) return { allowCleanup: true }
+    } catch { preserveBackups() }
+  }
   if (confirmed) {
     // 资料页已签收升级。App 完成手账解析、挂载识别监听器后才允许恢复辅助。
     if (!deferredTools || deferTools) return
     deferredTools = false
     try {
-      if (ok) await invoke('planet_tools_ready')
+      if (ok) await invoke('planet_tools_ready', cleanupOptions())
       else state.recovery ||= '本机记录未能正常读取，辅助功能未恢复'
     } catch { state.recovery ||= '无法恢复辅助功能，请重新打开工具箱' }
     finally { state.startupFinished = true }
@@ -168,7 +191,7 @@ export async function confirmStartup(ready: Promise<boolean>, disposed: () => bo
   }
   confirmed = true
   try {
-    const options = !ok ? { failed: true } : deferTools ? { deferTools: true } : undefined
+    const options = !ok ? { failed: true } : deferTools ? { deferTools: true } : cleanupOptions()
     state.recovery = await invoke<string | null>('update_ready', options) || ''
     deferredTools = ok && deferTools
     if (!ok && !state.recovery) state.recovery = '本机记录未能正常读取，启动验证未通过'
@@ -176,7 +199,7 @@ export async function confirmStartup(ready: Promise<boolean>, disposed: () => bo
   finally { state.startupFinished = !deferredTools }
 }
 
-export function useUpdates(native: boolean, ready: Promise<boolean>, visible: Ref<boolean>) {
+export function useUpdates(native: boolean, ready: Promise<boolean>, visible: Ref<boolean>, settingsReady?: () => boolean) {
   if (!native) return
   let repeat: number, disposed = false, started = false
   function background(prompt: boolean) {
@@ -191,11 +214,14 @@ export function useUpdates(native: boolean, ready: Promise<boolean>, visible: Re
     await nextTick()
     if (disposed) return
     try {
-      state.automatic = localStorage.getItem(preference) !== 'false'
+      const automatic = localStorage.getItem(preference)
+      if (automatic !== null && automatic !== 'true' && automatic !== 'false') preserveBackups()
+      state.automatic = automatic !== 'false'
       const skipped = localStorage.getItem(skipKey)
       if (skipped && parts(skipped)) state.skipped = skipped
-    } catch { /* 存储不可用时保留默认设置 */ }
-    await confirmStartup(ready, () => disposed)
+      else if (skipped !== null) preserveBackups()
+    } catch { preserveBackups() }
+    await confirmStartup(ready, () => disposed, false, settingsReady)
     if (disposed) return
     started = true
     background(true)

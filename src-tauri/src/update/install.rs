@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
@@ -31,6 +31,37 @@ const RUNNER: &str = "planet-update-worker.exe";
 const OK: &str = "planet-ready:";
 static WAITING: AtomicBool = AtomicBool::new(false);
 static ROLLED_BACK: AtomicBool = AtomicBool::new(false);
+
+// Neither the shell handshake nor the worker exiting alone authorizes deletion.
+// A restored launch never publishes WORKER_DONE, even if the UI loads correctly.
+const WORKER_DONE: u8 = 1;
+const FRONTEND_DONE: u8 = 2;
+static CLEANUP: AtomicU8 = AtomicU8::new(0);
+static CONFIRMED_VERSION: std::sync::OnceLock<semver::Version> = std::sync::OnceLock::new();
+
+fn second_confirmation(state: &AtomicU8, event: u8) -> bool {
+    let previous = state.fetch_or(event, Ordering::AcqRel);
+    previous & event == 0 && (previous | event) == (WORKER_DONE | FRONTEND_DONE)
+}
+
+fn confirm_cleanup(id: &str, event: u8) {
+    #[cfg(windows)]
+    if second_confirmation(&CLEANUP, event) {
+        let id = id.to_owned();
+        let _ = thread::Builder::new()
+            .name("update-cleanup".into())
+            .spawn(move || {
+                if let Some(current) = CONFIRMED_VERSION.get() {
+                    prune_verified(&id, current);
+                }
+            });
+    }
+}
+
+pub(super) fn frontend_confirmed(id: &str, current: &semver::Version) {
+    let _ = CONFIRMED_VERSION.set(current.clone());
+    confirm_cleanup(id, FRONTEND_DONE);
+}
 
 fn invalid(message: impl ToString) -> io::Error {
     io::Error::other(message.to_string())
@@ -207,17 +238,6 @@ fn signal(value: &str) -> io::Result<()> {
 
 pub fn ready(app: &tauri::AppHandle, failed: bool) -> (bool, Option<String>) {
     if !WAITING.swap(false, Ordering::AcqRel) {
-        #[cfg(windows)]
-        if !failed {
-            // Retry interrupted cleanups, including successful snapshots left
-            // by older releases. Never block frontend startup on hashing.
-            let id = app.config().identifier.clone();
-            let _ = thread::Builder::new()
-                .name("update-cleanup".into())
-                .spawn(move || {
-                    prune_verified(&id);
-                });
-        }
         return (!failed, None);
     }
     let restored = ROLLED_BACK.swap(false, Ordering::AcqRel);
@@ -486,7 +506,13 @@ fn run_transaction(
 }
 
 #[cfg(windows)]
-fn prune_verified(id: &str) {
+fn prune_verified(id: &str, current: &semver::Version) {
+    let Ok(_maintenance) = super::MAINTENANCE.try_lock() else {
+        return;
+    };
+    if super::busy() {
+        return;
+    }
     let Some(local) = dirs::data_local_dir() else {
         return;
     };
@@ -500,8 +526,17 @@ fn prune_verified(id: &str) {
     if recovery::check_pending(id).is_err() {
         return;
     }
-    if let Err(e) = os::current_image().and_then(|target| retention::prune(id, &base, &target)) {
+    let Ok(target) = os::current_image() else {
+        return;
+    };
+    if let Err(e) = retention::prune(id, &base, &target) {
         eprintln!("更新备份清理未完成 {e}");
+        return;
+    }
+    if !super::busy() && recovery::check_pending(id).is_ok() {
+        if let Err(e) = retention::prune_legacy(id, &base, &target, current) {
+            eprintln!("历史更新备份清理未完成 {e}");
+        }
     }
 }
 
@@ -532,14 +567,14 @@ fn clean_worker(parent: os::Parent, id: &str, restored: bool) -> io::Result<()> 
     valid_item(&reference)?;
     let hash = digest(&mut exclusive(&reference)?)?.finalize();
     parent.wait(120_000)?;
-    if !restored {
-        prune_verified(id);
-    }
     let stage = os::stage(&parent.exe)?;
     valid_item(&parent.exe)?;
     if digest(&mut exclusive(&parent.exe)?)?.finalize() == hash {
         retry(|| fs::remove_file(&parent.exe))?;
         fs::remove_dir(stage)?;
+        if !restored && parent.succeeded()? {
+            confirm_cleanup(id, WORKER_DONE);
+        }
     }
     Ok(())
 }
@@ -586,6 +621,8 @@ pub fn startup(id: &str, current: &str) -> bool {
             recovery::report(&format!("无法确认更新恢复状态。{e}"));
             process::exit(1);
         }
+        // Normal launch: no worker exists. Still wait for the full application.
+        confirm_cleanup(id, WORKER_DONE);
         false
     }
 }
@@ -602,6 +639,28 @@ pub fn handoff(_: TempDir) -> super::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_requires_both_confirmations_in_either_order_exactly_once() {
+        for (first, last) in [(FRONTEND_DONE, WORKER_DONE), (WORKER_DONE, FRONTEND_DONE)] {
+            let state = AtomicU8::new(0);
+            assert!(!second_confirmation(&state, first));
+            assert!(!second_confirmation(&state, first));
+            assert!(second_confirmation(&state, last));
+            assert!(!second_confirmation(&state, last));
+            assert!(!second_confirmation(&state, first));
+        }
+    }
+
+    #[test]
+    fn concurrent_confirmations_start_only_one_cleanup() {
+        let state = AtomicU8::new(0);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| second_confirmation(&state, WORKER_DONE));
+            let ui = scope.spawn(|| second_confirmation(&state, FRONTEND_DONE));
+            assert_ne!(worker.join().unwrap(), ui.join().unwrap());
+        });
+    }
     #[cfg(windows)]
     #[test]
     fn worker_pipe_is_bound_to_its_parent() {
@@ -613,6 +672,7 @@ mod tests {
                 env::current_exe().unwrap().canonicalize().unwrap()
             );
             assert!(parent.wait(0).is_err());
+            assert!(!parent.succeeded().unwrap());
             assert!(os::stage(&parent.exe).is_err());
             assert!(os::Lock::acquire(&format!("test-{pid}")).is_err());
             let mut handoff = [0; 14];

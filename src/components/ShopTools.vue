@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { preserveBackups } from '../updates'
 const choices = [['meat', '肉'], ['egg', '蛋'], ['milk', '奶']] as const
 type Config = Record<typeof choices[number][0], boolean> & { count: number }
 type Status = { ready: boolean; running: boolean; config: Config; message: string }
@@ -49,7 +50,7 @@ onMounted(async () => {
     if (!Number.isInteger(next.count) || next.count < 0 || next.count > 999999 ||
         choices.some(([k]) => typeof next[k] !== 'boolean')) throw Error()
     await configure(next)
-  } catch { warning.value = '无法恢复自动购买，请重新设置后再开始' }
+  } catch { preserveBackups(); warning.value = '无法恢复自动购买，请重新设置后再开始' }
 })
 onUnmounted(() => { disposed = true; stop?.() })
 </script>

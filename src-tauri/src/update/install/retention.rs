@@ -1,5 +1,18 @@
-//! Only verified successful snapshots carrying a matching application, folder and
-//! content fingerprint are eligible. Legacy and failed backups stay untouched.
+//! Receipt-based cleanup and pre-receipt 1.0.0 cleanup have separate entry points.
+//! A present receipt (even a damaged one) is never eligible for the legacy path.
+#[cfg(windows)]
+mod legacy;
+
+#[cfg(windows)]
+pub(super) fn prune_legacy(
+    id: &str,
+    base: &Path,
+    target: &Path,
+    current: &semver::Version,
+) -> io::Result<()> {
+    legacy::prune(id, base, target, current)
+}
+
 use super::{exclusive, invalid, valid_item, Snapshot};
 use sha2::{Digest, Sha256};
 use std::{

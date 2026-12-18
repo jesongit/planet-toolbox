@@ -2,6 +2,15 @@ use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 
+#[test]
+fn missing_or_failed_frontend_and_settings_checks_keep_backups() {
+    assert!(!cleanup_allowed(true, true, None));
+    assert!(!cleanup_allowed(true, true, Some(false)));
+    assert!(!cleanup_allowed(false, true, Some(true)));
+    assert!(!cleanup_allowed(true, false, Some(true)));
+    assert!(cleanup_allowed(true, true, Some(true)));
+}
+
 fn sample() -> serde_json::Value {
     json!({"version":"1.2.0", "url":format!("{RELEASES}v1.2.0/toolbox.exe"), "sha256":format!("{:x}",Sha256::digest(b"data")), "size":4})
 }

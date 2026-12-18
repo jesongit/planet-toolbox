@@ -46,12 +46,14 @@ fn preferences(
     (status, settings)
 }
 
-pub(crate) fn initialize(app: &AppHandle, ready: bool) {
+// A missing settings file is a valid first launch, a failed read must retain backups.
+pub(crate) fn initialize(app: &AppHandle, ready: bool) -> bool {
     let (status, settings) = preferences(ready, || tool_settings::load(app));
     app.state::<cooking::Control>()
         .restore(status.clone(), settings.map(|s| s.cooking));
     app.state::<Arc<experience::Control>>()
         .restore(status, settings.map(|s| s.experience));
+    settings.is_some()
 }
 
 #[cfg(test)]

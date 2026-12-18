@@ -17,9 +17,9 @@ import Tools from './components/Tools.vue'
 import Daily from './components/Daily.vue'
 import StartupNotice from './components/StartupNotice.vue'
 import UpdateNotice from './components/UpdateNotice.vue'
-import { available, update, useUpdates } from './updates'
+import { available, preserveBackups, update, useUpdates, waitForSettings } from './updates'
 import { checkPlanetData } from './planet-update'
-import { parsePreferences, preferencesKey } from './preferences'
+import { parsePreferences, preferencesKey, savedSettingsValid } from './preferences'
 import PinButton from './components/PinButton.vue'
 import ItemIcon from './components/ItemIcon.vue'
 import MarkButtons from './components/MarkButtons.vue'
@@ -34,9 +34,11 @@ const Settings = defineAsyncComponent(() => import('./components/Settings.vue'))
 const RecipeSlots = defineAsyncComponent(() => import('./components/RecipeSlots.vue'))
 const Offers = defineAsyncComponent(() => import('./components/Offers.vue'))
 
+// 子组件挂载时可能会写入默认值，先检查保存的原始设置。
+const settingsValid = isTauri() && savedSettingsValid()
 const themeKey = 'xingjian.toolbox.theme'
 const night = ref(false)
-try { night.value = localStorage.getItem(themeKey) === 'night' } catch { /* 默认使用网站日间主题 */ }
+try { night.value = localStorage.getItem(themeKey) === 'night' } catch { preserveBackups() }
 watch(night, enabled => {
   document.documentElement.dataset.theme = enabled ? 'night' : 'day'
 }, { immediate: true })
@@ -50,7 +52,7 @@ const opacity = ref(78)
 try {
   const saved = Number(localStorage.getItem(opacityKey))
   if (saved >= 30 && saved <= 100) opacity.value = saved
-} catch { /* 使用默认不透明度 */ }
+} catch { preserveBackups() }
 function saveOpacity() {
   try { localStorage.setItem(opacityKey, String(opacity.value)) }
   catch { notify('本次背景调整仅在当前窗口生效') }
@@ -69,7 +71,8 @@ function showToast(text: string) {
 }
 const notify = createNotice(native ? invoke : undefined, showToast)
 const prefs = ref(parsePreferences(null))
-try { prefs.value = parsePreferences(localStorage.getItem(preferencesKey)) } catch { notify('无法读取偏好，已使用默认设置') }
+try { prefs.value = parsePreferences(localStorage.getItem(preferencesKey)) }
+catch { preserveBackups(); notify('无法读取偏好，已使用默认设置') }
 watch(prefs, value => {
   try { localStorage.setItem(preferencesKey, JSON.stringify(value)) }
   catch { notify('偏好仅在本次运行生效') }
@@ -151,8 +154,9 @@ async function syncGdi(enabled?: boolean) {
     gdi.value = enabled === undefined
       ? await invoke<GdiPolicy>('gdi_status')
       : await invoke<GdiPolicy>('gdi_set', { enabled })
-    if (!gdi.value.readable) notify('无法读取 GDI 备用设置，已保留原文件')
+    if (!gdi.value.readable) { preserveBackups(); notify('无法读取 GDI 备用设置，已保留原文件') }
   } catch (error) {
+    preserveBackups()
     notify(typeof error === 'string' ? error : '无法同步 GDI 备用设置，请重试')
   } finally { gdiBusy.value = false }
 }
@@ -305,6 +309,8 @@ async function beforeExit() {
 }
 const unlisten: (() => void)[] = []
 let unlockListeners: Promise<unknown> | undefined
+let settingsRead = false
+const settingReads: Promise<boolean>[] = []
 let planetTimer: number | undefined
 onMounted(() => {
   focusSearch()
@@ -312,14 +318,16 @@ onMounted(() => {
   if (!native) return
   planetTimer = window.setInterval(() => void checkPlanetData(), 6 * 60 * 60 * 1000)
   try { islandEnabled.value = localStorage.getItem(islandKey) !== 'false' }
-  catch { notify('无法读取顶部悬浮窗偏好，已使用默认设置') }
+  catch { preserveBackups(); notify('无法读取顶部悬浮窗偏好，已使用默认设置') }
   void syncIsland()
-  void syncGdi()
-  invoke<boolean>('is_pinned').then(async value => {
+  settingReads.push(syncGdi().then(() => gdi.value.readable))
+  const pinRead = invoke<boolean>('is_pinned').then(value => {
     pinned.value = value
     const saved = localStorage.getItem('xingjian.toolbox.pinned')
-    if ((saved === 'true' || saved === 'false') && value !== (saved === 'true')) await pin()
+    return (saved === 'true' || saved === 'false') && value !== (saved === 'true')
   })
+  settingReads.push(pinRead.then(() => true, () => false))
+  pinRead.then(change => change ? pin() : undefined)
     .catch(() => notify('无法读取置顶状态'))
     .finally(() => { busy.value = false })
   invoke<boolean>('hotkey_ready').then(ready => { hotkey.value = ready }).catch(() => { hotkey.value = false })
@@ -351,9 +359,12 @@ onMounted(() => {
     .catch(() => { screenshotReady.value = false })
 })
 useUpdates(native, ready.then(async ok => {
-  if (ok) await unlockListeners
+  if (ok) {
+    await unlockListeners
+    if (settingsValid) settingsRead = await waitForSettings(settingReads)
+  }
   return ok
-}), windowVisible)
+}), windowVisible, () => settingsRead)
 if (native) watch(() => update.startupFinished, started => {
   if (!started || update.recovery) return
   window.requestIdleCallback(() => {

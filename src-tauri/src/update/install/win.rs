@@ -20,8 +20,9 @@ use windows_sys::Win32::{
             TH32CS_SNAPPROCESS,
         },
         Threading::{
-            CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW,
-            WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
+            QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
         },
     },
 };
@@ -114,6 +115,14 @@ impl Parent {
         } else {
             Err(invalid("父进程未退出，已取消替换"))
         }
+    }
+    pub(super) fn succeeded(&self) -> io::Result<bool> {
+        let mut code = 0;
+        // SAFETY: the original process handle remains pinned after wait().
+        if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(code == 0)
     }
 }
 

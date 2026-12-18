@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { version } from '../../package.json'
+import { preserveBackups } from '../updates'
 import changelog from '../../CHANGELOG.md?raw'
 import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning, seenVersionKey, startupNotice } from '../startup'
 
@@ -14,7 +15,7 @@ const groups = [
 const notes = changelog.split(/\r?\n## /)[0].split(/\r?\n/).slice(1).map(line => line.replace(/^- /, '').trim()).filter(Boolean)
 onMounted(() => {
   let previous: string | null
-  try { previous = localStorage.getItem(seenVersionKey) } catch { return }
+  try { previous = localStorage.getItem(seenVersionKey) } catch { preserveBackups(); return }
   const notice = startupNotice(previous, version)
   if (!notice) return
   welcome.value = notice === 'welcome'
