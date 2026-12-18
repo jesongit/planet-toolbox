@@ -483,7 +483,7 @@ impl Session {
         }
     }
     // The session progresses exactly once for a first click. Only a successfully
-    // sent action can authorize a repeat, and only while every fresh frame agrees.
+    // sent action can authorize a repeat. A gap always breaks frame confirmation.
     fn sent(&mut self, now: Instant) {
         // Re-arm from the actual send time. Keep the original target and
         // step deadline so retries cannot drift or prolong a stuck step.
@@ -515,8 +515,13 @@ impl Session {
         self.skip_token = token;
     }
     fn interrupt(&mut self) {
-        self.ingredients.interrupt();
         self.skip_retry = None;
+        self.capture_gap();
+    }
+    // A missing observation cannot confirm a click. Keep only the fixed target
+    // and cooldown from a successful skip; require two new matching frames.
+    fn capture_gap(&mut self) {
+        self.ingredients.interrupt();
         self.previous = Signal::Wait;
         self.repeating = None;
     }
@@ -543,7 +548,11 @@ impl Session {
         if let Action::Click(x, y) = action {
             if !click(x, y)? {
                 (self.stage, self.done, self.confirmed, self.deadline) = before;
-                self.skip_retry = None;
+                // A manual drag can veto a retry. Do not move the cursor again
+                // immediately or turn a deferred first click into a sent one.
+                if let Some((_, due)) = &mut self.skip_retry {
+                    *due = now + timing::SKIP_RETRY;
+                }
                 self.previous = Signal::Wait;
                 return Ok(Action::Wait);
             }
@@ -558,12 +567,13 @@ impl Session {
             self.interrupt();
             return Ok(Action::Wait);
         }
-        // A single unrecognized frame discards confirmation, not the retry
-        // budget. Conflicts, longer absences and displaced targets disarm it.
-        if self.skip_retry.is_some_and(|(anchor, _)| {
-            !Self::same_target(anchor, signal)
-                && !(signal == Signal::Wait && Self::same_target(anchor, self.previous))
-        }) {
+        // Wait resets consecutive evidence below, but says nothing about a
+        // transition. Any different recognized target revokes the old retry.
+        if signal != Signal::Wait
+            && self
+                .skip_retry
+                .is_some_and(|(anchor, _)| !Self::same_target(anchor, signal))
+        {
             self.skip_retry = None;
         }
         let stable = self.previous == signal
@@ -949,12 +959,132 @@ mod tests {
             assert_eq!(s.step(&frame, START), Ok(Action::Complete));
             assert_eq!(s.session.done, 1);
         }
-        for signal in [Wait, Skip(1221, 49)] {
+        for signal in [Skip(1221, 49), REWARD] {
             let mut s = burst(&frame, SKIP);
-            for v in [signal, signal, SKIP, SKIP, SKIP] {
+            for v in [signal, Wait, SKIP, SKIP, SKIP] {
                 assert_eq!(s.at(&frame, v, s.ms + 650), Ok(Action::Wait));
             }
         }
+    }
+    #[test]
+    fn skip_and_feast_recover_after_waits_or_capture_gaps_only_with_two_fresh_frames() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for (signal, target) in [
+            (SKIP, Action::Click(1218, 49)),
+            (Feast, Action::Click(600, 660)),
+        ] {
+            let mut s = burst(&frame, START);
+            assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, signal).unwrap(), target);
+            let first = s.ms;
+            let deadline = s.session.deadline;
+            for delay in [80, 160, 240, 320] {
+                assert_eq!(s.at(&frame, Wait, first + delay), Ok(Action::Wait));
+            }
+            assert_eq!(s.at(&frame, signal, first + 520), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, signal, first + 599), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, signal, first + 600).unwrap(), target);
+            s.session.capture_gap();
+            s.session.capture_gap();
+            assert_eq!(s.at(&frame, signal, first + 1300), Ok(Action::Wait));
+            s.session.capture_gap();
+            assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, signal).unwrap(), target);
+            for delay in [2000, 2650, 3300] {
+                assert_eq!(s.at(&frame, Wait, first + delay), Ok(Action::Wait));
+            }
+            assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+            assert_eq!(s.step(&frame, signal).unwrap(), target);
+            assert_eq!(s.session.deadline, deadline);
+            assert_eq!(s.session.done, 0);
+            assert_eq!(s.at(&frame, Wait, first + 44800), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, signal, first + 44920), Ok(Action::Wait));
+            assert!(s
+                .at(&frame, signal, first + 45000)
+                .unwrap_err()
+                .contains("超时"));
+        }
+    }
+    #[test]
+    fn deferred_skip_retry_waits_again_and_does_not_follow_a_new_target() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for (signal, moved) in [(SKIP, Skip(1221, 49)), (Feast, SKIP)] {
+            let mut s = burst(&frame, START);
+            assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+            let target = s.step(&frame, signal).unwrap();
+            assert!(matches!(target, Action::Click(..)));
+            let deadline = s.session.deadline;
+            let denied = s.ms + 600;
+            assert_eq!(
+                s.session.try_step(
+                    &frame,
+                    signal,
+                    s.start + Duration::from_millis(denied),
+                    |_, _| Ok(false)
+                ),
+                Ok(Action::Wait)
+            );
+            assert_eq!(s.session.previous, Wait);
+            assert_eq!(s.at(&frame, signal, denied + 500), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, signal, denied + 599), Ok(Action::Wait));
+            assert_eq!(s.at(&frame, signal, denied + 600).unwrap(), target);
+            for v in [Wait, Wait, moved, Wait, signal, signal, signal] {
+                assert_eq!(s.at(&frame, v, s.ms + 650), Ok(Action::Wait));
+            }
+            assert_eq!(s.session.deadline, deadline);
+            assert_eq!(s.session.done, 0);
+        }
+    }
+    #[test]
+    fn lost_frames_do_not_rearm_skip_after_revocation() {
+        let frame = vec![0; 1280 * 720 * 4];
+        for signal in [SKIP, Feast] {
+            for toggle in [false, true] {
+                let mut s = burst(&frame, START);
+                assert_eq!(s.step(&frame, signal), Ok(Action::Wait));
+                assert!(matches!(s.step(&frame, signal), Ok(Action::Click(..))));
+                s.session.capture_gap();
+                if toggle {
+                    s.session.set_skip(Some(2));
+                } else {
+                    s.session.interrupt();
+                }
+                s.session.capture_gap();
+                for v in [Wait, Wait, signal, signal, signal] {
+                    assert_eq!(s.at(&frame, v, s.ms + 650), Ok(Action::Wait));
+                }
+                assert!(s.step(&frame, Conflict).is_err());
+            }
+        }
+    }
+    #[test]
+    #[ignore = "local only: one normalized 1280x720 BGRA feast frame on stdin"]
+    fn replay_feast_retry_stdin() {
+        use std::io::Read;
+        let mut frame = vec![0; 1280 * 720 * 4];
+        std::io::stdin().lock().read_exact(&mut frame).unwrap();
+        let mut s = burst(&frame, SKIP);
+        let feast = || {
+            let signal = vision::detect(&frame);
+            assert_eq!(signal, Feast);
+            signal
+        };
+        assert_eq!(s.step(&frame, feast()), Ok(Action::Wait));
+        assert_eq!(s.step(&frame, feast()), Ok(Action::Click(600, 660)));
+        let deadline = s.session.deadline;
+        let first = s.ms;
+        for _ in 0..4 {
+            s.session.capture_gap();
+            assert_eq!(s.step(&frame, Wait), Ok(Action::Wait));
+        }
+        assert_eq!(s.at(&frame, feast(), first + 700), Ok(Action::Wait));
+        assert_eq!(s.step(&frame, feast()), Ok(Action::Click(600, 660)));
+        assert_eq!(s.session.deadline, deadline);
+        assert_eq!(s.step(&frame, REWARD), Ok(Action::Wait));
+        assert_eq!(s.step(&frame, REWARD), Ok(Action::Click(640, 680)));
+        assert_eq!(s.step(&frame, START), Ok(Action::Wait));
+        assert_eq!(s.step(&frame, START), Ok(Action::Complete));
+        assert_eq!(s.session.done, 1);
     }
     #[test]
     fn cadence_never_extends_the_step_deadline_or_advances_a_round() {

@@ -463,13 +463,13 @@ impl Game {
             let arrived = Instant::now();
             deadline_check(arrived, deadline)?;
             let Some(frame) = frame else {
-                session.interrupt();
+                session.capture_gap();
                 thread::sleep(POLL);
                 continue;
             };
             let previous = schedule.after;
             if !schedule.accept(frame.seq, frame.captured, arrived) {
-                session.interrupt();
+                session.capture_gap();
                 thread::sleep(POLL);
                 continue;
             }
@@ -477,14 +477,14 @@ impl Game {
                 return Err("采集画面不完整");
             }
             if frame.captured.duration_since(previous) > MAX_AGE {
-                session.interrupt();
+                session.capture_gap();
             }
             if black(&frame.bgra) {
                 let first = *black_since.get_or_insert(frame.captured);
                 if frame.captured.duration_since(first) >= cook::BLACK_TIMEOUT {
                     return Err("持续采集到黑屏，已停止烹饪");
                 }
-                session.interrupt();
+                session.capture_gap();
                 schedule.advance(&session, started, Instant::now());
                 continue;
             }
