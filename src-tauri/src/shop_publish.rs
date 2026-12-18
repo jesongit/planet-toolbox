@@ -71,6 +71,7 @@ pub async fn publish_shop(
     }
     let body = payload(profile, &ids)?;
     let client = Client::builder()
+        .user_agent(crate::market::MARKET_AGENT)
         .redirect(Policy::none())
         .timeout(Duration::from_secs(10))
         .build()

@@ -46,8 +46,13 @@ function setup(t, at = noon) {
   return view
 }
 
-test('只允许三个固定公开 GET，手动刷新仅菜市绕过 KV，不跟随重定向', () => {
+test('只允许三个固定公开 GET，手动刷新仅菜市带 fresh，不跟随重定向，读写都带版本', () => {
   const rust = readFileSync(new URL('../src-tauri/src/market.rs', import.meta.url), 'utf8')
+  const publish = readFileSync(new URL('../src-tauri/src/shop_publish.rs', import.meta.url), 'utf8')
+  assert.match(rust, /concat!\("planet-toolbox\/", env!\("CARGO_PKG_VERSION"\)\)/)
+  assert.match(rust, /\.user_agent\(MARKET_AGENT\)/)
+  assert.match(publish, /\.user_agent\(crate::market::MARKET_AGENT\)/)
+  assert.match(rust, /RETRY_AFTER/)
   const base = 'https://xbgd.pid.im/api/market/'
   assert.deepEqual(rust.match(/https?:[^"\s]+/g), ['crops?fresh=1', ...sections].map(s => base + s))
   assert.match(rust, /\.redirect\(Policy::none\(\)\)/)
@@ -89,11 +94,14 @@ test('首轮三个请求，手动刷新去重，缓存立即展示且不持久�
   market.stop()
   view.read = () => { throw Error() }
   view.start()
-  assert.equal(view.busy, true)
+  assert.equal(view.busy, false)
+  assert.equal(view.calls.length, 6)
   assert.equal(view.rows.length, 3)
   assert.ok(view.rows.every(r => !r.copy && !r.extra && !r.nick && !r.uid))
   assert.deepEqual(view.rows.map(r => r.quotePrice), ['12', '10–12', '88'])
+  t.mock.timers.tick(300000)
   await settle()
+  assert.deepEqual(view.calls.slice(6), [['crops', false], ['consignments', false]])
   assert.match(view.status, /失败.*保留当期/)
   assert.equal(view.busy, false)
 })
@@ -137,10 +145,11 @@ test('即使首轮未返回或刷新间隔为 15 分钟也立即换期，忽略�
 test('定时刷新独立降级，超时忽略迟到响应，卸载后不再更新', async t => {
   const view = setup(t)
   const market = view.start()
+  market.setMinutes(10)
   await settle()
   const delayed = Promise.withResolvers()
   view.read = s => s === 'shop' ? delayed.promise : s === 'crops' ? { ...data(s), posts: [] } : null
-  t.mock.timers.tick(300000)
+  t.mock.timers.tick(600000)
   await settle()
   assert.equal(view.calls.length, 6)
   assert.equal(view.busy, true)
@@ -159,6 +168,61 @@ test('定时刷新独立降级，超时忽略迟到响应，卸载后不再更�
   await settle()
   assert.equal(view.rows.length, 2)
   assert.equal(view.calls.length, 9)
+})
+
+test('手动刷新完成后五秒内重复点击不重发', async t => {
+  const view = setup(t)
+  const market = view.start()
+  await settle()
+  market.refresh()
+  await settle()
+  t.mock.timers.tick(4999)
+  market.refresh()
+  await settle()
+  assert.equal(view.calls.length, 6)
+  t.mock.timers.tick(1)
+  market.refresh()
+  await settle()
+  assert.equal(view.calls.length, 9)
+})
+
+test('429 按频道遵守 Retry-After 秒数和日期，不被切换设置、换期或手动刷新绕过', async t => {
+  const view = setup(t, noon - 1000)
+  view.read = s => {
+    if (s === 'shop') return data(s)
+    throw { status: 429, retryAfter: s === 'crops' ? '900' : new Date(Date.now() + 1200000).toUTCString() }
+  }
+  const market = view.start()
+  await settle()
+  assert.match(view.status, /菜市、寄售限流/)
+  t.mock.timers.tick(1000)
+  market.setMinutes(10)
+  market.setMinutes(5)
+  market.refresh()
+  await settle()
+  assert.deepEqual(view.calls.slice(3), [['shop', true]])
+  view.read = s => data(s)
+  t.mock.timers.tick(899000)
+  await settle()
+  assert.deepEqual(view.calls.slice(4), [['crops', true], ['shop', false]])
+  t.mock.timers.tick(300000)
+  await settle()
+  assert.deepEqual(view.calls.slice(6), [['crops', false], ['consignments', false]])
+  assert.doesNotMatch(view.status, /限流/)
+})
+
+test('连续 429 指数退避，成功后恢复原来的间隔', async t => {
+  const view = setup(t)
+  view.read = s => { if (s === 'crops') throw { status: 429 }; return data(s) }
+  view.start()
+  await settle()
+  const crops = () => view.calls.filter(([s]) => s === 'crops').length
+  for (const expected of [2, 2, 3, 4]) {
+    t.mock.timers.tick(300000)
+    await settle()
+    assert.equal(crops(), expected)
+    if (expected === 2) view.read = s => data(s)
+  }
 })
 
 test('三个市场星空码独立解析，缺失时不使用 UID', () => {

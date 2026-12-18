@@ -98,7 +98,7 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
     <h2>市场</h2>
     <div class="group">
       <label class="pref">自动刷新<select v-model.number="prefs.minutes" aria-label="自动刷新">
-        <option v-for="n in [5,10,15]" :key="n" :value="n">每 {{ n }} 分钟</option>
+        <option v-for="n in [5,10,15]" :key="n" :value="n">{{ n === 5 ? '5 分钟（商店 10 分钟）' : `每 ${n} 分钟` }}</option>
       </select></label>
       <div class="pref"><small role="status">{{ status || '等待更新' }}</small><button class="refresh" :disabled="refreshing" @click="$emit('refresh')">{{ refreshing ? '刷新中…' : '↻ 立即刷新' }}</button></div>
     </div>

@@ -5,13 +5,25 @@ import type { Item } from './model.ts'
 type Read = (section: Section, fresh: boolean) => Promise<unknown>
 type Publish = (rows: Item[], busy: boolean, status: string) => void
 const names = { crops: '菜市', consignments: '寄售', shop: '商店' }
+const interval = (section: Section, minutes: number) => (section === 'shop' ? Math.max(10, minutes) : minutes) * 60_000
+
+function retryDelay(header: unknown, now: number) {
+  if (typeof header !== 'string') return 0
+  const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now
+  return Number.isFinite(delay) ? Math.max(0, delay) : 0
+}
 
 // Each board owns its retry and expiry. A slow shop must not delay the crop reset.
 export function startMarket(read: Read, lookup: Lookup, publish: Publish, minutes = 5, active = true) {
-  let interval = minutes * 60_000
+  let lastManual = -Infinity
   const nextReset = (section: Section, now: number) => Date.parse((section === 'crops' ? cropPeriod : shopPeriod)(now).resetAt)
-  const boards = sections.map(section => ({ section, snapshot: cachedBoard(section, lookup, Date.now()),
-    reset: nextReset(section, Date.now()), generation: 0, failed: false, retry: false, pending: false, fresh: false, next: 0 }))
+  const boards = sections.map(section => {
+    const now = Date.now()
+    const snapshot = cachedBoard(section, lookup, now)
+    return { section, snapshot, reset: nextReset(section, now), generation: 0, failed: false,
+      retry: false, pending: false, fresh: false, limitedUntil: 0, strikes: 0,
+      next: snapshot ? snapshot.received + interval(section, minutes) : 0 }
+  })
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadlines = new Set<ReturnType<typeof setTimeout>>()
@@ -19,7 +31,8 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
   let rows: Item[] = []
   let previous: Snapshot[] = []
   function render() {
-    const failed = boards.filter(b => b.failed).map(b => names[b.section])
+    const limited = boards.filter(b => b.limitedUntil > Date.now())
+    const failed = boards.filter(b => b.failed && !limited.includes(b)).map(b => names[b.section])
     const busy = boards.some(b => b.pending)
     const snapshots = boards.flatMap(b => b.snapshot ? [b.snapshot] : [])
     if (snapshots.length !== previous.length || snapshots.some((s, i) => s !== previous[i])) {
@@ -27,7 +40,10 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       rows = snapshots.flatMap(s => s.rows)
     }
     let status = busy ? (rows.length ? '正在更新' : '读取中') : '等待更新'
-    if (failed.length) status = `${failed.join('、')}刷新失败${rows.length ? ' · 保留当期数据' : ''}`
+    if (limited.length) {
+      const until = new Date(Math.min(...limited.map(b => b.limitedUntil)))
+      status = `${limited.map(b => names[b.section]).join('、')}限流 · ${until.toLocaleTimeString('zh-CN', { hour12: false })} 后重试`
+    } else if (failed.length) status = `${failed.join('、')}刷新失败${rows.length ? ' · 保留当期数据' : ''}`
     else if (!busy && snapshots.length) {
       const updated = new Date(Math.min(...snapshots.map(s => s.received)))
       status = rows.length ? `${updated.toLocaleTimeString('zh-CN', { hour12: false })} 更新` : '本期暂无报价'
@@ -52,11 +68,18 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       board.snapshot = snapshot
       board.reset = snapshot.expires
       board.failed = false
+      board.strikes = 0
       saveBoard(board.section, snapshot)
     } catch (error) {
       if (stopped || generation !== board.generation) return
       // A pre-reset response may arrive just after the boundary. Retry it once.
       if (error instanceof PeriodEnded && !board.failed) board.retry = true
+      if (error && typeof error === 'object' && 'status' in error && error.status === 429) {
+        const now = Date.now()
+        const delay = retryDelay('retryAfter' in error ? error.retryAfter : null, now)
+        const fallback = Math.min(3_600_000, interval(board.section, minutes) * 2 ** board.strikes++)
+        board.limitedUntil = now + Math.max(delay, fallback)
+      }
       board.failed = true
     } finally {
       if (deadline !== undefined) {
@@ -65,7 +88,7 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       }
       if (!stopped && generation === board.generation) {
         board.pending = false
-        board.next = Date.now() + (board.retry ? 20_000 : interval)
+        board.next = Date.now() + (board.retry ? 20_000 : interval(board.section, minutes))
         tick()
       }
     }
@@ -91,29 +114,33 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
         board.next = 0
       }
       // 暂停轮询后仅保留当期缓存的失效计时，不从超时、重试或换期路径发起请求。
-      if (!board.pending && (manual || (active && now >= board.next))) {
+      if (!board.pending && now >= board.limitedUntil && (manual || (active && now >= board.next))) {
         void load(board, manual || board.fresh)
         board.fresh = false
       }
-      if (active && !board.pending) wake = Math.min(wake, board.next)
+      if (active && !board.pending) wake = Math.min(wake, Math.max(board.next, board.limitedUntil))
       if (active || board.snapshot) wake = Math.min(wake, board.snapshot?.expires ?? board.reset)
     }
-    if (Number.isFinite(wake)) timer = setTimeout(tick, Math.max(0, wake - Date.now()))
+    if (Number.isFinite(wake)) timer = setTimeout(tick, Math.min(2_147_483_647, Math.max(0, wake - Date.now())))
     render()
   }
   tick()
   return {
     setMinutes(value: number) {
-      const previous = interval
-      interval = value * 60_000
       for (const board of boards) {
         if (!board.pending && board.next && !board.retry) {
-          board.next += interval - previous
+          board.next += interval(board.section, value) - interval(board.section, minutes)
         }
       }
+      minutes = value
       tick()
     },
-    refresh() { if (!boards.some(b => b.pending)) tick(true) },
+    refresh() {
+      const now = Date.now()
+      if (boards.some(b => b.pending) || (now >= lastManual && now - lastManual < 5000)) return
+      lastManual = now
+      tick(true)
+    },
     pause() { active = false; tick() },
     resume() { active = true; tick() },
     stop() {
