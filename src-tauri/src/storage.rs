@@ -6,7 +6,7 @@ use std::{
     fs, io,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Mutex},
     time::Duration,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -24,11 +24,18 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const PROFILE: &str = "EBWebView/Default";
 const CACHE: &str = "EBWebView/Default/Cache";
+const CODE_CACHE: &str = "EBWebView/Default/Code Cache";
+const AUTO_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+static CLEARING: Mutex<()> = Mutex::new(());
 const UNSAFE_PATH: &str = "无法确认缓存目录安全，已跳过清理";
 
 #[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Usage {
     cache: u64,
+    code_cache: u64,
+    planet_data: u64,
+    planet_images: u64,
     records: u64,
     logs: u64,
     other: u64,
@@ -106,15 +113,30 @@ fn scan(root: &Path, mut count: impl FnMut(&Path, u64)) -> bool {
     }
 }
 
-fn measure(local: &Path, roaming: &Path, updates: &Path, pictures: Option<&Path>) -> Usage {
+fn measure(
+    local: &Path,
+    roaming: &Path,
+    updates: &Path,
+    planet: &Path,
+    pictures: Option<&Path>,
+) -> Usage {
     let mut usage = Usage::default();
     usage.partial = !scan(local, |path, size| {
         if path.starts_with(CACHE) {
             usage.cache += size;
+        } else if path.starts_with(CODE_CACHE) {
+            usage.code_cache += size;
         } else if path.starts_with("logs") {
             usage.logs += size;
         } else {
             usage.other += size;
+        }
+    });
+    usage.partial |= !scan(planet, |path, size| {
+        if path.starts_with("images") {
+            usage.planet_images += size;
+        } else {
+            usage.planet_data += size;
         }
     });
     usage.partial |= !scan(roaming, |path, size| {
@@ -151,33 +173,70 @@ pub async fn storage_usage(app: AppHandle) -> Result<Usage, &'static str> {
             .map_err(|_| "无法定位本机数据")?;
         let roaming = app.path().app_data_dir().map_err(|_| "无法定位手账")?;
         let updates = local.with_file_name(format!("{}.updates", app.config().identifier));
+        let planet = local.with_file_name(format!("{}.planet-data", app.config().identifier));
         // Drill builds must never inspect the user's real screenshots.
         let pictures = if cfg!(feature = "update-test") {
             None
         } else {
             dirs::picture_dir().map(|dir| dir.join(crate::screenshot::FOLDER))
         };
-        Ok(measure(&local, &roaming, &updates, pictures.as_deref()))
+        Ok(measure(
+            &local,
+            &roaming,
+            &updates,
+            &planet,
+            pictures.as_deref(),
+        ))
     })
     .await
     .map_err(|_| "统计失败")?
 }
 
+// DiskCache 没有保证回收 Code Cache。只以 HTTP 缓存大小决定是否自动清理。
+fn should_clear(local: &Path, automatic: bool) -> Result<bool, &'static str> {
+    let mut bytes = 0_u64;
+    if !scan(&local.join(CACHE), |_, size| {
+        bytes = bytes.saturating_add(size)
+    }) {
+        return Err(UNSAFE_PATH);
+    }
+    if automatic && bytes < AUTO_CACHE_BYTES {
+        return Ok(false);
+    }
+    if !scan(&local.join(CODE_CACHE), |_, _| {}) {
+        return Err(UNSAFE_PATH);
+    }
+    Ok(true)
+}
+
 #[tauri::command]
-pub async fn clear_disk_cache(window: WebviewWindow) -> Result<(), &'static str> {
+pub async fn clear_disk_cache(
+    window: WebviewWindow,
+    automatic: Option<bool>,
+) -> Result<(), &'static str> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _clearing = CLEARING
+            .try_lock()
+            .map_err(|_| "正在清理缓存，请稍后再试")?;
+        if crate::update::busy() {
+            return Err("更新期间无法清理缓存");
+        }
         let local = window
             .path()
             .app_local_data_dir()
             .map_err(|_| UNSAFE_PATH)?;
         let expected = local.join(PROFILE);
         let _guards = pin_chain(&expected).map_err(|_| UNSAFE_PATH)?;
-        if !scan(&local.join(CACHE), |_, _| {}) || crate::update::busy() {
-            return Err(UNSAFE_PATH);
+        if !should_clear(&local, automatic.unwrap_or(false))? {
+            return Ok(());
         }
         let (tx, rx) = mpsc::channel();
         window
             .with_webview(move |webview| {
+                if crate::update::busy() {
+                    let _ = tx.send(Err("更新期间无法清理缓存"));
+                    return;
+                }
                 // COM calls stay on the WebView thread. Only the blocking worker waits.
                 let start = || -> windows_core::Result<()> {
                     unsafe {

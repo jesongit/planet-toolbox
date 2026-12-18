@@ -10,6 +10,7 @@ import { scanFrame, stopCapture } from './capture-client'
 import type { Item } from './catalog-core'
 import { createManualCapture } from './manual-capture'
 import { useWindowVisible } from './window-visible'
+import { checkIdleCache } from './storage'
 import { flushRecords } from './records'
 import { useBrowse, pages as tabs, channels, books, filters, labelOf } from './components/useBrowse'
 import Tools from './components/Tools.vue'
@@ -353,6 +354,14 @@ useUpdates(native, ready.then(async ok => {
   if (ok) await unlockListeners
   return ok
 }), windowVisible)
+if (native) watch(() => update.startupFinished, started => {
+  if (!started || update.recovery) return
+  window.requestIdleCallback(() => {
+    try {
+      void checkIdleCache(invoke, () => disposed || exiting || update.installing || !!update.recovery, localStorage)
+    } catch { /* 受限账户可能无法访问 localStorage。 */ }
+  })
+}, { once: true })
 onUnmounted(() => {
   disposed = true
   clearInterval(planetTimer)

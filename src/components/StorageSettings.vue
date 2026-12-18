@@ -21,6 +21,8 @@ watch(() => props.visible, visible => { if (visible) void load() }, { immediate:
     </div>
     <small v-if="busy || message" role="status">{{ busy ? '处理中…' : message }}</small>
     <small v-if="usage?.partial">部分目录未统计，结果可能不完整</small>
+    <small v-if="usage?.backups">启动时手账和设置正常，会自动清理可核验的历史升级备份。待恢复或无法核验的备份会保留。</small>
+    <small v-if="usage?.screenshots">截图不会自动清理，可在「图片 → 星笺工具箱」中管理。</small>
     <small v-if="error" role="alert">{{ error }}</small>
   </div>
 </template>

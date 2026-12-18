@@ -46,14 +46,18 @@ impl Image {
     }
 
     pub fn valid(&self, data: &[u8]) -> bool {
-        data.len() >= 20
-            && data.len() <= MAX
-            && &data[..4] == b"RIFF"
-            && &data[8..12] == b"WEBP"
-            && matches!(&data[12..16], b"VP8 " | b"VP8X" | b"VP8L")
-            && u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize == data.len() - 8
-            && format!("{:x}", Sha256::digest(data)) == self.hash
+        valid_webp(&self.hash, data)
     }
+}
+
+pub(super) fn valid_webp(hash: &str, data: &[u8]) -> bool {
+    data.len() >= 20
+        && data.len() <= MAX
+        && &data[..4] == b"RIFF"
+        && &data[8..12] == b"WEBP"
+        && matches!(&data[12..16], b"VP8 " | b"VP8X" | b"VP8L")
+        && u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize == data.len() - 8
+        && format!("{:x}", Sha256::digest(data)) == hash
 }
 
 fn pin(path: &Path) -> io::Result<File> {
@@ -70,7 +74,7 @@ fn pin(path: &Path) -> io::Result<File> {
 }
 
 pub(super) struct Cache {
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     _pins: [File; 2],
 }
 

@@ -1,5 +1,24 @@
 import { ref } from 'vue'
 
+const lastCheckKey = 'xingjian.toolbox.httpCache.lastCheck'
+const checkInterval = 24 * 60 * 60 * 1000
+
+// 仅在启动握手完成后的空闲时段调用。原生端只扫描网页缓存，避免遍历图片和备份。
+export async function checkIdleCache(
+  invoke: (command: string, args: { automatic: boolean }) => Promise<unknown>,
+  blocked: () => boolean,
+  storage: Pick<Storage, 'getItem' | 'setItem'>,
+  now = Date.now(),
+) {
+  try {
+    if (blocked()) return
+    const last = Number(storage.getItem(lastCheckKey))
+    if (last > 0 && now >= last && now - last < checkInterval) return
+    storage.setItem(lastCheckKey, String(now))
+    await invoke('clear_disk_cache', { automatic: true })
+  } catch { /* 统计、存储或 WebView2 不可用都不影响使用。 */ }
+}
+
 export function useStorage(invoke: <T>(command: string) => Promise<T>, installing: () => boolean) {
   const usage = ref<StorageUsage>()
   const busy = ref(false)
@@ -13,7 +32,7 @@ export function useStorage(invoke: <T>(command: string) => Promise<T>, installin
     try {
       if (clear) {
         await invoke('clear_disk_cache')
-        message.value = '已清理，使用中可能重新生成缓存。'
+        message.value = '已清理网页磁盘缓存，代码缓存可能保留。'
       }
       usage.value = await invoke<StorageUsage>('storage_usage')
     } catch (e) {
@@ -28,6 +47,9 @@ export function useStorage(invoke: <T>(command: string) => Promise<T>, installin
 
 export const storageRows = [
   ['cache', '网页磁盘缓存（估算）'],
+  ['codeCache', 'WebView2 代码缓存'],
+  ['planetData', '游戏资料'],
+  ['planetImages', '游戏图片'],
   ['records', '手账、每日与提醒'],
   ['logs', '诊断日志'],
   ['other', '偏好与其他应用数据'],

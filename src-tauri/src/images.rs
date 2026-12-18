@@ -1,5 +1,6 @@
 //! Only original IDs registered from the signed snapshot can reach this WebView protocol.
 mod cache;
+mod prune;
 #[cfg(test)]
 mod tests;
 
@@ -58,17 +59,22 @@ fn digest(s: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-fn resolve(id: &str, index: &Value) -> Option<Image> {
+fn hd_hash<'a>(id: &str, spec: &'a Value) -> Option<&'a str> {
     if !digest(id) {
         return None;
     }
     let group = id.chars().next()?;
-    let path = index.get("files")?.get(id)?.get("hd")?.as_str()?;
+    let path = spec.get("hd")?.as_str()?;
     let hash = path
         .strip_prefix(group)?
         .strip_prefix('/')?
         .strip_suffix(".webp")?;
-    digest(hash).then(|| Image::new(group, hash))
+    digest(hash).then_some(hash)
+}
+
+fn resolve(id: &str, index: &Value) -> Option<Image> {
+    let hash = hd_hash(id, index.get("files")?.get(id)?)?;
+    Some(Image::new(id.chars().next()?, hash))
 }
 
 impl Snapshot {
@@ -258,6 +264,7 @@ impl Snapshot {
                 tokio::time::sleep(Duration::from_secs(120)).await;
             }
             snapshot.filling.store(false, Ordering::Release);
+            prune::schedule(&snapshot).await;
         });
     }
 

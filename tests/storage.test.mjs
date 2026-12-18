@@ -1,6 +1,27 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { formatBytes, useStorage } from '../src/storage.ts'
+import { checkIdleCache, formatBytes, storageRows, useStorage } from '../src/storage.ts'
+
+test('网页缓存、代码缓存和独立游戏资源分别列出', () => {
+  assert.deepEqual(storageRows.slice(0, 4).map(([key]) => key), ['cache', 'codeCache', 'planetData', 'planetImages'])
+})
+
+test('启动空闲检查遇到升级时跳过，每 24 小时最多尝试一次，失败保持静默', async () => {
+  const calls = []
+  const invoke = async (...args) => { calls.push(args); throw Error('WebView2 不可用') }
+  const entries = new Map()
+  const storage = { getItem: key => entries.get(key) ?? null, setItem: (key, value) => entries.set(key, value) }
+  const start = Date.now(), day = 86_400_000
+  await checkIdleCache(invoke, () => true, storage, start)
+  assert.equal(entries.size, 0)
+  await checkIdleCache(invoke, () => false, storage, start)
+  await checkIdleCache(invoke, () => false, storage, start + day - 1)
+  assert.deepEqual(calls, [['clear_disk_cache', { automatic: true }]])
+  await checkIdleCache(invoke, () => false, storage, start + day)
+  assert.equal(calls.length, 2)
+  await checkIdleCache(invoke, () => false, { getItem() { throw Error('拒绝访问') } }, start + 2 * day)
+  assert.equal(calls.length, 2)
+})
 
 test('统计使用二进制单位，保留小文件与超大备份的大小', () => {
   assert.deepEqual([0, 125, 1024, 33554432, 2 ** 33].map(formatBytes),
