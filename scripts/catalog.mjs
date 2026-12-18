@@ -47,7 +47,7 @@ function conciseList(text) {
   const parts = text.split('；')
   return parts.length > 2 ? `${parts.slice(0, 2).join('；')} 等${parts.length}项` : text
 }
-function describe(kind, x) {
+function describe(kind, x, friend) {
   switch (kind) {
     case 'creatures': {
       const size = x.codexSizeRange
@@ -61,10 +61,10 @@ function describe(kind, x) {
         line('食材来源', x.rawSourceHint), x.obtain !== extra && line('获取', x.obtain)] }
     }
     case 'neighbors': {
-      const likes = x.prefs.like.map(g => g.name)
+      const likes = friend.like.map(g => g.name)
       const extra = x.birthday && `生日　${x.birthday.month} 月 ${x.birthday.day} 日`
       return { extra, info: [line('喜欢', likes.slice(0, 2).join('、')) || '暂无具名喜好', extra,
-        line('还喜欢', likes.slice(2).join('、')), line('不喜欢', x.prefs.dislike.map(g => g.name).join('、'))] }
+        line('还喜欢', likes.slice(2).join('、')), line('不喜欢', friend.dislike.map(g => g.name).join('、'))] }
     }
     case 'furniture': {
       const extra = x.matsText || x.setName
@@ -96,7 +96,8 @@ for (const [kind, label] of Object.entries(groups)) {
   for (const x of data.items ?? data) {
     const id = String(x.id ?? x.npcId)
     if (!/^\d+$/.test(id) || !x.name) throw Error(`无效条目 ${kind} ${id}`)
-    const { section, extra, info: details } = describe(kind, x)
+    const friend = kind === 'neighbors' ? friendInfo(x) : undefined
+    const { section, extra, info: details } = describe(kind, x, friend)
     const info = [...new Set(details.filter(Boolean))]
     const icon = x.icon || x.avatar || ''
     const letters = x.name.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '')
@@ -105,7 +106,6 @@ for (const [kind, label] of Object.entries(groups)) {
       ...(x.aliases ?? []), ...(x.nameVariants ?? []).map(v => v.name)].filter(Boolean)
     if (kind === 'cooking') aliases.push(String(x.productId))
     const slots = kind === 'cooking' ? recipeOptions(x) : undefined
-    const friend = kind === 'neighbors' ? friendInfo(x, read) : undefined
     if (friend) aliases.push(friend.birthday, '偏爱', ...friend.like.map(g => g.name), ...friend.likeTags)
     rows.push({ kind, friend, targets: x.targets, section, id, key: `${kind}:${id}`, name: x.name, icon, slots, info: info.length ? info : ['暂无来源'], extra: extra || undefined,
       stamina: kind === 'cooking' ? prices.stamina[id] : undefined,
