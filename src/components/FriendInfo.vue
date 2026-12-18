@@ -1,8 +1,9 @@
 <script lang="ts">
 import { items, type Item } from '../model'
 import { indexGifts, type Gift } from '../gifts'
-import seedIcon from '../../offline/seed-50367.webp'
+import { atlas } from '../runtime-data.ts'
 
+const seedIcon = import.meta.env.DEV && atlas.icons['50367'] === 'seed-50367' ? '/offline/seed-50367.webp' : atlas.icons['50367']
 const findGift = indexGifts(items, seedIcon)
 </script>
 <script setup lang="ts">

@@ -17,6 +17,7 @@ import Daily from './components/Daily.vue'
 import StartupNotice from './components/StartupNotice.vue'
 import UpdateNotice from './components/UpdateNotice.vue'
 import { available, update, useUpdates } from './updates'
+import { checkPlanetData } from './planet-update'
 import { parsePreferences, preferencesKey } from './preferences'
 import PinButton from './components/PinButton.vue'
 import ItemIcon from './components/ItemIcon.vue'
@@ -303,10 +304,12 @@ async function beforeExit() {
 }
 const unlisten: (() => void)[] = []
 let unlockListeners: Promise<unknown> | undefined
+let planetTimer: number | undefined
 onMounted(() => {
   focusSearch()
   window.addEventListener('keydown', keys)
   if (!native) return
+  planetTimer = window.setInterval(() => void checkPlanetData(), 6 * 60 * 60 * 1000)
   try { islandEnabled.value = localStorage.getItem(islandKey) !== 'false' }
   catch { notify('无法读取顶部悬浮窗偏好，已使用默认设置') }
   void syncIsland()
@@ -352,6 +355,7 @@ useUpdates(native, ready.then(async ok => {
 }), windowVisible)
 onUnmounted(() => {
   disposed = true
+  clearInterval(planetTimer)
   cancelCaptures()
   unlisten.forEach(stop => stop())
   window.removeEventListener('keydown', keys)

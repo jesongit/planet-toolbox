@@ -1,4 +1,4 @@
-import journal from '../.catalog/journal.json' with { type: 'json' }
+import { journal } from './runtime-data.ts'
 
 type Ingredient = { itemId: number; name: string; source: string; candidate: boolean; price?: number; buyback?: number }
 export type RecipeSlot = {

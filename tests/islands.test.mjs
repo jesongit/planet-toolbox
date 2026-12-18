@@ -76,7 +76,7 @@ test('花卉、树木及不同品阶的作物按岛去重，已列入资源或�
   assert.deepEqual(islands.find(i => i.name === '秋风屿').relatedSeeds.map(s => s.name), ['栀子花丛种子'])
 })
 
-test('资源图标复用公共目录，其余按内容哈希独立打包，同名贝壳保留缺图', () => {
+test('开发快照图标保留原始路径与内容哈希，同名贝壳保留缺图', () => {
   const resources = islands.flatMap(i => [...i.groups.flatMap(g => g.items), ...i.relatedSeeds])
   assert.deepEqual(resources.filter(x => !x.icon).map(x => x.id), [42015])
   assert.ok(resources.some(x => x.id === 200002 && x.icon === '/brand/coin.webp'))
@@ -88,7 +88,7 @@ test('资源图标复用公共目录，其余按内容哈希独立打包，同�
     const shared = path.startsWith('/') || item.id === 50367
     const url = item.id === 50367 ? new URL('../offline/seed-50367.webp', import.meta.url)
       : shared ? new URL(`../offline/public${path}`, import.meta.url) : new URL(`${path}.webp`, folder)
-    assert.equal(item.icon, path.startsWith('/') ? path : url.href)
+    assert.equal(item.icon, path)
     const bytes = readFileSync(url)
     assert.equal(bytes.toString('ascii', 8, 12), 'WEBP')
     if (shared) continue

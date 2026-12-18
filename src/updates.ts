@@ -119,18 +119,47 @@ export async function installUpdate() {
   }
 }
 
+// 首次下载时还没有条目和别名表。只读检查原生记录，不触发迁移或按空图鉴整理手账。
+async function checkLocalRecords() {
+  await Promise.all(['journal', 'daily', 'reminder'].map(async name => {
+    const raw = await invoke<string | null>('read_record', { name })
+    if (raw !== null) {
+      const record = JSON.parse(raw)
+      if (!record || typeof record !== 'object' || Array.isArray(record)) throw Error('本机记录格式异常')
+    }
+    if (await invoke<string | null>('read_record', { name }) !== raw) throw Error('本机记录读回不一致')
+  }))
+  return true
+}
+
 // 挂载失败和异步读回共享一次性确认，失败后不得再发送成功信号。
-let confirmed = false
-export async function confirmStartup(ready: Promise<boolean>, disposed: () => boolean = () => false) {
+let confirmed = false, deferredTools = false
+export async function confirmDataShell() {
+  if (!confirmed) await confirmStartup(checkLocalRecords(), undefined, true)
+}
+export async function confirmStartup(ready: Promise<boolean>, disposed: () => boolean = () => false, deferTools = false) {
   const ok = await ready.catch(() => false)
   await nextTick()
-  if (confirmed || disposed()) return
+  if (disposed()) return
+  if (confirmed) {
+    // 资料页已签收升级。App 完成手账解析、挂载识别监听器后才允许恢复辅助。
+    if (!deferredTools || deferTools) return
+    deferredTools = false
+    try {
+      if (ok) await invoke('planet_tools_ready')
+      else state.recovery ||= '本机记录未能正常读取，辅助功能未恢复'
+    } catch { state.recovery ||= '无法恢复辅助功能，请重新打开工具箱' }
+    finally { state.startupFinished = true }
+    return
+  }
   confirmed = true
   try {
-    state.recovery = await invoke<string | null>('update_ready', ok ? undefined : { failed: true }) || ''
+    const options = !ok ? { failed: true } : deferTools ? { deferTools: true } : undefined
+    state.recovery = await invoke<string | null>('update_ready', options) || ''
+    deferredTools = ok && deferTools
     if (!ok && !state.recovery) state.recovery = '本机记录未能正常读取，启动验证未通过'
   } catch { state.recovery = '无法确认本次启动状态，请重新打开工具箱' }
-  finally { state.startupFinished = true }
+  finally { state.startupFinished = !deferredTools }
 }
 
 export function useUpdates(native: boolean, ready: Promise<boolean>, visible: Ref<boolean>) {

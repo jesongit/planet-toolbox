@@ -1,4 +1,5 @@
 import type { Scan, UnlockResult } from './capture.ts'
+import { items } from './recognition-items.ts'
 
 import type { ShopListingScan } from './shop-listing.ts'
 
@@ -54,6 +55,8 @@ function start() {
       } else stopCapture() // A transferred frame cannot be retried on the main thread.
     }
     instance.onerror = instance.onmessageerror = unavailable
+    // 只复制本次启动已校验的词表，收到就绪回执后才转移截图。
+    try { instance.postMessage({ items }) } catch { unavailable() }
   })
 }
 
@@ -64,7 +67,7 @@ async function run(frame?: ArrayBuffer, auto = true): Promise<Result> {
   if (!instance) {
     const engine = await import('./capture-engine.ts')
     if (current !== generation) throw Error('截图识别已停止')
-    const result = await engine.scan(frame, auto)
+    const result = await engine.scan(items, frame, auto)
     if (current !== generation) throw Error('截图识别已停止')
     return result
   }

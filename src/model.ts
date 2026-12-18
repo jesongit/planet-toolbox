@@ -1,5 +1,5 @@
 import { islands } from './islands.ts'
-import catalog from '../.catalog/items.json' with { type: 'json' }
+import { items as catalog } from './runtime-data.ts'
 import { displayKey, type Item, type RecipeSlot } from './catalog-core.ts'
 import { search as searchEntries, syllablesOf, type Entry } from './catalog-search.ts'
 

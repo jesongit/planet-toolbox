@@ -1,5 +1,5 @@
 import pinyin from 'tiny-pinyin'
-import atlas from '../offline/islands/atlas.json' with { type: 'json' }
+import { atlas } from './runtime-data.ts'
 
 const labels: Record<string, string> = {
   flowers: '星海花', plants: '树木与作物', creatures: '生物', other: '其他资源', abundanceChest: '丰饶宝箱',
@@ -7,11 +7,12 @@ const labels: Record<string, string> = {
 export const zones = atlas.maps
 export const unknownZone = '未确认星域'
 
-// 图鉴和市场已打包的图标直接复用，额外素材交给 Vite 按内容哈希引用。
-const icons = new Map(Object.entries(atlas.icons).map(([id, path]) => [Number(id),
-  path === 'seed-50367' ? new URL('../offline/seed-50367.webp', import.meta.url).href
-    : !path || path.startsWith('/') ? path : new URL(`../offline/islands/resources/${path}.webp`, import.meta.url).href,
-]))
+// 生产环境已提供校验后的资源 URL。仅开发快照保留相对哈希。
+function resource(path: string) {
+  if (!import.meta.env?.DEV || !path || path.startsWith('/') || path.startsWith('http://planetimg.localhost/')) return path
+  return path === 'seed-50367' ? '/offline/seed-50367.webp' : `/offline/islands/resources/${path}.webp`
+}
+const icons = new Map(Object.entries(atlas.icons).map(([id, path]) => [Number(id), resource(path)]))
 const seedLinks = new Map(Object.entries(atlas.seedLinks).map(([id, link]) => [Number(id), link]))
 
 // 对应原站 IslandResourceTags。星屿类型、星位图标和生物地区均不参与特产判定。

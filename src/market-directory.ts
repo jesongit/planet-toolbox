@@ -1,4 +1,4 @@
-import directory from '../.catalog/market.json' with { type: 'json' }
+import { market as directory } from './runtime-data.ts'
 
 type Product = { name: string; icon: string; price?: number | null }
 export function marketItem(section: keyof typeof directory, id: string): Product | undefined {

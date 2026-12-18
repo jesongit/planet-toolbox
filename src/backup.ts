@@ -6,7 +6,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { journalEntries, journalKey, normalizeFurnitureMarks } from './catalog-core.ts'
 
 import { profileError, readLocalProfile, saveProfile, type Profile, type LocalProfile } from './shop-publish.ts'
-import journal from '../.catalog/journal.json' with { type: 'json' }
+import { journal } from './runtime-data.ts'
 
 export type Marks = Record<string, number>
 export type ShareRestore = (marks: Marks, silent: true, canCommit: undefined, source: 'share-code') => Promise<boolean>

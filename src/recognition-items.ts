@@ -1,4 +1,4 @@
-import names from '../.catalog/recognition.json' with { type: 'json' }
+import { recognition as names } from './runtime-data.ts'
 import { journalMax } from './catalog-core.ts'
 
 export const items = names.map(([key, name, section]) => {

@@ -1,13 +1,13 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentScope, onScopeDispose } from 'vue'
 import { dailyPeriod } from './daily.ts'
+import { items } from './recognition-items.ts'
 
 type Entry = { name: string; stars: number }
 export type TodayCreatures = { day: number; entries: Entry[] }
 let index: Map<string, string> | undefined
 export async function creatureNames() {
   if (!index) {
-    const { items } = await import('./recognition-items.ts')
     index = new Map(items.filter(item => item.kind === 'creatures').map(item => [item.key, item.name]))
   }
   return index

@@ -1,7 +1,7 @@
 import { decodeTemplates, recognize, inspectUnlock } from './capture.ts'
 import { recognizeShopListing } from './shop-listing.ts'
 import { decodeCooking } from './proficiency.ts'
-import { items } from './recognition-items.ts'
+import type { items as candidates } from './recognition-items.ts'
 import templateUrl from './capture-templates.bin?url'
 import cookingUrl from './proficiency.bin?url'
 
@@ -19,7 +19,7 @@ function loader<T>(url: string, decode: (data: ArrayBuffer) => T, message: strin
 const atlas = loader(templateUrl, decodeTemplates, '无法读取本地图鉴模板')
 const recipes = loader(cookingUrl, decodeCooking, '无法读取本地熟练度模板')
 
-export async function scan(frame?: ArrayBuffer, auto = true) {
+export async function scan(items: typeof candidates, frame?: ArrayBuffer, auto = true) {
   if (!frame) { await atlas(); return }
   if (auto) return inspectUnlock(frame, await atlas(), items)
   const shop = recognizeShopListing(frame)

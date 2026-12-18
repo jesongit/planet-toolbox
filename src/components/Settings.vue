@@ -37,6 +37,7 @@ function persist(value: LocalProfile) {
 import BackupPanel from '../BackupPanel.vue'
 import DiagnosticsSettings from './DiagnosticsSettings.vue'
 import { update, checkUpdate, installUpdate, toggleAutomatic } from '../updates'
+import PlanetSettings from './PlanetSettings.vue'
 import changelog from '../../CHANGELOG.md?raw'
 import cookingLicense from '../../offline/maapetit/v0.2.6-beta.3/LICENSE?raw'
 const mib = (bytes: number) => (bytes / 1048576).toFixed(1) + ' MiB'
@@ -108,6 +109,8 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
       <BackupPanel :marks="marks" :restore="restore" :personal="personal" :visible="visible" />
     </div>
     <template v-if="native">
+      <h2>游戏资料</h2>
+      <PlanetSettings class="group" :visible="visible" />
       <h2>版本与更新</h2>
       <div class="group updates">
         <div class="pref update-header">

@@ -3,8 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { mappedIslands, islands, unknownZone, zones } from './islands.ts'
 
 const props = defineProps<{ explore: boolean; resultId?: string; showSeeds?: boolean }>()
-const images = import.meta.glob<string>('../offline/islands/*.webp', { eager: true, query: '?url', import: 'default' })
-const image = (hash: string) => images[`../offline/islands/${hash}.webp`]
+const image = (url: string) => import.meta.env.DEV && /^[a-f0-9]{64}$/.test(url) ? `/offline/islands/${url}.webp` : url
 const panel = ref<HTMLElement>()
 const area = ref('')
 const kind = ref('')
