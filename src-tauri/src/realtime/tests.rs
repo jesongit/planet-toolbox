@@ -94,6 +94,7 @@ fn cropped_and_expanded_frames_match_reference_and_clear_previous_evidence() {
                 (269..1009, 78..592),
                 (1147..1280, 386..522),
                 (1004..1109, 555..614),
+                (1126..1244, 642..688),
                 (560..721, 681..720),
             ]
             .iter()

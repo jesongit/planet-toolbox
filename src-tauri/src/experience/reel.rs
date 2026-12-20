@@ -1,6 +1,7 @@
 //! A new pair of channels per bite isolates late results from cancelled casts.
 //! Only the input owner requests frames, with at most one request outstanding.
 mod lines;
+mod spool;
 #[cfg(test)]
 mod tests;
 use super::{black_frame, dialogue, Game};
@@ -18,6 +19,8 @@ pub(super) enum Signal {
     Yellow,
     Red,
     Unknown,
+    Winding,
+    Rod,
     Idle,
     Caught,
     Dialogue,
@@ -31,6 +34,8 @@ impl Signal {
             Self::Yellow => "yellow",
             Self::Red => "red",
             Self::Unknown => "unknown",
+            Self::Winding => "winding",
+            Self::Rod => "rod",
             Self::Idle => "idle",
             Self::Caught => "caught",
             Self::Dialogue => "dialogue",
@@ -57,7 +62,7 @@ pub(super) struct Reel {
     seq: u64,
     pub(super) latest: Instant,
     pub(super) changed: Instant,
-    hold_line_lost: Option<Instant>,
+    last_color: Option<Signal>,
     pub(super) signal: Signal,
 }
 impl Reel {
@@ -66,9 +71,18 @@ impl Reel {
             start,
             latest: start,
             changed: start,
-            hold_line_lost: None,
+            last_color: None,
             seq: 0,
             signal: Signal::Lift,
+        }
+    }
+    // Keep the detector's raw signal for diagnostics. Only the current cast's
+    // confirmed colors can supply a control decision for an unknown frame.
+    pub(super) fn effective_signal(&self) -> Signal {
+        if matches!(self.signal, Signal::Unknown | Signal::Winding) {
+            self.last_color.unwrap_or(self.signal)
+        } else {
+            self.signal
         }
     }
     pub(super) fn expired(&self, now: Instant) -> Option<&'static str> {
@@ -91,29 +105,17 @@ impl Reel {
         self.latest = frame.captured;
         self.seq = frame.seq;
         let previous = std::mem::replace(&mut self.signal, frame.signal);
-        // A short white or yellow line can disappear near landing. Measure the gap from
-        // the first missing frame, independently of how long the button was held.
-        // One hold interval bounds the grace period even if visibility never returns.
-        if !down || frame.signal != Unknown {
-            self.hold_line_lost = None;
-        } else if matches!(previous, White | Yellow) {
-            self.hold_line_lost = Some(frame.captured);
+        if matches!(frame.signal, White | Yellow | Red) {
+            self.last_color = Some(frame.signal);
         }
-        match frame.signal {
+        match self.effective_signal() {
             Dialogue | Blocked => Action::End(frame.signal.label()),
-            Idle | Caught if !down || previous == frame.signal => Action::End(frame.signal.label()),
-            Idle | Caught | Lift => Action::Keep,
-            White | Yellow | Red if !down && frame.captured >= self.changed + RELEASE => {
+            Rod | Idle | Caught if previous == frame.signal => Action::End(frame.signal.label()),
+            Rod | Idle | Caught | Lift => Action::Keep,
+            White | Yellow | Red | Winding if !down && frame.captured >= self.changed + RELEASE => {
                 Action::Down
             }
-            Unknown
-                if self
-                    .hold_line_lost
-                    .is_some_and(|at| frame.captured < at + HOLD) =>
-            {
-                Action::Keep
-            }
-            // Unknown may release once for safety, but cannot initiate another press.
+            // Before the first color, an unknown may release but cannot press.
             Red | Unknown if down && now >= self.changed + HOLD => Action::Up,
             _ => Action::Keep,
         }
@@ -142,6 +144,25 @@ mod landing_tests {
     }
 
     #[test]
+    fn rod_and_absence_cannot_cross_confirm_during_a_red_release() {
+        let mut reel = held();
+        assert_eq!(step(&mut reel, 2030, Red), Up);
+        reel.changed = reel.start + Duration::from_millis(2030);
+        for (ms, signal, expected) in [(2070, Rod, Keep), (2110, Idle, Keep), (2150, Winding, Down)]
+        {
+            let captured = reel.start + Duration::from_millis(ms);
+            let frame = Frame {
+                seq: reel.seq + 1,
+                captured,
+                signal,
+            };
+            assert_eq!(reel.observe(captured, false, frame), expected);
+        }
+        assert_eq!(step(&mut reel, 2190, Rod), Keep);
+        assert_eq!(step(&mut reel, 2230, Rod), End("rod"));
+    }
+
+    #[test]
     fn brief_white_gaps_do_not_release_a_long_hold() {
         let mut reel = held();
         for (ms, signal) in [
@@ -157,12 +178,20 @@ mod landing_tests {
     }
 
     #[test]
-    fn sustained_loss_is_bounded_and_does_not_delay_red_or_safety_stops() {
+    fn sustained_unknown_inherits_color_without_delaying_red_or_safety_stops() {
         let mut reel = held();
         for ms in [2039, 2085, 2130, 2198] {
             assert_eq!(step(&mut reel, ms, Unknown), Keep);
         }
-        assert_eq!(step(&mut reel, 2199, Unknown), Up);
+        assert_eq!(step(&mut reel, 2199, Unknown), Keep);
+        assert_eq!(reel.signal, Unknown);
+        assert_eq!(reel.effective_signal(), White);
+        assert_eq!(step(&mut reel, 2240, Red), Up);
+        assert_eq!(step(&mut reel, 2280, Unknown), Up);
+        assert_eq!(reel.effective_signal(), Red);
+        assert_eq!(step(&mut reel, 2320, Yellow), Keep);
+        assert_eq!(step(&mut reel, 2360, Unknown), Keep);
+        assert_eq!(reel.effective_signal(), Yellow);
         for (signal, expected) in [
             (Red, Up),
             (Blocked, End("blocked")),
@@ -175,6 +204,28 @@ mod landing_tests {
         let mut reel = held();
         assert_eq!(step(&mut reel, 2039, Unknown), Keep);
         assert_eq!(step(&mut reel, 2220, Unknown), End("stale"));
+    }
+
+    #[test]
+    fn opening_unknown_never_uses_the_previous_cast() {
+        let mut first = held();
+        assert_eq!(step(&mut first, 2039, Red), Up);
+        let mut next = Reel::new(first.latest);
+        assert_eq!(step(&mut next, 160, Unknown), Up);
+        assert_eq!(next.effective_signal(), Unknown);
+        let captured = next.latest + RELEASE;
+        assert_eq!(
+            next.observe(
+                captured,
+                false,
+                Frame {
+                    seq: 2,
+                    captured,
+                    signal: Unknown
+                }
+            ),
+            Keep
+        );
     }
 }
 
@@ -255,6 +306,8 @@ impl Camera {
 struct Detector {
     lines: lines::Detector,
     hud_seen: bool,
+    spool_seen: bool,
+    absent_frames: u8,
 }
 impl Detector {
     fn detect(&mut self, image: &[u8], elapsed: Duration) -> Signal {
@@ -268,10 +321,30 @@ impl Detector {
             return Signal::Blocked;
         }
         self.hud_seen |= hud;
-        if elapsed >= IDLE && idle(image) {
+        // A nearby avatar can match the entire left-hand catch strip. A wheel
+        // that briefly loses its outline must not end the cast either.
+        let winding = spool::visible(image);
+        self.spool_seen |= winding;
+        if self.spool_seen {
+            self.absent_frames = if !winding && hud && spool::absent(image) {
+                self.absent_frames.saturating_add(1)
+            } else {
+                0
+            };
+            // Reel::observe requires a second consecutive end signal. This
+            // gives a restored rod two frames and a missing wheel three.
+            if !winding && elapsed >= IDLE {
+                if spool::rod(image) {
+                    return Signal::Rod;
+                }
+                if self.absent_frames >= 2 {
+                    return Signal::Idle;
+                }
+            }
+        } else if elapsed >= IDLE && idle(image) {
             return Signal::Idle;
-        }
-        if elapsed >= LIFT && caught(image) {
+        } else if elapsed >= LIFT && caught(image) && spool::rod(image) {
+            // Short catches never switch away from the rod icon.
             return Signal::Caught;
         }
         if BACKGROUND.contains(&elapsed) {
@@ -279,8 +352,13 @@ impl Detector {
         }
         if elapsed < LIFT {
             Signal::Lift
+        } else if winding && self.lines.long_shallow_red(image) {
+            Signal::Red
         } else {
-            self.lines.color(image)
+            match self.lines.color(image) {
+                Signal::Unknown if self.spool_seen => Signal::Winding,
+                signal => signal,
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ const FULL: Area = Area(0, 0, W, H);
 const PINS: Area = Area(269, 78, 1009, 592);
 const OBSTACLE: Area = Area(1147, 386, W, 522);
 const FOOD: Area = Area(1004, 555, 1109, 614);
+const FEED_ICONS: Area = Area(1126, 642, 1244, 688);
 const DIALOGUE: Area = Area(560, 681, 721, H);
 
 // Precompute exact 1-D box overlaps in full-client coordinates. Reducing both
@@ -77,6 +78,9 @@ impl Scaler {
         let mut areas = vec![PINS, OBSTACLE];
         if feed {
             areas.push(FOOD);
+            if !skip {
+                areas.push(FEED_ICONS);
+            }
         }
         if skip {
             // Existing PINS includes the reward/quality headings. Only scale

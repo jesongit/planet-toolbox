@@ -7,20 +7,11 @@ use crate::timing::REPEAT_INTERVAL;
 #[derive(Default)]
 pub(crate) struct Repeat {
     last: Option<Instant>,
-    interval: Option<Duration>,
 }
 
 impl Repeat {
-    pub(crate) fn set_interval(&mut self, interval: Duration) {
-        self.interval = Some(interval);
-    }
-
-    fn interval(&self) -> Duration {
-        self.interval.unwrap_or(REPEAT_INTERVAL)
-    }
-
     pub(crate) fn ready(&self, now: Instant) -> bool {
-        self.last.is_none_or(|last| now >= last + self.interval())
+        self.last.is_none_or(|last| now >= last + REPEAT_INTERVAL)
     }
 
     pub(crate) fn sent(&mut self, sent: Instant) {
@@ -32,8 +23,8 @@ impl Repeat {
         let Some(last) = self.last else {
             return Duration::ZERO;
         };
-        let remaining = (last + self.interval()).saturating_duration_since(now);
-        remaining.saturating_sub(cost.min(self.interval() / 2))
+        let remaining = (last + REPEAT_INTERVAL).saturating_duration_since(now);
+        remaining.saturating_sub(cost.min(REPEAT_INTERVAL / 2))
     }
 }
 

@@ -86,6 +86,28 @@ fn short_line_requires_splash_and_rod() {
 }
 
 #[test]
+fn long_shallow_red_needs_both_halves_and_new_foreground_evidence() {
+    let mut detector = lines::Detector::default();
+    let red = [125, 95, 220];
+    for (dy, radius) in [(0, 1), (9, 6)] {
+        let mut image = vec![50; 1280 * 720 * 4];
+        stroke(&mut image, (480, 362), (880, 362 + dy), radius, red);
+        assert!(!detector.long_shallow_red(&image));
+    }
+    let mut image = vec![50; 1280 * 720 * 4];
+    stroke(&mut image, (480, 362), (880, 374), 1, red);
+    assert_eq!(detector.color(&image), Signal::Unknown);
+    assert!(detector.long_shallow_red(&image));
+    detector.background(&image);
+    detector.background(&image);
+    assert!(!detector.long_shallow_red(&image));
+    let mut broken = vec![50; 1280 * 720 * 4];
+    stroke(&mut broken, (480, 332), (610, 336), 1, red);
+    stroke(&mut broken, (745, 340), (880, 344), 1, red);
+    assert!(!detector.long_shallow_red(&broken));
+}
+
+#[test]
 fn white_is_held_across_brightness_changes_without_a_display_mode_branch() {
     let start = Instant::now();
     let mut reel = Reel::new(start);
@@ -155,6 +177,167 @@ fn only_fresh_post_release_observations_authorize_down() {
         reel.observe(now + STALE, false, frame(4, now)),
         Action::End("stale")
     );
+}
+
+#[test]
+fn a_catch_like_sleeve_cannot_finish_a_winding_cast_during_a_badge_gap() {
+    let mut image = vec![65; 1280 * 720 * 4];
+    stroke(&mut image, (5, 384), (126, 384), 1, [120; 3]);
+    stroke(&mut image, (42, 404), (96, 420), 2, [230; 3]);
+    assert!(caught(&image));
+    assert!(!spool::visible(&image) && !spool::rod(&image));
+    assert_ne!(Detector::default().detect(&image, LIFT), Signal::Caught);
+    // Even if the precise outline is obscured, the side of the drum remains.
+    stroke(&mut image, (1201, 669), (1205, 669), 2, [238; 3]);
+    stroke(&mut image, (25, 15), (50, 15), 2, [238; 3]);
+    let mut detector = Detector {
+        spool_seen: true,
+        ..Default::default()
+    };
+    for i in 0..3 {
+        assert!(!matches!(
+            detector.detect(&image, LIFT + FRAME * i),
+            Signal::Caught | Signal::Idle | Signal::Rod
+        ));
+    }
+    // The reel guard must not suppress safety stops.
+    stroke(&mut image, (25, 15), (50, 15), 2, [65; 3]);
+    assert_eq!(detector.detect(&image, LIFT + FRAME * 3), Signal::Blocked);
+}
+
+#[test]
+fn wheel_loss_requires_continuous_evidence_and_never_releases_on_a_single_gap() {
+    let mut image = vec![65; 1280 * 720 * 4];
+    stroke(&mut image, (25, 15), (50, 15), 2, [238; 3]);
+    let mut detector = Detector {
+        spool_seen: true,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut reel = Reel::new(start);
+    reel.latest = start + LIFT;
+    for i in 0..6 {
+        // Two blank samples, the wheel returns, then three clear samples.
+        let color = if i == 2 { [235; 3] } else { [65; 3] };
+        stroke(&mut image, (1201, 669), (1205, 669), 2, color);
+        let elapsed = LIFT + FRAME * i;
+        let captured = start + elapsed;
+        let signal = detector.detect(&image, elapsed);
+        let action = reel.observe(
+            captured,
+            true,
+            Frame {
+                seq: i as u64 + 1,
+                captured,
+                signal,
+            },
+        );
+        assert_eq!(
+            action,
+            if i == 5 {
+                Action::End("idle")
+            } else {
+                Action::Keep
+            }
+        );
+    }
+}
+
+// Two anglers on screen. The other player's sleeve satisfies the old catch
+// heuristic while the reel is still turning. This test never sends input.
+#[test]
+#[ignore = "set REEL_PAIR_VIDEO to the local 30fps two-angler recording"]
+fn replay_two_anglers() {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+    let source = std::env::var_os("REEL_PAIR_VIDEO").unwrap();
+    let width: usize = std::env::var("REEL_WIDTH")
+        .unwrap_or_else(|_| "1920".into())
+        .parse()
+        .unwrap();
+    let height = width * 9 / 16;
+    let filters = format!(
+        "trim=start_frame=210:end_frame=390,setpts=PTS-STARTPTS,scale={width}:{height}:flags=area"
+    );
+    let mut child = Command::new("ffmpeg")
+        .args(["-v", "error", "-threads", "2", "-i"])
+        .arg(source)
+        .args([
+            "-vf",
+            &filters,
+            "-fps_mode",
+            "passthrough",
+            "-frames:v",
+            "180",
+        ])
+        .args(["-pix_fmt", "bgra", "-f", "rawvideo", "-"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stream = child.stdout.take().unwrap();
+    let mut raw = vec![0; width * height * 4];
+    let mut image = vec![0; 1280 * 720 * 4];
+    let scale = Scaler::new(width, height);
+    let start = Instant::now();
+    let mut edges = Edges::default();
+    let mut detector = Detector::default();
+    let mut cast: Option<Reel> = None;
+    let mut held = false;
+    let mut events = Vec::new();
+    let mut result = None;
+    let mut false_catches = 0;
+    let mut red_frames = Vec::new();
+    for i in 210..390 {
+        stream.read_exact(&mut raw).unwrap();
+        if result.is_some() {
+            continue;
+        }
+        scale.render(&raw, Area(0, 0, width, height), &mut image);
+        let now = start + Duration::from_secs_f64(i as f64 / 30.0);
+        let Some(state) = cast.as_mut() else {
+            if edges.observe(vision::detect(&image), REEL, now) == Some(Prompt::Reel) {
+                cast = Some(Reel::new(now));
+                held = true;
+                events.push((i, Signal::Lift, Action::Down));
+            }
+            continue;
+        };
+        if (240..360).contains(&i) && caught(&image) {
+            false_catches += 1;
+        }
+        let signal = detector.detect(&image, now - state.start);
+        if signal == Signal::Red {
+            red_frames.push(i);
+        }
+        let frame = Frame {
+            seq: state.seq + 1,
+            captured: now,
+            signal,
+        };
+        let action = state.observe(now, held, frame);
+        match action {
+            Action::Keep => continue,
+            Action::End(reason) => result = Some((i, reason)),
+            Action::Up => held = false,
+            Action::Down => held = true,
+        }
+        state.changed = now;
+        events.push((i, signal, action));
+    }
+    assert!(child.wait().unwrap().success());
+    eprintln!("{width} false catch candidates={false_catches} actions={events:?}");
+    eprintln!("red frames {red_frames:?}");
+    assert!(red_frames.iter().all(|i| (302..=339).contains(i)));
+    assert_eq!(result, Some((361, "rod")));
+    assert!(matches!(
+        events.get(1),
+        Some((302..=308, Signal::Red, Action::Up))
+    ));
+    assert!(events
+        .iter()
+        .any(|(i, _, a)| *i > 310 && *a == Action::Down));
 }
 
 // Optional local fixture. Only the decoder reads the recording. No desktop

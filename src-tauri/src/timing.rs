@@ -45,10 +45,8 @@ pub(crate) mod assist {
     }
     pub(crate) const PULSE_DURATION: Duration = Duration::from_millis(20);
     pub(crate) const PULSE_POLL: Duration = Duration::from_millis(4);
-    // The interval starts after Z is released. Both values also appear in diagnostics.
+    // Each new press requires a fresh HUD sample captured after release.
     pub(crate) const FEED_HOLD_MS: u64 = 50;
-    pub(crate) const FEED_INTERVAL_MS: u64 = 1000;
-    pub(crate) const FEED_RANGE_MS: std::ops::RangeInclusive<u64> = 300..=60000;
     pub(crate) const TREE_POLL: Duration = Duration::from_millis(8);
     pub(crate) const TREE_NO_FRAME: Duration = Duration::from_secs(5);
 }

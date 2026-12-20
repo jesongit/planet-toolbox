@@ -34,6 +34,7 @@ pub(super) struct Detector {
     second: Vec<i32>,
 }
 const WIDTH: usize = 1280;
+const SHALLOW_SPAN: i32 = 256;
 fn pixel(image: &[u8], index: usize) -> &[u8] {
     &image[index * 4..][..3]
 }
@@ -141,9 +142,19 @@ impl Detector {
         }
         None
     }
+    // A distant fish can pull almost horizontally with no landing splash.
+    // Only use this path with a visible winding wheel. Require a long, sloped
+    // filament and independently verify both halves against the background.
+    pub(super) fn long_shallow_red(&mut self, image: &[u8]) -> bool {
+        self.find::<true, SHALLOW_SPAN>(image)
+    }
     fn find<const RED: bool, const SPAN: i32>(&mut self, image: &[u8]) -> bool {
         let short = SPAN < 48;
-        let (left, top, right, bottom) = if short {
+        let shallow = RED && SPAN == SHALLOW_SPAN;
+        let (left, top, right, bottom) = if shallow {
+            // The segment must cross the central band, clear of the HUD.
+            (328, 225, 960, 521)
+        } else if short {
             (410, 150, 870, 545)
         } else if RED {
             (80, 100, 1200, 580)
@@ -194,6 +205,25 @@ impl Detector {
                             (x, y, xx, yy)
                         };
                         let rise = tip_y - fish_y;
+                        if shallow {
+                            if (5..=24).contains(&rise)
+                                && self.verify::<true>(image, x, y, SPAN, yy - y)
+                            {
+                                let mid = (y + yy) / 2;
+                                if self.verify::<true>(image, x, y, SPAN / 2, mid - y)
+                                    && self.verify::<true>(
+                                        image,
+                                        x + SPAN / 2,
+                                        mid,
+                                        SPAN / 2,
+                                        yy - mid,
+                                    )
+                                {
+                                    return true;
+                                }
+                            }
+                            continue;
+                        }
                         if rise < 3
                             || !(461..820).contains(&tip_x)
                             || !(226..545).contains(&tip_y)

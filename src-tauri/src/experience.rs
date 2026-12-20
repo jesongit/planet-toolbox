@@ -51,12 +51,12 @@ const BUSY: u64 = 64;
 const FAULT: u64 = 128;
 const UNAVAILABLE: u64 = 256;
 const TREE: u64 = SKIP << 1;
-const EPOCH: u64 = TREE << 1;
-use crate::timing::assist::{
-    ABSENCE, CONFIRM_WAIT, FEED_HOLD_MS, FEED_INTERVAL_MS, IDLE_INTERVAL, MAX_AGE,
-};
-const _: () =
-    assert!((ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | TREE) == EPOCH - 1);
+const REEL_ACTIVE: u64 = TREE << 1;
+const EPOCH: u64 = REEL_ACTIVE << 1;
+use crate::timing::assist::{ABSENCE, CONFIRM_WAIT, FEED_HOLD_MS, IDLE_INTERVAL, MAX_AGE};
+const _: () = assert!(
+    (ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | TREE | REEL_ACTIVE) == EPOCH - 1
+);
 const EMPTY: &str = "食物不足，补充后将自动喂食";
 const RELEASE_ERROR: &str = "鼠标释放失败，体验优化已停用，请手动点击并松开左键";
 const WAIT: &str = "请将星布谷地切到前台";
@@ -70,8 +70,6 @@ pub struct Status {
     catching: bool,
     shell: bool,
     vault: bool,
-    #[serde(rename = "feedIntervalMs")]
-    feed_interval_ms: u64,
     feeding: bool,
     unlock: bool,
     dialogue: bool,
@@ -86,7 +84,8 @@ pub struct Status {
 #[derive(Default)]
 pub struct Control {
     persistence: Mutex<Persistence>,
-    feed_interval_ms: AtomicU64,
+    // Preserve older settings on save without using them to pace input.
+    legacy_feed_interval: OnceLock<Option<u64>>,
     gate: AtomicU64,
     tree_target: Mutex<Option<(usize, u32)>>,
     tree_key: AtomicU64,
@@ -102,25 +101,24 @@ pub struct Control {
     skip_error: Mutex<Option<&'static str>>,
 }
 impl Control {
-    fn feed_interval(&self) -> u64 {
-        let ms = self.feed_interval_ms.load(SeqCst);
-        if crate::timing::assist::FEED_RANGE_MS.contains(&ms) {
-            ms
-        } else {
-            FEED_INTERVAL_MS
-        }
-    }
     fn wake(&self) {
         if let Some(worker) = self.worker.get() {
             worker.unpark()
         }
     }
     fn update(&self, change: impl Fn(u64) -> u64) -> u64 {
+        self.update_unless(0, change)
+    }
+    // A declined shortcut must not change the generation of an active reel.
+    // Check the exclusion in the same CAS as the transition, including races.
+    fn update_unless(&self, blocked: u64, change: impl Fn(u64) -> u64) -> u64 {
         let mut skip_error = self.skip_error.lock().unwrap();
-        let old = self
-            .gate
-            .try_update(SeqCst, SeqCst, |v| Some(change(v).wrapping_add(EPOCH)))
-            .unwrap();
+        let old = match self.gate.try_update(SeqCst, SeqCst, |v| {
+            (v & blocked == 0).then(|| change(v).wrapping_add(EPOCH))
+        }) {
+            Ok(old) => old,
+            Err(current) => return current,
+        };
         if (old ^ self.gate.load(SeqCst)) & SKIP != 0 {
             *skip_error = None;
         }
@@ -150,9 +148,10 @@ impl Control {
         if self.gate.load(SeqCst) & TREE != 0 {
             return false;
         }
-        // Invalidate an outstanding lease without ever arming cooking over it.
+        // Do not arm cooking over another owner. Only a reel may keep its
+        // reservation through the rejected handoff, including a red-line UP.
         if self.reserved.swap(true, SeqCst) {
-            self.update(|v| v);
+            self.update_unless(REEL_ACTIVE, |v| v);
             return false;
         }
         let blocked = BUSY | CLOSED | COOKING | TREE;
@@ -187,7 +186,7 @@ impl Control {
         self.snapshot(self.persistence.lock().unwrap().clone())
     }
     fn snapshot(&self, persistence: Persistence) -> Status {
-        let token = self.gate.load(SeqCst) & !BUSY;
+        let token = self.gate.load(SeqCst) & !(BUSY | REEL_ACTIVE);
         let (epoch, text) = self.message.lock().unwrap().clone();
         let message = if token & FAULT != 0 {
             self.release_error()
@@ -212,7 +211,6 @@ impl Control {
             catching: token & CATCHING != 0,
             shell: token & SHELL != 0,
             vault: token & VAULT != 0,
-            feed_interval_ms: self.feed_interval(),
             feeding: token & FEEDING != 0,
             unlock: token & UNLOCK != 0,
             dialogue: token & DIALOGUE != 0,
@@ -224,14 +222,23 @@ impl Control {
     fn reserve(&self, token: u64) -> Option<Reservation<'_>> {
         self.reserve_action(token, true)
     }
+    fn reserve_reel(&self, token: u64) -> Option<Reservation<'_>> {
+        if token & (REEL | TREE) != REEL {
+            return None;
+        }
+        self.reserve_with(token, BUSY | REEL_ACTIVE)
+    }
     fn reserve_action(&self, token: u64, interrupt_scan: bool) -> Option<Reservation<'_>> {
+        self.reserve_with(token, if interrupt_scan { BUSY } else { 0 })
+    }
+    fn reserve_with(&self, token: u64, flags: u64) -> Option<Reservation<'_>> {
         if token & (CLOSED | COOKING | BUSY) != 0
             || token & (ACTIONS | TREE) == 0
             || self.reserved.swap(true, SeqCst)
         {
             return None;
         }
-        let expected = if interrupt_scan { token | BUSY } else { token };
+        let expected = token | flags;
         if self
             .gate
             .compare_exchange(token, expected, SeqCst, SeqCst)
@@ -240,7 +247,7 @@ impl Control {
             self.reserved.store(false, SeqCst);
             return None;
         }
-        if interrupt_scan && token & UNLOCK != 0 {
+        if flags & BUSY != 0 && token & UNLOCK != 0 {
             self.scanner.interrupt();
         }
         Some(Reservation(self, expected))
@@ -255,7 +262,7 @@ impl Reservation<'_> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if self.1 & BUSY != 0 {
-            self.0.gate.fetch_and(!BUSY, SeqCst);
+            self.0.gate.fetch_and(!(BUSY | REEL_ACTIVE), SeqCst);
         }
         self.0.reserved.store(false, SeqCst);
     }
@@ -277,13 +284,9 @@ pub fn experience_configure(
     dialogue: bool,
     shell: Option<bool>,
     skip: Option<bool>,
-    feed_interval_ms: Option<u64>,
 ) -> Result<Status, &'static str> {
-    if feed_interval_ms.is_some_and(|ms| !crate::timing::assist::FEED_RANGE_MS.contains(&ms)) {
-        return Err("喂食间隔须为 0.3 至 60 秒");
-    }
     let requested = Experience {
-        feed_interval_ms: Some(feed_interval_ms.unwrap_or_else(|| state.feed_interval())),
+        feed_interval_ms: state.legacy_feed_interval.get().copied().flatten(),
         reel,
         catching,
         shell: shell.unwrap_or(false),
@@ -301,13 +304,12 @@ impl Control {
     pub(crate) fn restore(&self, persistence: Persistence, settings: Option<Experience>) {
         let mut current = self.persistence.lock().unwrap();
         if let Some(value) = settings {
+            let _ = self.legacy_feed_interval.set(value.feed_interval_ms);
             self.apply(value);
         }
         *current = persistence;
     }
     fn apply(&self, value: Experience) {
-        self.feed_interval_ms
-            .store(value.feed_interval_ms.unwrap_or(FEED_INTERVAL_MS), SeqCst);
         let selected = [
             (value.reel, REEL),
             (value.catching, CATCHING),
@@ -385,7 +387,7 @@ pub fn shutdown(app: &AppHandle) {
     if let Some(state) = app.try_state::<Arc<Control>>() {
         state.update(|v| (v & !ENABLED) | CLOSED);
         // Never join a capture. Wait only for an already reserved input to return
-        // its button; its hooks run on the worker, independent of the UI loop.
+        // its button; input monitoring is independent of the UI loop.
         let deadline = Instant::now() + Duration::from_millis(450);
         while state.reserved.load(SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1))
@@ -483,8 +485,10 @@ impl InputRepeat {
         self.clock.wait(now, cost)
     }
 }
+#[derive(Default)]
 struct Feeding {
-    repeat: InputRepeat,
+    failed: bool,
+    readiness: feed::Readiness,
     empty: bool,
     // The alert latch survives monitor restarts and configuration changes. Only
     // a successfully injected feeding press can start a new shortage cycle.
@@ -497,27 +501,56 @@ enum FeedAction {
     Notify,
     Press,
 }
-impl Default for Feeding {
-    fn default() -> Self {
-        let mut repeat = InputRepeat::default();
-        repeat
-            .clock
-            .set_interval(Duration::from_millis(FEED_INTERVAL_MS));
-        Self {
-            repeat,
-            empty: false,
-            notified: false,
-            restock_seen: false,
-        }
-    }
-}
 impl Feeding {
-    fn observe(&mut self, hungry: bool, empty: bool, allowed: bool, now: Instant) -> FeedAction {
+    fn interrupt(&mut self) {
+        self.readiness.reset();
+        self.restock_seen = false;
+    }
+    // Confirmation can arrive after the low number has already disappeared.
+    // Both modes use the same press gate and the same success notification.
+    fn decide(
+        &mut self,
+        hungry: bool,
+        empty: bool,
+        allowed: bool,
+        availability: &feed::Availability,
+    ) -> FeedAction {
+        if availability.confirmed {
+            diag::hit(Feature::FeedConfirmed);
+            Assist::Feed.report("喂食成功");
+        }
+        if empty || !allowed {
+            self.readiness.reset();
+        }
+        let action = self.observe(
+            hungry,
+            empty,
+            allowed && availability.ready && !availability.consuming,
+        );
+        if hungry && action != FeedAction::Press && diag::is_enabled() {
+            let reason = if empty {
+                Reason::NoFood
+            } else if availability.consuming {
+                Reason::Consuming
+            } else if !allowed {
+                Reason::Conflict
+            } else if !availability.ready {
+                Reason::FeedWait
+            } else if self.failed {
+                Reason::Suppressed
+            } else {
+                Reason::Confirm
+            };
+            diag::blocked(Feature::Feed, reason);
+        }
+        action
+    }
+    fn observe(&mut self, hungry: bool, empty: bool, allowed: bool) -> FeedAction {
         self.empty = hungry && empty;
         let previous_restock =
             std::mem::replace(&mut self.restock_seen, hungry && !empty && allowed);
         if self.empty {
-            self.repeat.failed = false;
+            self.failed = false;
             return if std::mem::replace(&mut self.notified, true) {
                 FeedAction::None
             } else {
@@ -526,26 +559,29 @@ impl Feeding {
         }
         if !hungry || !allowed {
             if !hungry {
-                self.repeat.failed = false;
+                self.failed = false;
             }
             return FeedAction::None;
         }
         // A single missed cutlery glyph must not turn into a spurious Z and
-        // rearm the notification. Normal feeding still starts on its first frame.
-        if self.repeat.ready(now) && (!self.notified || previous_restock) {
+        // rearm the notification. Restock requires two eligible frames.
+        if !self.failed && (!self.notified || previous_restock) {
             FeedAction::Press
         } else {
             FeedAction::None
         }
     }
-    fn finish(&mut self, result: input::FeedResult, sent: Instant) {
-        self.repeat.finish(result, sent);
+    fn finish(&mut self, result: input::FeedResult) {
         if result == input::FeedResult::Handled {
+            self.readiness.sent();
             self.notified = false;
+        } else {
+            self.readiness.reset();
+            self.failed |= result == input::FeedResult::Failed;
         }
     }
     fn message(&self) -> &'static str {
-        if self.repeat.failed {
+        if self.failed {
             "系统未接受 Z 键输入"
         } else if self.empty {
             EMPTY
@@ -631,7 +667,7 @@ fn black_frame(bgra: &[u8]) -> bool {
 impl Edges {
     // A missing/stale frame or window transition is not evidence of disappearance.
     fn interrupt(&mut self) {
-        self.feeding.restock_seen = false;
+        self.feeding.interrupt();
         self.interrupt_prompts();
     }
     fn interrupt_prompts(&mut self) {
@@ -768,6 +804,17 @@ fn mouse_error(feature: Feature, error: &str, game: &Game, captured: Instant) {
 fn idle_wait(elapsed: Duration) -> Duration {
     IDLE_INTERVAL.saturating_sub(elapsed)
 }
+// A queued sample or an empty poll cannot authorize a press. Do not mistake
+// either for loss of the HUD until the last accepted evidence actually expires.
+fn awaiting_feed_frame(
+    last: Option<Instant>,
+    released: Instant,
+    captured: Option<Instant>,
+    now: Instant,
+) -> bool {
+    last.is_some_and(|at| now.saturating_duration_since(at) <= MAX_AGE)
+        && captured.is_none_or(|at| at <= released)
+}
 fn fresh_frame(
     seq: u64,
     after: Instant,
@@ -801,7 +848,9 @@ fn monitor(
         token & SKIP != 0,
     )?;
     let mut seq = 0;
+    let reel_listener = (token & REEL != 0).then(input::ReelListener::new);
     let mut after = Instant::now();
+    let mut feed_frame = None;
     state.report(token, "");
     while state.gate.load(SeqCst) == token {
         let round = Instant::now();
@@ -811,13 +860,31 @@ fn monitor(
             return Err(win::MOVED);
         }
         let full_before = region.is_none() || game.valid();
-        let before = if token & (REEL | DIALOGUE | SKIP) != 0 {
+        let before = if token & (DIALOGUE | SKIP) != 0 {
             input::last_input()
         } else {
             None
         };
         let request = state.scanner.request(token, &game);
-        let Some(frame) = source.next_with_raw(request.as_ref().map(|r| r.rect()))? else {
+        let sample = source.next_with_raw(request.as_ref().map(|r| r.rect()))?;
+        let received = Instant::now();
+        if awaiting_feed_frame(
+            feed_frame,
+            after,
+            sample.as_ref().map(|f| f.captured),
+            received,
+        ) {
+            edges.interrupt_prompts();
+            thread::park_timeout(crate::timing::assist::PULSE_POLL);
+            continue;
+        }
+        if feed_frame
+            .take()
+            .is_some_and(|last| received.saturating_duration_since(last) > MAX_AGE)
+        {
+            edges.feeding.interrupt();
+        }
+        let Some(frame) = sample else {
             diag::blocked(Feature::Experience, Reason::Empty);
             edges.interrupt();
             thread::park_timeout(idle_wait(round.elapsed()));
@@ -845,6 +912,13 @@ fn monitor(
         } else {
             vision::detect(frame.bgra)
         };
+        // Keep any manual left transition across both prompt captures, even
+        // if an intervening readback is empty or the HUD is partly covered.
+        if !feed_only {
+            if let Some(Ok(listener)) = &reel_listener {
+                listener.observe_prompt(icons[0]);
+            }
+        }
         // A Z hint alone is part of the normal HUD. It must never participate in
         // mouse conflict detection or suppress another action.
         let arrow = if !feed_only && token & (DIALOGUE | SKIP) != 0 {
@@ -896,19 +970,19 @@ fn monitor(
             record_hits(hits, Some(Reason::Cancelled));
             break;
         }
+        let availability = if token & FEEDING != 0 {
+            edges
+                .feeding
+                .readiness
+                .observe(frame.bgra, frame.captured, detected)
+        } else {
+            feed::Availability::default()
+        };
         let now = Instant::now();
         let cost = now.duration_since(round);
-        let action = edges.feeding.observe(detected, empty, check_feed, now);
-        if hits & FEEDING != 0 && action != FeedAction::Press {
-            let reason = if empty {
-                Reason::NoFood
-            } else if !check_feed {
-                Reason::Conflict
-            } else {
-                wait_reason(&edges.feeding.repeat, now)
-            };
-            diag::blocked(Feature::Feed, reason);
-        }
+        let action = edges
+            .feeding
+            .decide(detected, empty, check_feed, &availability);
         if action == FeedAction::Notify {
             diag::hit(Feature::FoodNotice);
             let handle = app.clone();
@@ -1072,11 +1146,14 @@ fn monitor(
             prompt
         } {
             if prompt == Prompt::Reel {
-                let Some(lease) = state.reserve(token) else {
+                let Some(lease) = state.reserve_reel(token) else {
                     diag::blocked(Feature::Reel, Reason::Busy);
                     break;
                 };
-                let result = input::reel(&lease, &game, frame.captured, before);
+                let result = match reel_listener.as_ref() {
+                    Some(Ok(listener)) => input::reel(&lease, &game, frame.captured, listener),
+                    _ => Err(input::NO_LISTENER),
+                };
                 drop(lease);
                 if let Err(error) = result {
                     mouse_error(Feature::Reel, error, &game, frame.captured);
@@ -1143,24 +1220,17 @@ fn monitor(
             };
             let result = input::perform_feed(&lease, &game, frame.captured);
             drop(lease);
-            edges.interrupt();
+            edges.interrupt_prompts();
             after = Instant::now();
-            edges.feeding.finish(result, after);
+            edges.feeding.finish(result);
             if result == input::FeedResult::Handled {
-                wait = Some(edges.feeding.repeat.wait(after, cost).min(IDLE_INTERVAL));
-                Assist::Feed.report("补充体力");
+                // The completed hold already paced this iteration. Request the next
+                // frame immediately; fresh_frame rejects anything captured before UP.
+                feed_frame = Some(frame.captured);
+                wait = Some(Duration::ZERO);
             }
             state.report(token, edges.feeding.message());
         } else if check_feed || !icons.iter().any(|&v| v) {
-            if detected && !empty && !edges.feeding.repeat.failed {
-                wait = Some(
-                    edges
-                        .feeding
-                        .repeat
-                        .wait(Instant::now(), cost)
-                        .min(IDLE_INTERVAL),
-                );
-            }
             state.report(
                 token,
                 if detected {
@@ -1191,11 +1261,6 @@ fn run(state: &Control, app: &AppHandle) {
         if token & CLOSED != 0 {
             return;
         }
-        edges
-            .feeding
-            .repeat
-            .clock
-            .set_interval(Duration::from_millis(state.feed_interval()));
         if token & TREE != 0 {
             edges.interrupt();
             tree::run(state, token, &mut edges.feeding, app);
@@ -1203,7 +1268,7 @@ fn run(state: &Control, app: &AppHandle) {
         }
         if token & FEEDING == 0 {
             edges.feeding.empty = false;
-            edges.feeding.repeat.failed = false;
+            edges.feeding.failed = false;
         }
         if token & ACTIONS == 0 || token & COOKING != 0 {
             thread::park();
@@ -1234,21 +1299,14 @@ fn run(state: &Control, app: &AppHandle) {
 mod tests {
     use super::*;
     #[test]
-    fn feed_interval_does_not_change_other_actions() {
+    fn repeated_feeding_does_not_change_other_action_deadlines() {
         let start = Instant::now();
         let mut f = Feeding::default();
-        f.finish(input::FeedResult::Handled, start);
         let mut other = Repeat::default();
         other.sent(start);
+        f.finish(input::FeedResult::Handled);
+        assert!(!other.ready(start));
         assert!(other.ready(start + Duration::from_millis(50)));
-        assert_eq!(
-            f.observe(true, false, true, start + Duration::from_millis(999)),
-            FeedAction::None
-        );
-        assert_eq!(
-            f.observe(true, false, true, start + Duration::from_millis(1000)),
-            FeedAction::Press
-        );
     }
 
     #[test]
@@ -1270,6 +1328,7 @@ mod tests {
         let mut ready = Persistence::default();
         ready.settings_ready = true;
         state.restore(ready, Some(all));
+        assert_eq!(state.legacy_feed_interval.get(), Some(&Some(1250)));
         // Without a scanner thread, even a saved opt-in cannot start unlock.
         assert_eq!(state.gate.load(SeqCst) & ENABLED, ACTIONS);
         let off = Experience::default();
@@ -1346,6 +1405,23 @@ mod tests {
             state.gate.store(SKIP | COOKING | flag, SeqCst);
             assert!(state.cooking_skip().is_none());
         }
+    }
+    #[test]
+    fn queued_or_empty_polls_do_not_end_a_burst_or_extend_its_deadline() {
+        let last = Instant::now();
+        let released = last + Duration::from_millis(FEED_HOLD_MS);
+        let next = released + Duration::from_millis(1);
+        for queued in [None, Some(last), Some(released)] {
+            assert!(awaiting_feed_frame(Some(last), released, queued, next));
+            assert!(!awaiting_feed_frame(None, released, queued, next));
+            assert!(!awaiting_feed_frame(
+                Some(last),
+                released,
+                queued,
+                last + MAX_AGE + Duration::from_millis(1)
+            ));
+        }
+        assert!(!awaiting_feed_frame(Some(last), released, Some(next), next));
     }
     #[test]
     fn only_fresh_complete_frames_and_visible_pixels_can_confirm_a_prompt() {
@@ -1562,6 +1638,29 @@ mod tests {
         }
     }
     #[test]
+    fn reel_lease_survives_shortcut_refusal_until_disabled_or_released() {
+        let state = Control::default();
+        state.update(|_| REEL | SKIP);
+        let token = state.gate.load(SeqCst);
+        let lease = state.reserve_reel(token).unwrap();
+        for down in [false, true, false] {
+            state.down.store(down, SeqCst);
+            assert!(!state.pause());
+            assert!(lease.valid());
+            assert!(state.reserve(token).is_none());
+            assert!(state.status().reel);
+        }
+        state.update(|v| v & !REEL);
+        assert!(!lease.valid());
+        drop(lease);
+        assert_eq!(
+            state.gate.load(SeqCst) & (REEL_ACTIVE | BUSY | ENABLED),
+            SKIP
+        );
+        assert!(state.pause());
+    }
+
+    #[test]
     fn outside_or_occupied_can_retry_but_manual_release_cannot() {
         let mut edges = Edges::default();
         let now = Instant::now();
@@ -1674,53 +1773,89 @@ mod tests {
     }
 
     #[test]
-    fn feeding_repeats_while_low_and_stops_on_first_clear_frame() {
-        let state = Control::default();
-        assert_eq!(state.feed_interval(), 1000);
-        state.apply(Experience {
-            feed_interval_ms: Some(1250),
-            ..Experience::default()
-        });
-        assert_eq!(state.feed_interval(), 1250);
-        let mut f = Feeding::default();
-        f.repeat
-            .clock
-            .set_interval(Duration::from_millis(state.feed_interval()));
+    fn running_allows_immediate_feed_and_cup_confirms_even_without_low_stamina() {
+        let mut edges = Edges::default();
         let start = Instant::now();
-        for i in 0..5 {
-            let at = start + Duration::from_millis(i * 1250);
-            assert_eq!(f.observe(true, false, true, at), FeedAction::Press);
-            f.finish(input::FeedResult::Handled, at);
+        let at = |ms| start + Duration::from_millis(ms);
+        let step = |edges: &mut Edges, ms, hungry, running, cup| {
+            let f = &mut edges.feeding;
+            let icons = feed::Icons { running, cup };
+            let available = f.readiness.observe_sample(icons, at(ms), hungry);
+            let action = f.decide(hungry, false, true, &available);
+            (action, available.confirmed)
+        };
+        assert_eq!(
+            step(&mut edges, 0, true, false, false),
+            (FeedAction::None, false)
+        );
+        assert_eq!(
+            step(&mut edges, 80, true, true, false),
+            (FeedAction::Press, false)
+        );
+        edges.interrupt();
+        assert_eq!(
+            step(&mut edges, 160, true, false, false),
+            (FeedAction::None, false)
+        );
+        assert_eq!(
+            step(&mut edges, 240, true, true, false),
+            (FeedAction::Press, false)
+        );
+        edges.feeding.finish(input::FeedResult::Handled);
+        assert_eq!(
+            step(&mut edges, 320, false, true, true),
+            (FeedAction::None, true)
+        );
+        for ms in (400..=2800).step_by(80) {
             assert_eq!(
-                f.observe(true, false, true, at + Duration::from_millis(1249)),
-                FeedAction::None
+                step(&mut edges, ms, false, true, true),
+                (FeedAction::None, false)
             );
         }
-        assert_eq!(
-            f.observe(false, false, true, start + Duration::from_secs(10)),
-            FeedAction::None
-        );
     }
     #[test]
-    fn feeding_schedules_from_send_completion_not_previous_deadline() {
-        let mut f = Feeding::default();
-        f.repeat.clock.set_interval(Duration::from_millis(300));
-        let origin = Instant::now();
-        let at = |ms| origin + Duration::from_millis(ms);
-        let mut pressed = Vec::new();
-        for ms in [0, 1, 50, 300, 301, 302, 603, 604, 2025, 2026, 2326, 2327] {
-            if f.observe(true, false, true, at(ms)) == FeedAction::Press {
-                pressed.push(ms);
-                f.repeat.finish(input::FeedResult::Handled, at(ms + 2));
+    fn feeding_repeats_on_every_new_frame_until_clear_or_empty() {
+        for empty in [false, true] {
+            let mut f = Feeding::default();
+            let start = Instant::now();
+            let mut step = |ms, low, running, missing| {
+                let icons = feed::Icons {
+                    running,
+                    cup: false,
+                };
+                let a = f
+                    .readiness
+                    .observe_sample(icons, start + Duration::from_millis(ms), low);
+                let action = f.decide(low, missing, true, &a);
+                if action == FeedAction::Press {
+                    f.finish(input::FeedResult::Handled);
+                }
+                action
+            };
+            for ms in [0, 51, 102, 153] {
+                assert_eq!(step(ms, true, ms == 0, false), FeedAction::Press);
             }
+            assert_eq!(
+                step(204, empty, false, empty),
+                if empty {
+                    FeedAction::Notify
+                } else {
+                    FeedAction::None
+                }
+            );
+            for ms in [260, 320] {
+                assert_eq!(step(ms, true, false, false), FeedAction::None);
+            }
+            assert_eq!(
+                step(380, true, true, false),
+                if empty {
+                    FeedAction::None
+                } else {
+                    FeedAction::Press
+                }
+            );
+            assert_eq!(step(440, true, true, false), FeedAction::Press);
         }
-        assert_eq!(pressed, [0, 302, 604, 2025, 2327]);
-        assert_eq!(
-            f.repeat.wait(at(2329), Duration::from_millis(9)),
-            Duration::from_millis(291)
-        );
-        assert_eq!(f.observe(false, false, true, at(3028)), FeedAction::None);
-        assert_eq!(f.observe(true, false, true, at(3029)), FeedAction::Press);
     }
     #[test]
     fn covered_prompts_cannot_keep_evidence_but_clear_food_hud_still_works() {
@@ -1734,85 +1869,48 @@ mod tests {
         assert_eq!((r.left, r.top, r.right, r.bottom), (-2560, 980, 0, 1340));
         let mut e = Edges::default();
         let now = Instant::now();
-        assert_eq!(e.feeding.observe(true, true, true, now), FeedAction::Notify);
-        assert_eq!(e.feeding.observe(true, false, true, now), FeedAction::None);
+        assert_eq!(e.feeding.observe(true, true, true), FeedAction::Notify);
+        assert_eq!(e.feeding.observe(true, false, true), FeedAction::None);
         e.arrow.previous = Some((640, 702));
         e.reel_previous = true;
         e.interrupt_prompts();
         assert_eq!(e.arrow.observe(Some((640, 702)), now), None);
         assert_eq!(e.observe([true, false, false, false], ENABLED, now), None);
-        assert_eq!(e.feeding.observe(true, false, true, now), FeedAction::Press);
+        assert_eq!(e.feeding.observe(true, false, true), FeedAction::Press);
     }
     #[test]
     fn food_restock_resumes_without_disabling_or_repeating_the_notice() {
         let mut edges = Edges::default();
-        let now = Instant::now();
         let state = Control::default();
         state.update(|_| ENABLED);
-        assert_eq!(
-            edges.feeding.observe(false, true, true, now),
-            FeedAction::None
-        );
-        assert_eq!(
-            edges.feeding.observe(true, true, true, now),
-            FeedAction::Notify
-        );
+        assert_eq!(edges.feeding.observe(false, true, true), FeedAction::None);
+        assert_eq!(edges.feeding.observe(true, true, true), FeedAction::Notify);
         for ms in [1, 50, 500, 3000] {
             assert!(!edges.usable(&[0, 0, 0, 255], Duration::from_millis(ms)));
             edges.interrupt();
-            assert_eq!(
-                edges
-                    .feeding
-                    .observe(true, true, true, now + Duration::from_millis(ms)),
-                FeedAction::None
-            );
+            assert_eq!(edges.feeding.observe(true, true, true), FeedAction::None);
             assert_eq!(edges.feeding.message(), EMPTY);
         }
         assert_eq!(state.gate.load(SeqCst) & ENABLED, ENABLED);
-        let then = now + Duration::from_secs(4);
-        assert_eq!(
-            edges.feeding.observe(true, false, true, then),
-            FeedAction::None
-        );
+        assert_eq!(edges.feeding.observe(true, false, true), FeedAction::None);
         assert_eq!(edges.feeding.message(), "");
-        let then = then + Duration::from_millis(32);
-        assert_eq!(
-            edges.feeding.observe(true, false, true, then),
-            FeedAction::Press
-        );
-        edges.feeding.finish(input::FeedResult::Handled, then);
-        assert_eq!(
-            edges.feeding.observe(true, true, true, then),
-            FeedAction::Notify
-        );
-        assert_eq!(
-            edges.feeding.observe(false, false, true, then),
-            FeedAction::None
-        );
+        assert_eq!(edges.feeding.observe(true, false, true), FeedAction::Press);
+        edges.feeding.finish(input::FeedResult::Handled);
+        assert_eq!(edges.feeding.observe(true, true, true), FeedAction::Notify);
+        assert_eq!(edges.feeding.observe(false, false, true), FeedAction::None);
     }
     #[test]
     fn only_an_accepted_feed_rearms_shortage_even_across_restarts() {
         let mut e = Edges::default();
-        let origin = Instant::now();
-        let at = |ms| origin + Duration::from_millis(ms);
-        assert_eq!(
-            e.feeding.observe(true, true, true, origin),
-            FeedAction::Notify
-        );
-        e.feeding.observe(false, false, true, at(40));
+        assert_eq!(e.feeding.observe(true, true, true), FeedAction::Notify);
+        e.feeding.observe(false, false, true);
         assert!(!e.usable(&[0, 0, 0, 255], Duration::from_millis(200)));
-        e.feeding.observe(false, false, true, at(280));
-        assert_eq!(
-            e.feeding.observe(true, true, true, at(320)),
-            FeedAction::None
-        );
-        e.feeding.observe(false, false, true, at(400));
-        e.feeding.observe(false, false, true, at(520));
+        e.feeding.observe(false, false, true);
+        assert_eq!(e.feeding.observe(true, true, true), FeedAction::None);
+        e.feeding.observe(false, false, true);
+        e.feeding.observe(false, false, true);
         assert_eq!(e.feeding.message(), "");
-        assert_eq!(
-            e.feeding.observe(true, true, true, at(560)),
-            FeedAction::None
-        );
+        assert_eq!(e.feeding.observe(true, true, true), FeedAction::None);
         for result in [
             input::FeedResult::Deferred,
             input::FeedResult::Failed,
@@ -1820,38 +1918,36 @@ mod tests {
         ] {
             e.interrupt();
             e.feeding.empty = false; // switch off and back on
-            let now = Instant::now() + Duration::from_secs(2);
-            assert_eq!(e.feeding.observe(true, true, true, now), FeedAction::None);
+            assert_eq!(e.feeding.observe(true, true, true), FeedAction::None);
             assert_eq!(e.feeding.message(), EMPTY);
-            assert_eq!(e.feeding.observe(true, false, true, now), FeedAction::None);
-            assert_eq!(e.feeding.observe(true, true, true, now), FeedAction::None);
-            assert_eq!(e.feeding.observe(true, false, true, now), FeedAction::None);
+            assert_eq!(e.feeding.observe(true, false, true), FeedAction::None);
+            assert_eq!(e.feeding.observe(true, true, true), FeedAction::None);
+            assert_eq!(e.feeding.observe(true, false, true), FeedAction::None);
             e.interrupt();
-            assert_eq!(e.feeding.observe(true, false, true, now), FeedAction::None);
-            assert_eq!(e.feeding.observe(true, false, false, now), FeedAction::None);
-            assert_eq!(e.feeding.observe(true, false, true, now), FeedAction::None);
-            assert_eq!(e.feeding.observe(true, false, true, now), FeedAction::Press);
-            e.feeding.finish(result, now);
+            assert_eq!(e.feeding.observe(true, false, true), FeedAction::None);
+            assert_eq!(e.feeding.observe(true, false, false), FeedAction::None);
+            assert_eq!(e.feeding.observe(true, false, true), FeedAction::None);
+            assert_eq!(e.feeding.observe(true, false, true), FeedAction::Press);
+            e.feeding.finish(result);
             let expected = if result == input::FeedResult::Handled {
                 FeedAction::Notify
             } else {
                 FeedAction::None
             };
-            assert_eq!(e.feeding.observe(true, true, true, now), expected);
+            assert_eq!(e.feeding.observe(true, true, true), expected);
         }
     }
     #[test]
     fn conflict_and_deferred_input_never_queue_a_press() {
         let mut f = Feeding::default();
-        let now = Instant::now();
-        assert_eq!(f.observe(true, false, false, now), FeedAction::None);
-        f.repeat.finish(input::FeedResult::Deferred, now);
-        assert_eq!(f.observe(false, false, true, now), FeedAction::None);
-        assert_eq!(f.observe(true, false, true, now), FeedAction::Press);
-        f.repeat.finish(input::FeedResult::Failed, now);
-        assert_eq!(f.observe(true, false, true, now), FeedAction::None);
+        assert_eq!(f.observe(true, false, false), FeedAction::None);
+        f.finish(input::FeedResult::Deferred);
+        assert_eq!(f.observe(false, false, true), FeedAction::None);
+        assert_eq!(f.observe(true, false, true), FeedAction::Press);
+        f.finish(input::FeedResult::Failed);
+        assert_eq!(f.observe(true, false, true), FeedAction::None);
         assert!(!f.message().is_empty());
-        assert_eq!(f.observe(false, false, true, now), FeedAction::None);
+        assert_eq!(f.observe(false, false, true), FeedAction::None);
         assert_eq!(f.message(), "");
     }
     #[test]

@@ -27,21 +27,19 @@ pub(crate) fn stop_tree(app: &AppHandle) -> bool {
     true
 }
 
+const TREE_BLOCKED: u64 = COOKING | CLOSED | FAULT | UNAVAILABLE | TREE | REEL_ACTIVE;
+fn request_tree(state: &Control) -> u64 {
+    state.update_unless(TREE_BLOCKED, |v| v | TREE)
+}
 pub(crate) fn start_tree(app: &AppHandle, hwnd: usize, pid: u32) {
     let Some(state) = app.try_state::<Arc<Control>>() else {
         return;
     };
     let mut target = state.tree_target.lock().unwrap();
-    let blocked = COOKING | CLOSED | FAULT | UNAVAILABLE | TREE;
-    let current = state.gate.load(SeqCst);
-    let prior = if current & blocked == 0 {
-        state.update(|v| if v & blocked == 0 { v | TREE } else { v })
-    } else {
-        current
-    };
+    let prior = request_tree(&state);
     let message = if prior & COOKING != 0 {
         "请先停止自动烹饪"
-    } else if prior & blocked != 0 {
+    } else if prior & TREE_BLOCKED != 0 {
         "自动砍树暂不可用"
     } else {
         *target = Some((hwnd, pid));
@@ -171,6 +169,7 @@ struct Reading {
     captured: Instant,
     low: Option<bool>,
     empty: bool,
+    icons: feed::Icons,
 }
 impl Reading {
     // Stamina is transient. A usable frame without the low-stamina glyph
@@ -182,10 +181,40 @@ impl Reading {
             captured,
             low,
             empty: low == Some(true) && feed::no_food(pixels),
+            icons: if low.is_some() {
+                feed::read(pixels)
+            } else {
+                feed::Icons::default()
+            },
         }
     }
 }
-type Sample = Result<Reading, &'static str>;
+
+impl Progress {
+    fn missing(&mut self, feeding: &mut Feeding) {
+        self.observe(None);
+        feeding.interrupt();
+    }
+
+    fn sample(
+        &mut self,
+        reading: Reading,
+        feeding: &mut Feeding,
+    ) -> Option<(bool, bool, feed::Availability)> {
+        let Some(low) = reading.low else {
+            self.missing(feeding);
+            return None;
+        };
+        let availability = feeding
+            .readiness
+            .observe_sample(reading.icons, reading.captured, low);
+        // Stop a running chop as soon as stamina is low, even before Z is eligible.
+        // A hidden number during consumption is not a clear frame for restarting.
+        self.observe(Some(low || availability.consuming));
+        Some((low, reading.empty, availability))
+    }
+}
+type Sample = Result<Option<Reading>, &'static str>;
 fn sample(
     hwnd: usize,
     rect: RECT,
@@ -195,10 +224,9 @@ fn sample(
     let mut source = Source::tree(hwnd as HWND, rect, hud)?;
     while !done.load(SeqCst) {
         let start = Instant::now();
-        let reading = match source.next()? {
-            Some(frame) => Reading::from_pixels(frame.captured, frame.bgra),
-            None => Reading::from_pixels(start, &[]),
-        };
+        let reading = source
+            .next()?
+            .map(|frame| Reading::from_pixels(frame.captured, frame.bgra));
         if tx.send(Ok(reading)).is_err() {
             break;
         }
@@ -233,26 +261,41 @@ fn drive(
     let mut after = Instant::now();
     let mut seen = after;
     let mut last = after;
+    let mut confirmed = false;
     while lease.valid() {
         if !game.valid_for_feed() || !input::pointer_in_game(game) {
             return Err(LOST);
         }
         let mut low = None;
         match rx.try_recv() {
-            Ok(result) => {
-                let reading = result?;
-                if reading.captured > after && reading.captured.elapsed() <= MAX_AGE {
+            Ok(Err(reason)) => return Err(reason),
+            Ok(Ok(None)) => {
+                // Only a just-completed press may survive a brief empty poll.
+                // No active tree input is held while waiting for that sample.
+                if after <= last {
+                    progress.missing(feeding);
+                    confirmed = false;
+                    show(cycle, progress.index, "暂停 · 等待画面");
+                }
+            }
+            Ok(Ok(Some(reading))) => {
+                // Discard frames captured during the press; they cannot confirm,
+                // retry or erase the attempt just completed on the input thread.
+                if reading.captured <= last || reading.captured.elapsed() > MAX_AGE {
+                    progress.missing(feeding);
+                    confirmed = false;
+                } else if reading.captured > after {
                     if reading.captured.saturating_duration_since(last) > MAX_AGE {
-                        progress.observe(None);
+                        progress.missing(feeding);
+                        confirmed = false;
                     }
                     last = reading.captured;
-                    if reading.low.is_some() {
+                    low = progress.sample(reading, feeding);
+                    if low.is_some() {
                         seen = last;
+                    } else {
+                        confirmed = false;
                     }
-                    progress.observe(reading.low);
-                    low = reading.low.map(|value| (value, reading.empty));
-                } else {
-                    progress.observe(None);
                 }
             }
             Err(TryRecvError::Disconnected) => return Err(NO_FRAME),
@@ -260,10 +303,9 @@ fn drive(
         }
         let stale = last.elapsed() > MAX_AGE;
         if stale {
-            progress.observe(None);
-        }
-        if progress.clear == 0 && low.is_none() {
-            feeding.restock_seen = false;
+            progress.missing(feeding);
+            low = None;
+            confirmed = false;
         }
         if seen.elapsed() > TREE_NO_FRAME {
             return Err(NO_FRAME);
@@ -280,11 +322,12 @@ fn drive(
                 break;
             }
         }
-        if let Some((hungry, empty)) = low {
+        if let Some((hungry, empty, availability)) = low {
+            confirmed = availability.confirmed || (confirmed && availability.consuming);
             if hungry {
                 diag::hit(Feature::Feed);
             }
-            match feeding.observe(hungry, empty, true, Instant::now()) {
+            match feeding.decide(hungry, empty, true, &availability) {
                 FeedAction::Notify => {
                     let token = lease.1;
                     let handle = app.clone();
@@ -298,23 +341,30 @@ fn drive(
                 }
                 FeedAction::Press => {
                     let result = input::perform_feed(lease, game, last);
-                    after = Instant::now();
-                    feeding.finish(result, after);
+                    after = if result == input::FeedResult::Handled {
+                        Instant::now()
+                    } else {
+                        last
+                    };
+                    feeding.finish(result);
                     if result == input::FeedResult::Failed {
                         return Err("自动砍树已停止，喂食按键发送失败");
                     }
                 }
-                FeedAction::None if hungry && !empty => {
-                    diag::blocked(Feature::Feed, wait_reason(&feeding.repeat, Instant::now()))
-                }
-                _ => (),
+                FeedAction::None => (),
             }
-            if hungry {
+            if hungry || availability.consuming {
                 show(
                     cycle,
                     progress.index,
                     if empty {
                         "暂停 · 请补充食物"
+                    } else if confirmed {
+                        "暂停 · 喂食成功"
+                    } else if availability.consuming {
+                        "暂停 · 进食中"
+                    } else if !availability.ready {
+                        "暂停 · 等待喂食"
                     } else {
                         "暂停 · 自动喂食"
                     },
@@ -428,6 +478,53 @@ mod tests {
         }
     }
     #[test]
+    fn low_stamina_pauses_before_ready_and_consuming_holds_the_pause() {
+        let mut p = Progress {
+            clear: 2,
+            ..Default::default()
+        };
+        let mut f = Feeding::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let frame = |ms, low, running, cup| Reading {
+            captured: at(ms),
+            low: Some(low),
+            empty: false,
+            icons: feed::Icons { running, cup },
+        };
+        let (_, _, a) = p.sample(frame(0, true, false, false), &mut f).unwrap();
+        assert_eq!(p.clear, 0);
+        assert_eq!(f.decide(true, false, true, &a), FeedAction::None);
+        p.missing(&mut f);
+        let (_, _, a) = p.sample(frame(80, true, true, false), &mut f).unwrap();
+        assert_eq!(p.clear, 0);
+        assert_eq!(f.decide(true, false, true, &a), FeedAction::Press);
+        f.finish(input::FeedResult::Handled);
+        // A successful press starts the burst; another fresh low frame is enough.
+        let (_, _, a) = p.sample(frame(160, true, false, false), &mut f).unwrap();
+        assert_eq!(f.decide(true, false, true, &a), FeedAction::Press);
+        f.finish(input::FeedResult::Handled);
+        for ms in (240..=2560).step_by(80) {
+            let (_, _, a) = p.sample(frame(ms, true, true, true), &mut f).unwrap();
+            assert_eq!(a.confirmed, ms == 240);
+            assert!(a.consuming);
+            assert_eq!(p.clear, 0);
+            assert_eq!(f.decide(true, false, true, &a), FeedAction::None);
+        }
+        // The low number can outlast the cup.
+        for ms in (2640..=3440).step_by(80) {
+            let (_, _, a) = p.sample(frame(ms, true, true, false), &mut f).unwrap();
+            assert_eq!(p.clear, 0);
+            assert_eq!(f.decide(true, false, true, &a), FeedAction::None);
+        }
+        p.sample(frame(3520, false, true, false), &mut f).unwrap();
+        assert_eq!(p.clear, 1);
+        p.sample(frame(3600, false, true, false), &mut f).unwrap();
+        assert_eq!(p.clear, 2);
+        let (_, _, a) = p.sample(frame(3680, true, true, false), &mut f).unwrap();
+        assert_eq!(f.decide(true, false, true, &a), FeedAction::Press);
+    }
+    #[test]
     fn missing_sample_interrupts_hold_until_two_new_confirmations() {
         let start = Instant::now();
         let mut p = Progress {
@@ -491,11 +588,11 @@ mod tests {
         assert_eq!(p.clear, 0);
         p.pause(start + Duration::from_millis(700));
         let mut f = Feeding::default();
-        assert_eq!(f.observe(true, true, true, start), FeedAction::Notify);
-        assert_eq!(f.observe(true, true, true, start), FeedAction::None);
-        assert_eq!(f.observe(true, false, true, start), FeedAction::None);
-        assert_eq!(f.observe(true, false, true, start), FeedAction::Press);
-        f.finish(input::FeedResult::Handled, start);
+        assert_eq!(f.observe(true, true, true), FeedAction::Notify);
+        assert_eq!(f.observe(true, true, true), FeedAction::None);
+        assert_eq!(f.observe(true, false, true), FeedAction::None);
+        assert_eq!(f.observe(true, false, true), FeedAction::Press);
+        f.finish(input::FeedResult::Handled);
         for hud in [
             None,
             Some(false),
@@ -517,6 +614,24 @@ mod tests {
         assert_eq!(p.step(), Wait);
         assert_eq!(p.remaining(resumed), Duration::from_millis(50));
     }
+    #[test]
+    fn tree_shortcut_does_not_interrupt_a_reel_even_while_released() {
+        let state = Control::default();
+        state.update(|_| REEL | FEEDING);
+        let token = state.gate.load(SeqCst);
+        let lease = state.reserve_reel(token).unwrap();
+        for down in [true, false] {
+            state.down.store(down, SeqCst);
+            assert_ne!(request_tree(&state) & TREE_BLOCKED, 0);
+            assert!(lease.valid());
+            assert_eq!(state.gate.load(SeqCst) & TREE, 0);
+        }
+        drop(lease);
+        assert_eq!(request_tree(&state), token);
+        assert_ne!(state.gate.load(SeqCst) & TREE, 0);
+        assert!(state.reserve_reel(token).is_none());
+    }
+
     #[test]
     fn tree_reserves_input_without_changing_switches_and_stop_invalidates_lease() {
         for selected in [0, REEL, ENABLED] {

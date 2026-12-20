@@ -1,21 +1,24 @@
-//! Only the capture worker calls these functions. The two low-level hooks are
-//! installed for the entire reel, including its brief release intervals.
+//! Only the capture worker sends input. A mouse-only listener catches short
+//! left clicks even during capture and the reel's brief release intervals.
 use super::reel::{Action, Camera, Frame, Reel};
 use super::{
     Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, FEED_HOLD_MS, MAX_AGE,
 };
 use crate::diagnostics::{self as diag, Feature, Reason};
 use std::{
-    cell::Cell,
     mem::size_of,
     ptr::null_mut,
+    sync::{atomic::AtomicU32, Arc},
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::Gdi::PtInRect,
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{CreateEventW, SetEvent},
+    },
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -31,14 +34,8 @@ pub(super) fn emergency_up() {
     let _ = send(&[MOUSEEVENTF_LEFTUP]);
 }
 pub(super) const FAILED: &str = "系统未接受鼠标输入";
-thread_local! {static STOP:Cell<Option<&'static str>>=const{Cell::new(None)};}
-
-fn stop_reel(reason: &'static str) {
-    // Keep the first cause. Do not log key codes or perform I/O in a hook.
-    if STOP.get().is_none() {
-        STOP.set(Some(reason));
-    }
-}
+#[cfg(test)]
+use std::cell::Cell;
 
 pub(super) fn last_input() -> Option<u32> {
     let mut info = LASTINPUTINFO {
@@ -52,66 +49,125 @@ fn mouse_stop(msg: u32, flags: u32, tag: usize) -> Option<&'static str> {
     // transitions are exempt, even during the very first SendInput call.
     let injected = flags & LLMHF_INJECTED != 0;
     match msg {
-        WM_MOUSEMOVE => None,
         WM_LBUTTONDOWN | WM_LBUTTONUP if injected && tag == MOUSE_TAG => None,
         WM_LBUTTONDOWN if injected => Some("foreign_left_down"),
         WM_LBUTTONUP if injected => Some("foreign_left_up"),
         WM_LBUTTONDOWN => Some("left_down"),
         WM_LBUTTONUP => Some("left_up"),
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some("wheel"),
-        _ => Some("mouse_button"),
+        _ => None,
     }
 }
+#[derive(Default)]
+struct ReelInput(AtomicU32);
+impl ReelInput {
+    fn observe_prompt(&self, visible: bool) {
+        if !visible && self.0.load(SeqCst) != 0 {
+            self.0.store(0, SeqCst);
+        }
+    }
+    fn record(&self, msg: u32, flags: u32, tag: usize) {
+        if mouse_stop(msg, flags, tag).is_some() {
+            // Preserve the first cause, including DOWN+UP between two polls.
+            let event = msg | ((flags & LLMHF_INJECTED) << 16);
+            let _ = self.0.compare_exchange(0, event, SeqCst, SeqCst);
+        }
+    }
+    fn interruption(&self, down: bool, mut held: impl FnMut(u16) -> bool) -> Option<&'static str> {
+        let event = self.0.load(SeqCst);
+        mouse_stop(event & 0xffff, event >> 16, 0)
+            .or_else(|| (!down && held(VK_LBUTTON)).then_some("left_held"))
+    }
+}
+
+thread_local! {static REEL_INPUT: std::cell::OnceCell<Arc<ReelInput>> = const { std::cell::OnceCell::new() };}
 unsafe extern "system" fn mouse(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
+    if code == HC_ACTION as i32 && matches!(msg as u32, WM_LBUTTONDOWN | WM_LBUTTONUP) {
         let e = &*(data as *const MSLLHOOKSTRUCT);
-        if let Some(reason) = mouse_stop(msg as u32, e.flags, e.dwExtraInfo) {
-            stop_reel(reason);
-        }
+        REEL_INPUT.with(|slot| {
+            if let Some(input) = slot.get() {
+                input.record(msg as u32, e.flags, e.dwExtraInfo);
+            }
+        });
     }
     CallNextHookEx(null_mut(), code, msg, data)
 }
-unsafe extern "system" fn keyboard(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        stop_reel("keyboard");
-    }
-    CallNextHookEx(null_mut(), code, msg, data)
+
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+pub(super) const NO_LISTENER: &str = "无法监听左键，未按住鼠标";
+
+// One message pump per bound, foreground monitoring session. Keeping the hook
+// off the capture thread prevents a slow readback from blocking system input.
+pub(super) struct ReelListener {
+    input: Arc<ReelInput>,
+    stop: Arc<OwnedHandle>,
+    worker: thread::JoinHandle<()>,
 }
-struct Hooks(HHOOK, HHOOK);
-impl Hooks {
-    fn new() -> Result<Self, &'static str> {
-        unsafe {
-            let err = "无法监听手动操作，未按住鼠标";
-            STOP.set(None);
-            let module = GetModuleHandleW(null_mut());
-            let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
-            if keys.is_null() {
-                return Err(err);
-            }
-            let pointer = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
-            if pointer.is_null() {
-                UnhookWindowsHookEx(keys);
-                return Err(err);
-            }
-            Ok(Self(keys, pointer))
+impl ReelListener {
+    pub(super) fn new() -> Result<Self, &'static str> {
+        let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
+        if event.is_null() {
+            return Err(NO_LISTENER);
         }
+        let stop = Arc::new(unsafe { OwnedHandle::from_raw_handle(event) });
+        let input = Arc::new(ReelInput::default());
+        let (exit, shared) = (stop.clone(), input.clone());
+        let (ready, recv) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("reel-mouse".into())
+            .spawn(move || unsafe {
+                REEL_INPUT.with(|slot| {
+                    let _ = slot.set(shared);
+                });
+                let hook =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null_mut()), 0);
+                if hook.is_null() {
+                    return;
+                }
+                if ready.send(()).is_ok() {
+                    let handle = exit.as_raw_handle();
+                    let mut msg = MSG::default();
+                    while MsgWaitForMultipleObjectsEx(
+                        1,
+                        &handle,
+                        u32::MAX,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    ) == 1
+                    {
+                        if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0
+                            && msg.message == WM_QUIT
+                        {
+                            break;
+                        }
+                    }
+                }
+                UnhookWindowsHookEx(hook);
+            })
+            .map_err(|_| NO_LISTENER)?;
+        let listener = Self {
+            input,
+            stop,
+            worker,
+        };
+        recv.recv_timeout(MAX_AGE).map_err(|_| NO_LISTENER)?;
+        Ok(listener)
     }
-    fn interruption(&self) -> Option<&'static str> {
-        // LL callbacks are delivered as sent messages, not queued WM_INPUT.
-        let mut msg = MSG::default();
-        if unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0
-            && msg.message == WM_QUIT
-        {
-            stop_reel("quit");
+    pub(super) fn observe_prompt(&self, visible: bool) {
+        self.input.observe_prompt(visible);
+    }
+    fn interruption(&self, down: bool) -> Option<&'static str> {
+        if self.worker.is_finished() {
+            return Some("quit");
         }
-        STOP.get()
+        self.input.interruption(down, pressed)
     }
 }
-impl Drop for Hooks {
+impl Drop for ReelListener {
     fn drop(&mut self) {
+        // The listener owns its copy of the event and the hook until it exits.
+        // Never join a system callback while returning a reservation.
         unsafe {
-            UnhookWindowsHookEx(self.0);
-            UnhookWindowsHookEx(self.1);
+            SetEvent(self.stop.as_raw_handle());
         }
     }
 }
@@ -379,7 +435,6 @@ fn press_feed(
     wait: impl Fn(Duration),
 ) -> FeedResult {
     let debug = diag::is_enabled();
-    let interval = lease.0.feed_interval();
     if !lease.valid() {
         return FeedResult::Deferred;
     }
@@ -390,7 +445,7 @@ fn press_feed(
                 down_unix_ms: None,
                 up_unix_ms: None,
                 hold_ms: FEED_HOLD_MS,
-                interval_ms: interval,
+                interval_ms: 0,
                 actual_hold_ms: None,
                 up_attempts: 0,
                 interrupted: false,
@@ -419,7 +474,7 @@ fn press_feed(
             down_unix_ms,
             up_unix_ms: released.then(unix_ms),
             hold_ms: FEED_HOLD_MS,
-            interval_ms: interval,
+            interval_ms: 0,
             actual_hold_ms: released.then(|| now().duration_since(start).as_millis() as u64),
             up_attempts: key.attempts,
             interrupted,
@@ -608,9 +663,8 @@ pub(super) fn reel(
     lease: &Reservation<'_>,
     game: &Game,
     captured: Instant,
-    before: Option<u32>,
+    listener: &ReelListener,
 ) -> Result<(), &'static str> {
-    let listener = Hooks::new()?;
     let mut button = Button {
         state: lease.0,
         send,
@@ -622,16 +676,17 @@ pub(super) fn reel(
     if !pointer_in_game(game) {
         return Err(OUTSIDE);
     }
-    if before.is_none() || before != last_input() || listener.interruption().is_some() {
+    if listener.interruption(false).is_some() {
         return Err(CANCEL);
     }
     if !pointer_in_game(game) {
         return Err(OUTSIDE);
     }
-    if occupied() {
-        return Err(OCCUPIED);
-    }
-    if lease.1 & super::REEL == 0 || captured.elapsed() > MAX_AGE || !lease.valid() {
+    if lease.1 & super::REEL_ACTIVE == 0
+        || captured.elapsed() > MAX_AGE
+        || !lease.valid()
+        || listener.interruption(false).is_some()
+    {
         return Err(CANCEL);
     }
     button.press(true)?;
@@ -642,43 +697,21 @@ pub(super) fn reel(
     use crate::codex::win::island::Task;
     let _status = Task::Reel.begin();
     Task::Reel.update("提竿控线".into(), "白黄按住 · 红线拉扯".into());
-    let mut shown = super::reel::Signal::Lift;
     control_reel(
         &mut button,
         start,
-        |now| {
-            let frame = camera.poll(now)?;
-            if let Some(frame) = &frame {
-                use super::reel::Signal;
-                if shown != frame.signal {
-                    shown = frame.signal;
-                    let stage = match shown {
-                        Signal::White => "白线 · 持续收线",
-                        Signal::Yellow => "黄线 · 持续收线",
-                        Signal::Red => "红线 · 调整拉力",
-                        Signal::Unknown => "等待确认线色",
-                        Signal::Lift => "提竿控线",
-                        Signal::Caught | Signal::Idle => "核对收杆结果",
-                        Signal::Dialogue | Signal::Blocked => "画面已切换",
-                    };
-                    Task::Reel.update(stage.into(), "白黄按住 · 红线拉扯".into());
-                }
-            }
-            Ok(frame)
-        },
+        |now| camera.poll(now),
         |down| {
             if !lease.valid() {
                 Some("cancelled")
-            } else if let Some(reason) = listener.interruption() {
+            } else if let Some(reason) = listener.interruption(down) {
                 Some(reason)
             } else if !game.valid() || !pointer_in_game(game) {
                 Some("window")
-            } else if !down && occupied() {
-                Some("occupied")
             } else if !down && !lease.valid() {
                 Some("cancelled")
             } else if !down {
-                listener.interruption()
+                listener.interruption(false)
             } else {
                 None
             }
@@ -686,6 +719,24 @@ pub(super) fn reel(
         Instant::now,
         thread::park_timeout,
     )
+}
+
+fn reel_stage(reel: &Reel) -> &'static str {
+    use super::reel::Signal::*;
+    match reel.signal {
+        White => "白线 · 持续收线",
+        Yellow => "黄线 · 持续收线",
+        Red => "红线 · 调整拉力",
+        Unknown | Winding => match reel.effective_signal() {
+            White => "沿用白线 · 持续收线",
+            Yellow => "沿用黄线 · 持续收线",
+            Red => "沿用红线 · 调整拉力",
+            _ => "等待确认线色",
+        },
+        Lift => "提竿控线",
+        Caught | Rod | Idle => "核对收杆结果",
+        Dialogue | Blocked => "画面已切换",
+    }
 }
 
 fn control_reel(
@@ -713,6 +764,9 @@ fn control_reel(
         let action = reel.observe(now(), button.down, frame);
         let label = reel.signal.label();
         if previous != reel.signal {
+            #[cfg(not(test))]
+            crate::codex::win::island::Task::Reel
+                .update(reel_stage(&reel).into(), "白黄按住 · 红线拉扯".into());
             diag::reel_event(
                 "signal",
                 label,
@@ -1036,8 +1090,61 @@ mod tests {
     }
 
     #[test]
+    fn reel_stage_distinguishes_inherited_color_from_unconfirmed_lift() {
+        use super::super::reel::Signal::*;
+        let start = Instant::now();
+        for (color, label) in [
+            (Unknown, "等待确认线色"),
+            (White, "沿用白线 · 持续收线"),
+            (Yellow, "沿用黄线 · 持续收线"),
+            (Red, "沿用红线 · 调整拉力"),
+        ] {
+            let mut reel = Reel::new(start);
+            for (seq, signal) in [(1, color), (2, Unknown)] {
+                let captured = start + Duration::from_millis(seq * 40);
+                reel.observe(
+                    captured,
+                    true,
+                    Frame {
+                        seq,
+                        captured,
+                        signal,
+                    },
+                );
+            }
+            assert_eq!(reel_stage(&reel), label);
+        }
+    }
+
+    #[test]
+    fn left_takeover_survives_both_lift_samples_and_resets_for_the_next_cast() {
+        for during in 0..=2 {
+            let input = ReelInput::default();
+            for sample in 0..=2 {
+                if sample == during {
+                    input.record(WM_LBUTTONDOWN, 0, 0);
+                    input.record(WM_LBUTTONUP, 0, 0);
+                }
+                if sample < 2 {
+                    input.observe_prompt(true);
+                }
+            }
+            assert_eq!(input.interruption(false, |_| false), Some("left_down"));
+            input.observe_prompt(false);
+            input.record(WM_RBUTTONDOWN, 0, 0);
+            input.observe_prompt(true);
+            input.record(WM_MOUSEWHEEL, 0, 0);
+            input.observe_prompt(true);
+            assert_eq!(input.interruption(false, |key| key != VK_LBUTTON), None);
+            assert_eq!(
+                input.interruption(false, |key| key == VK_LBUTTON),
+                Some("left_held")
+            );
+        }
+    }
+
+    #[test]
     fn own_reel_input_survives_dword_hook_roundtrip() {
-        STOP.set(None);
         for (flag, msg) in [
             (MOUSEEVENTF_LEFTDOWN, WM_LBUTTONDOWN),
             (MOUSEEVENTF_LEFTUP, WM_LBUTTONUP),
@@ -1054,13 +1161,14 @@ mod tests {
             mouse_stop(WM_LBUTTONDOWN, LLMHF_INJECTED, 0),
             Some("foreign_left_down")
         );
-        stop_reel("keyboard");
-        stop_reel("wheel");
-        assert_eq!(STOP.replace(None), Some("keyboard"));
+        let input = ReelInput::default();
+        input.record(WM_LBUTTONDOWN, 0, 0);
+        input.record(WM_LBUTTONUP, 0, 0);
+        assert_eq!(input.interruption(false, |_| false), Some("left_down"));
     }
 
     #[test]
-    fn reel_ignores_motion_but_stops_on_buttons_and_wheels() {
+    fn reel_ignores_everything_but_external_left_transitions() {
         assert_eq!(mouse_stop(WM_MOUSEMOVE, 0, 0), None);
         assert_eq!(mouse_stop(WM_MOUSEMOVE, LLMHF_INJECTED, 0), None);
         for msg in [
@@ -1075,13 +1183,11 @@ mod tests {
             WM_MOUSEWHEEL,
             WM_MOUSEHWHEEL,
         ] {
-            assert!(mouse_stop(msg, 0, 0).is_some());
-            assert!(mouse_stop(msg, 0, MOUSE_TAG).is_some());
-            assert!(mouse_stop(msg, LLMHF_INJECTED, 0).is_some());
-            assert_eq!(
-                mouse_stop(msg, LLMHF_INJECTED, MOUSE_TAG).is_none(),
-                matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP)
-            );
+            let left = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP);
+            assert_eq!(mouse_stop(msg, 0, 0).is_some(), left);
+            assert_eq!(mouse_stop(msg, 0, MOUSE_TAG).is_some(), left);
+            assert_eq!(mouse_stop(msg, LLMHF_INJECTED, 0).is_some(), left);
+            assert_eq!(mouse_stop(msg, LLMHF_INJECTED, MOUSE_TAG), None);
         }
     }
     #[test]
@@ -1207,7 +1313,7 @@ mod tests {
         ));
     }
     #[test]
-    fn feed_waits_once_then_counts_interval_from_release() {
+    fn feed_holds_for_fifty_ms_then_allows_the_next_fresh_frame() {
         let state = Control::default();
         state.update(|_| ENABLED);
         let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
@@ -1235,9 +1341,16 @@ mod tests {
         );
         assert!(!state.z_down.load(SeqCst));
         let mut feed = super::super::Feeding::default();
-        feed.finish(result, at.get());
-        assert!(!feed.repeat.ready(at.get() + Duration::from_millis(999)));
-        assert!(feed.repeat.ready(at.get() + Duration::from_millis(1000)));
+        feed.finish(result);
+        let next = feed.readiness.observe_sample(
+            Default::default(),
+            at.get() + Duration::from_millis(1),
+            true,
+        );
+        assert_eq!(
+            feed.decide(true, false, true, &next),
+            super::super::FeedAction::Press
+        );
     }
     #[test]
     fn invalidated_lease_defers_feed_before_key_down() {

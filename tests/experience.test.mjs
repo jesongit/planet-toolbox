@@ -9,15 +9,15 @@ import { useExperience, features } from '../src/experience.ts'
 const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false }
 const initial = { ...off, message: '' }
 
-test('体验优化只保留八个开关，自动砍树只展示快捷键，喂食间隔默认一秒', async () => {
+test('体验优化保留八个开关和砍树快捷键，旧配置也不显示喂食间隔', async () => {
   const source = readFileSync(new URL('../src/components/Experience.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename: 'Experience.vue' })
   const html = await renderToString(h({
-    setup: () => ({ features, state: initial, ready: true, saving: false, hints: {}, draft: undefined, editInterval() {}, toggle() {}, changeInterval() {}, blurInterval() {} }),
+    setup: () => ({ features, state: { ...initial, feedIntervalMs: 1250 }, ready: true, saving: false, hints: {}, toggle() {} }),
     render: compile(descriptor.template.content),
   }))
   assert.equal(html.match(/role="switch"/g)?.length, 8)
-  assert.match(html, /<input[^>]*aria-label="喂食间隔（秒）"[^>]*value="1"/)
+  assert.doesNotMatch(html, /喂食间隔|<input\b/)
   assert.match(html.replace(/<[^>]+>/g, ''), /自动砍树\s*Alt \+ F\s*开始\/停止/)
 })
 
@@ -261,18 +261,19 @@ test('初始化前禁止保存，重开读回全部八项，关闭失败提示�
   assert.equal(writes.length, 2)
 })
 
-
-test('喂食间隔以秒输入毫秒保存，修改开关保留间隔，非法输入不写入', async () => {
+test('读取旧状态后切换喂食和其他开关只提交八个开关，旧间隔由原生端保留', async () => {
   const writes = []
   const ui = useExperience(async (name, options) => {
-    if (options) writes.push(options)
-    return { ...initial, feeding: true, ...options }
+    if (name === 'experience_status') return { ...initial, feedIntervalMs: 1250 }
+    writes.push(options)
+    return { ...initial, ...options }
   })
   await ui.refresh()
-  for (const sec of [0, .2, 61, NaN, Infinity]) await ui.setFeedSeconds(sec)
   assert.equal(writes.length, 0)
-  await ui.setFeedSeconds(1.25)
+  await ui.toggle('feeding')
   await ui.toggle('reel')
-  assert.deepEqual(writes, [{ ...off, feeding:true, feedIntervalMs:1250 }, { ...off, feeding:true, reel:true, feedIntervalMs:1250 }])
-  assert.equal(ui.state.value.feedIntervalMs, 1250)
+  assert.deepEqual(writes, [
+    { ...off, feeding: true },
+    { ...off, feeding: true, reel: true },
+  ])
 })

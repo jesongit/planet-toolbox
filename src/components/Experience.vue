@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { watch } from 'vue'
 import { features, type useExperience } from '../experience'
 import { warmCapture } from '../capture-client'
 import { update } from '../updates'
 
 const hints: Partial<Record<typeof features[number][0], string>> = {
-  feeding: '体力为 0 至 5 时按住 Z 50 毫秒，按设定间隔重复，体力不足标记消失后停止',
+  feeding: '体力为 0 至 5 且出现奔跑小人时立即按 Z，每次按住 50 毫秒。之后即使小人消失也会逐帧复核并连按，出现酒杯、体力不足标记消失、缺粮或失焦时停止',
   catching: '在光标位置连点鼠标左键，直到捕抓图标消失',
   vault: '连按空格键，直到越障图标消失',
   unlock: '录入右侧「图鉴解锁」「破纪录！星级提升」和带 MAX 的「焕彩个体」弹窗',
@@ -15,16 +15,6 @@ const hints: Partial<Record<typeof features[number][0], string>> = {
 }
 const props = defineProps<{ experience: ReturnType<typeof useExperience> }>()
 const { state, ready, saving, warning, toggle } = props.experience
-// Native status refreshes while the user types a fractional interval.
-const draft = ref<string>()
-function editInterval(event: Event) { draft.value = (event.target as HTMLInputElement).value }
-function blurInterval(event: Event) { (event.target as HTMLInputElement).blur() }
-async function changeInterval(event: Event) {
-  const input = event.target as HTMLInputElement
-  await props.experience.setFeedSeconds(input.valueAsNumber)
-  draft.value = undefined
-  input.value = String((state.value.feedIntervalMs ?? 1000) / 1000)
-}
 const emit = defineEmits<{ notify: [text: string] }>()
 watch(() => state.value.persistenceError || warning.value || state.value.skipError, text => {
   if (text) emit('notify', text)
@@ -45,12 +35,6 @@ watch(() => state.value.unlock && !update.installing, enabled => {
           <span aria-hidden="true"></span>
         </button>
       </div>
-      <label class="interval" title="普通喂食和自动砍树共用，松开 Z 后等待 0.3 至 60 秒">
-        喂食间隔
-        <input type="number" aria-label="喂食间隔（秒）" min="0.3" max="60" step="0.1"
-          :disabled="!ready || saving" :value="draft ?? (state.feedIntervalMs ?? 1000) / 1000" @input="editInterval" @blur="draft = undefined"
-          @change="changeInterval" @keydown.enter="blurInterval" /> 秒
-      </label>
       <div class="shortcut" title="游戏前台使用，砍树期间会自动喂食，体力恢复后继续当前步骤">自动砍树 <kbd>Alt + F</kbd> 开始/停止</div>
     </div>
   </section>
@@ -66,8 +50,6 @@ span { flex-shrink: 0; border-radius: var(--radius-pill); width: 36px; padding: 
 span::after { content: ''; display: block; background: white; border-radius: 50%; width: 14px; height: 14px; }
 [aria-checked=true] span { background: var(--blue-book); }
 [aria-checked=true] span::after { transform: translateX(16px); }
-.interval { display: flex; align-items: center; gap: 6px; margin-top: 6px; white-space: nowrap; }
-.interval input { width: 74px; min-width: 0; padding: 3px 6px; font: inherit; color: inherit; border: 1px solid var(--line-strong); background: var(--paper-card); border-radius: 7px; }
 .shortcut { display: flex; align-items: center; gap: 5px; margin-top: 6px; }
 kbd { font-size: 12px; }
 </style>
