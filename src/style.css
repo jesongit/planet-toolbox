@@ -80,7 +80,8 @@ article.selected { background: color-mix(in srgb, var(--yellow-soft) 88%, transp
 .empty strong { display: block; margin: 8px auto 6px; color: var(--ink); font-size: 15px; }
 .empty p { line-height: 1.8; }
 .stars button { width: 22px; min-height: 30px; padding: 0 1px; color: var(--ink-muted); display: grid; place-items: center; }
-.stars svg { width: 19px; }
+.stars img { width: 21px; height: 21px; object-fit: contain; filter: grayscale(1); opacity: .38; }
+.stars .lit img { filter: none; opacity: 1; }
 .stars .lit, .stars button:hover:enabled { color: var(--gold); }
 .stars:has(button:hover) button { color: var(--line-strong); }
 .stars button:has(~ button:hover) { color: var(--gold); }

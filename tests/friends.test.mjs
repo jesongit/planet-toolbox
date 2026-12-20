@@ -7,14 +7,12 @@ import { friendInfo } from '../scripts/friends.mjs'
 
 const read = name => JSON.parse(readFileSync(new URL(`../offline/data/${name}.json`, import.meta.url), 'utf8'))
 const neighbors = read('neighbors')
-const clothing = new Set(['眠月睡袍', '骄阳橙运动鞋', '时尚黑猫眼墨镜'])
-
 test('逐位核对网站生日、礼物及词条，只给攻略标注过的偏爱礼物展示好感', () => {
   for (const x of neighbors.items ?? neighbors) {
     const friend = friendInfo(x)
     assert.equal(friend.birthday, x.birthday ? `${x.birthday.month}月${x.birthday.day}日` : '')
     for (const key of ['like', 'dislike']) {
-      assert.deepEqual(friend[key].map(({ id, name }) => ({ id, name })), x.prefs[key].filter(g => !clothing.has(g.name)).map(({ id, name }) => ({ id, name })))
+      assert.deepEqual(friend[key].map(({ id, name }) => ({ id, name })), x.prefs[key].map(({ id, name }) => ({ id, name })))
       assert.deepEqual(friend[`${key}Tags`], neighborGiftTags[x.npcId]?.[`${key}Tags`] ?? [])
       for (const gift of friend[key]) {
         assert.equal(gift.affinity, key === 'like' ? giftGuideAffinity[x.npcId]?.[gift.id] : undefined)

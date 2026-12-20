@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import type { Item } from '../model'
+import starIcon from '../assets/rating/star.svg'
+import chefHatIcon from '../assets/rating/chef-hat.svg'
 
 const props = defineProps<{ item: Item; value: number }>()
 const emit = defineEmits<{ mark: [value: number] }>()
@@ -29,11 +31,11 @@ function downgrade() {
 <template>
   <div v-if="item.max > 1" class="stars" :class="{ radiant }" role="group"
     :aria-label="`${item.name}，${radiant ? '已焕彩' : `当前 ${value} 星`}`">
-    <button v-for="n in creature ? 3 : item.max" :key="n" :class="{ lit: n <= value }"
+    <button v-for="n in Math.min(3, item.max)" :key="n" :class="{ lit: n <= value }"
       :aria-pressed="radiant ? undefined : value === n" :aria-haspopup="radiant ? 'dialog' : undefined"
       :aria-label="radiant ? `${item.name} 已焕彩，改为普通 ${n} 星` : `${item.name} ${n} 星`"
       :title="radiant ? `已焕彩，改为普通 ${n} 星…` : value === n ? '取消标记' : `${n} 星`" @click="choose(n)">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m12 1.8 3 7 7.6.6-5.8 5 1.8 7.4-6.6-4-6.6 4 1.8-7.4-5.8-5 7.6-.6z" /></svg>
+      <img :src="creature ? starIcon : chefHatIcon" alt="" draggable="false" />
     </button>
   </div>
   <button v-else-if="item.max === 1" class="switch-mark" :class="{ recorded: value }" :aria-pressed="!!value"

@@ -46,9 +46,9 @@ test('菜谱按槽号分配推荐，保持候选顺序并区分商店支出与�
   assert.deepEqual(cookingBonuses, [0, 1000])
 })
 
-test('礼物使用产物 ID、种子 ID，排除服饰，生日缺失时不拼接空值', () => {
+test('礼物使用产物 ID、种子 ID，并保留服饰偏好，生日缺失时不拼接空值', () => {
   const { neighbors: [first, second] } = buildSpecial(fixture())
-  assert.deepEqual(first.friend.like, [{ id: 2235, name: '木桩', affinity: 4 }, { id: 8, name: '树种' }, { id: 7, name: '果奶' }])
+  assert.deepEqual(first.friend.like, [{ id: 2235, name: '木桩', affinity: 4 }, { id: 1100009, name: '衣服' }, { id: 8, name: '树种' }, { id: 7, name: '果奶' }])
   assert.deepEqual(first.friend.dislike, [{ id: 1, name: '果子' }])
   assert.equal(first.friend.birthday, '7月1日')
   assert.ok(first.friend.likeTags.length)

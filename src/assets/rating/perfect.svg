@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 150" width="340" height="150">
+  
+  <rect x="65" y="34" width="260" height="86" rx="43" fill="#DC840C" />
+
+  
+  <text x="218" y="96" text-anchor="middle" fill="#FFFFFF" font-family="&#39;PingFang SC&#39;, &#39;Hiragino Sans GB&#39;, &#39;Microsoft YaHei&#39;, &#39;Noto Sans SC&#39;, sans-serif" font-size="54" font-weight="700" letter-spacing="4">完美</text>
+
+  
+  <g transform="translate(8, 10) rotate(-10 70 68) scale(0.88)">
+    <path d="M 50 94
+             A 26 26 0 1 1 56 46
+             A 25 25 0 1 1 104 46
+             A 26 26 0 1 1 110 94
+             L 110 120
+             Q 110 132 98 132
+             L 62 132
+             Q 50 132 50 120
+             Z" fill="#FFF9E6" stroke="#BA750B" stroke-width="11" stroke-linejoin="round" stroke-linecap="round" />
+    <line x1="50" y1="112" x2="110" y2="112" stroke="#BA750B" stroke-width="8" stroke-linecap="round" />
+  </g>
+
+  
+  <g transform="translate(18, 62) scale(0.66)">
+    <path d="M 60 24 Q 70 50 96 60 Q 70 70 60 96 Q 50 70 24 60 Q 50 50 60 24 Z" fill="#FFCF26" stroke="#9B6406" stroke-width="14" stroke-linejoin="round" />
+  </g>
+</svg>

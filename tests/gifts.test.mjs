@@ -4,16 +4,15 @@ import { items } from '../src/model.ts'
 import { indexGifts } from '../src/gifts.ts'
 test('友邻保留具名礼物和喜恶词条，不添加推算礼物或分值', () => {
   const friends = items.filter(i => i.friend)
-  assert.equal(friends.flatMap(i => i.friend.like).length, 33)
+  assert.equal(friends.flatMap(i => i.friend.like).length, 36)
   const find = name => friends.find(i => i.name === name).friend
   assert.deepEqual(find('云果').like.map(g => g.name), ['竹子', '苹果', '竹香苹果冰', '外婆菜饭'])
   assert.deepEqual(find('萨飞里').dislike.map(g => g.name), ['果蔬沙拉'])
   assert.deepEqual(find('萨飞里').likeTags, ['烧烤', '棕色', '藤草'])
   assert.deepEqual(find('萨飞里').dislikeTags, ['浴缸', '饮品'])
   assert.equal(find('鹤玉').like.find(g => g.name === '迎客松种子').affinity, undefined)
-  for (const { friend } of friends) {
-    for (const gift of [...friend.like, ...friend.dislike]) assert.notEqual(resolve(gift)?.kind, 'appearance')
-  }
+  assert.equal(find('绵朵莉').like.find(g => g.name === '眠月睡袍').id, 1160515)
+  assert.equal(resolve({ id: 1160515, name: '眠月睡袍' }).kind, 'appearance')
 })
 
 const resolve = indexGifts(items, 'seed.webp')
@@ -32,11 +31,12 @@ test('偏爱和反感礼物都有对应卡片，重名时匹配编号', () => {
   assert.equal(resolve({ id: 50367, name: '迎客松种子' }).icon, 'seed.webp')
 })
 
-test('服饰仍可查阅，但不出现在友邻简介、搜索词、偏爱和反感礼物中', () => {
+test('服饰仍可查阅，并出现在对应友邻的偏爱列表中', () => {
   for (const [name, clothing] of [['绵朵莉', '眠月睡袍'], ['萨飞里', '骄阳橙运动鞋'], ['缇卡', '时尚黑猫眼墨镜']]) {
     const row = items.find(i => i.name === name && i.friend)
-    assert.ok(!row.info.join(' ').includes(clothing))
-    assert.ok(!row.words.includes(clothing))
+    assert.ok(row.info.join(' ').includes(clothing))
+    assert.ok(row.words.includes(clothing))
+    assert.ok(row.friend.like.some(g => g.name === clothing))
     const item = items.find(i => i.kind === 'appearance' && i.name === clothing)
     assert.ok(item)
   }

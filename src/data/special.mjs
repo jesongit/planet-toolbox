@@ -76,17 +76,17 @@ function buildNeighbors(files, materials) {
   for (const path of ['items/furniture', 'creatures/species', 'plants/chains', 'plants/gathering']) {
     for (const x of files[`${path}.json`]) gifts.set(x.id, x)
   }
+  for (const x of files['items/appearance.json']) gifts.set(1100000 + x.id, x)
   for (const recipe of files['cooking/recipes.json']) gifts.set(recipe.productId, recipe)
-  const clothing = new Map(files['items/appearance.json'].map(x => [1100000 + x.id, x.name]))
   return files['characters/neighbors.json'].map(({ id: npcId, name, avatarImage, birthday, preferences }) => {
     const id = String(npcId)
-    // 三测攻略点数与国服送礼标签仅作补充，远端偏好和显式标签优先。服饰不进入可赠送列表。
+    // 三测攻略点数与国服送礼标签仅作补充，远端偏好和显式标签优先。保留远端配置的全部偏爱与反感。
     function resolve(entries, liked) {
       const result = []
       for (const entry of entries) {
         const id = entry.id ?? entry
         const name = entry.name ?? gifts.get(id)?.name
-        if (!name || clothing.get(id) === name) continue
+        if (!name) continue
         const affinity = liked ? entry.affinity ?? giftGuideAffinity[npcId]?.[id] : undefined
         result.push(affinity == null ? { id, name } : { id, name, affinity })
       }

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 120" width="220" height="120">
+  
+  <path d="M 196 28
+           C 180 42, 162 24, 122 22
+           C 74 20, 46 44, 34 72
+           C 26 75, 16 80, 18 90
+           C 20 99, 31 96, 39 89
+           C 58 102, 92 108, 130 104
+           C 170 100, 192 70, 202 36
+           C 204 29, 200 25, 196 28 Z" fill="#3E3228" />
+
+  
+  <text x="116" y="79" text-anchor="middle" fill="#FDE147" stroke="#FDE147" stroke-width="2" stroke-linejoin="round" font-family="&#39;Arial Rounded MT Bold&#39;, &#39;Nunito&#39;, &#39;PingFang SC&#39;, sans-serif" font-size="44" font-weight="900" font-style="italic" letter-spacing="2">MAX</text>
+</svg>
