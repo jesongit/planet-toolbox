@@ -18,7 +18,7 @@ import Daily from './components/Daily.vue'
 import StartupNotice from './components/StartupNotice.vue'
 import UpdateNotice from './components/UpdateNotice.vue'
 import { available, preserveBackups, update, useUpdates, waitForSettings } from './updates'
-import { checkPlanetData } from './planet-update'
+import { checkPlanetData, planet } from './planet-update'
 import { parsePreferences, preferencesKey, savedSettingsValid } from './preferences'
 import PinButton from './components/PinButton.vue'
 import ItemIcon from './components/ItemIcon.vue'
@@ -70,6 +70,9 @@ function showToast(text: string) {
   if (text) timer = window.setTimeout(() => { message.value = '' }, 2400)
 }
 const notify = createNotice(native ? invoke : undefined, showToast)
+watch(() => planet.upgradeRequired, required => {
+  if (required) void notify('游戏资料结构已更新，请升级工具箱后再重试。')
+})
 const prefs = ref(parsePreferences(null))
 try { prefs.value = parsePreferences(localStorage.getItem(preferencesKey)) }
 catch { preserveBackups(); notify('无法读取偏好，已使用默认设置') }

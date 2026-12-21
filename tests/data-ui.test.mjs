@@ -73,6 +73,18 @@ test('缓存直接启动，后台串行核对新资料，不热切换也不重�
   assert.equal(calls.filter(([cmd]) => cmd === 'planet_accept').length, 1)
 })
 
+test('资料结构不兼容时只提示升级工具箱并保留当前资料', async t => {
+  const { checkPlanetData, planet } = await import('../src/planet-update.ts?upgrade-required')
+  native(t, async cmd => cmd === 'planet_data' ? snapshot(8) : null)
+  planet.active = 6
+  planet.pending = 7
+  await checkPlanetData(async () => { throw Error('data_schema_incompatible:1.3.0:资料结构 1.3.0 不兼容，请更新工具箱') })
+  assert.equal(planet.active, 6)
+  assert.equal(planet.pending, 7)
+  assert.equal(planet.upgradeRequired, true)
+  assert.equal(planet.error, '游戏资料结构已更新，请升级工具箱后再重试。')
+})
+
 test('无缓存时拒绝损坏记录，预检失败或完整手账读取失败均不恢复辅助', async t => {
   let record
   const calls = []

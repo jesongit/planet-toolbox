@@ -18,10 +18,23 @@ const stages = {
   verifying: '正在校验游戏资料',
 }
 interface DataProgress { phase: keyof typeof stages; downloaded: number; total: number }
-export const planet = reactive({ active: 0, pending: 0, busy: false, status: '', error: '', progress: null as DataProgress | null })
+export const planet = reactive({ active: 0, pending: 0, busy: false, status: '', error: '', upgradeRequired: false, progress: null as DataProgress | null })
 
 function problem(error: unknown) {
   return (typeof error === 'string' ? error : error instanceof Error ? error.message : '') || '暂时无法获取游戏资料，请稍后重试。'
+}
+
+function needsToolboxUpgrade(error: unknown) {
+  return problem(error).startsWith('data_schema_incompatible:')
+}
+
+function saveProblem(error: unknown) {
+  if (needsToolboxUpgrade(error)) {
+    planet.upgradeRequired = true
+    planet.error = ''
+  } else {
+    planet.error = problem(error)
+  }
 }
 
 // 下载可跨设置页切换，监听器与本次请求共用生命周期。缓存命中时不会产生下载事件。
@@ -62,6 +75,7 @@ async function download(activate: boolean, convert: Prepare) {
 export async function loadPlanetData(convert: Prepare = prepare) {
   planet.busy = true
   planet.error = ''
+  planet.upgradeRequired = false
   planet.status = '正在读取本地资料'
   try {
     const cached = await invoke<Snapshot | null>('planet_data', { refresh: false })
@@ -81,7 +95,8 @@ export async function loadPlanetData(convert: Prepare = prepare) {
     return false
   } catch (error) {
     await confirmDataShell()
-    planet.error = problem(error)
+    saveProblem(error)
+    if (planet.upgradeRequired) planet.error = '游戏资料结构已更新，请升级工具箱后再重试。'
     throw error
   } finally {
     planet.status = ''
@@ -93,11 +108,13 @@ export async function checkPlanetData(convert: Prepare = prepare) {
   if (!planet.active || planet.busy || update.installing) return
   planet.busy = true
   planet.error = ''
+  planet.upgradeRequired = false
   try {
     await download(false, convert)
     planet.status = planet.pending ? '' : '游戏资料已是最新版本'
   } catch (error) {
     planet.status = ''
-    planet.error = problem(error)
+    saveProblem(error)
+    if (planet.upgradeRequired) planet.error = '游戏资料结构已更新，请升级工具箱后再重试。'
   } finally { planet.busy = false }
 }

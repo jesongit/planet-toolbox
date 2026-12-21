@@ -23,6 +23,10 @@ const INDEX_LIMIT: u64 = 512 * 1024;
 const ZIP_LIMIT: u64 = 16 * 1024 * 1024;
 type Result<T> = std::result::Result<T, String>;
 
+fn incompatible(version: &Version) -> String {
+    format!("data_schema_incompatible:{version}:资料结构 {version} 不兼容，请更新工具箱")
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -106,7 +110,7 @@ fn verify(bytes: &[u8], key: &str) -> Result<(Stamp, Release)> {
     let release: Release = serde_json::from_slice(&payload).map_err(|_| "资料发布信息无效")?;
     let version = &release.schema_version;
     if !compatible(version) {
-        return Err(format!("资料结构 {version} 不兼容，请检查工具箱更新"));
+        return Err(incompatible(version));
     }
     let sequence = release.sequence;
     if !(1..=9_007_199_254_740_991).contains(&sequence)
@@ -369,7 +373,7 @@ fn choose_history(latest: &Header, bytes: &[u8]) -> Result<Historical> {
                 && r.schema_version.as_ref().is_some_and(compatible)
         })
         .max_by_key(|r| r.sequence)
-        .ok_or_else(|| "没有兼容的资料版本，请更新工具箱".into())
+        .ok_or_else(|| "data_schema_incompatible:没有兼容的资料版本，请更新工具箱".into())
 }
 
 // 仅全新安装可根据已签名历史索引选择旧结构，不能降低已有用户的版本记录。
