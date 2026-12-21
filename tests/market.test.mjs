@@ -46,7 +46,7 @@ function setup(t, at = noon) {
   return view
 }
 
-test('只允许三个固定公开 GET，手动刷新仅菜市带 fresh，不跟随重定向，读写都带版本', () => {
+test('只允许三个固定公开 GET，寄售始终读取全量，手动刷新带 fresh，不跟随重定向，读写都带版本', () => {
   const rust = readFileSync(new URL('../src-tauri/src/market.rs', import.meta.url), 'utf8')
   const publish = readFileSync(new URL('../src-tauri/src/shop_publish.rs', import.meta.url), 'utf8')
   assert.match(rust, /concat!\("planet-toolbox\/", env!\("CARGO_PKG_VERSION"\)\)/)
@@ -54,7 +54,9 @@ test('只允许三个固定公开 GET，手动刷新仅菜市带 fresh，不跟�
   assert.match(publish, /\.user_agent\(crate::market::MARKET_AGENT\)/)
   assert.match(rust, /RETRY_AFTER/)
   const base = 'https://xbgd.pid.im/api/market/'
-  assert.deepEqual(rust.match(/https?:[^"\s]+/g), ['crops?fresh=1', ...sections].map(s => base + s))
+  assert.deepEqual(rust.match(/https?:[^"\s]+/g), [
+    'crops?fresh=1', 'crops', 'consignments?view=all&fresh=1', 'consignments?view=all', 'shop?fresh=1', 'shop',
+  ].map(s => base + s))
   assert.match(rust, /\.redirect\(Policy::none\(\)\)/)
   assert.match(rust, /\.get\(url\)/)
   assert.doesNotMatch(rust, /\.(post|put|patch|delete|request|header|bearer_auth|basic_auth|cookie_store)\(/)

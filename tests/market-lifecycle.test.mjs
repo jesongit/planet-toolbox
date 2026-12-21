@@ -5,6 +5,7 @@ import { createRenderer, ref } from 'vue'
 import { useMarket } from '../src/market.ts'
 import { startMarket } from '../src/market-refresh.ts'
 import { useWindowVisible } from '../src/window-visible.ts'
+import { shopPeriod, cropPeriod } from '../offline/functions/period.ts'
 
 function mount(t, load, browse) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-13T12:01:00+08:00') })
@@ -34,6 +35,39 @@ function mount(t, load, browse) {
 }
 
 const directory = { startMarket, marketItem: () => undefined }
+
+test('旧站全局搜索无结果时仍显示升级提示，手动刷新重取全量并清除提示', async t => {
+  const { useBrowse } = await import('../src/components/useBrowse.ts')
+  await Promise.all([import('../src/model.ts'), import('../src/market-directory.ts')])
+  const s = mount(t, null, visible => useBrowse({ fixed: ref([]), recent: ref([]) }, () => 0,
+    { showRecent: false, minutes: 5 }, visible))
+  const original = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (name, args) => {
+    if (name !== 'read_market') return original(name, args)
+    s.calls.push(args)
+    const { section, fresh } = args
+    const at = Date.now()
+    const board = { ...(section === 'crops' ? cropPeriod : shopPeriod)(at), now: new Date(at).toISOString() }
+    if (section !== 'consignments') return { ...board, posts: [] }
+    if (!fresh) throw { status: 400, unsupportedView: true }
+    return { ...board, listings: [{ id: 'last', period: board.period, updatedAt: at, profile: { starCode: 'TESTLAST' },
+      entry: { itemId: 123, priceMin: 0, priceMax: 0, quantityMin: 1, quantityMax: 1 } }] }
+  }
+  s.query.resolve(true)
+  s.market.query.value = 'TESTLAST'
+  await settle()
+  assert.equal(s.market.rows.value.length, 0)
+  assert.equal(s.market.marketVisible.value, true)
+  assert.match(s.market.status.value, /寄售刷新失败.*网站需更新/)
+  t.mock.timers.tick(20000)
+  assert.equal(s.calls.length, 3)
+  s.market.refresh()
+  await settle()
+  assert.equal(s.calls.length, 6)
+  assert.ok(s.calls.slice(3).every(call => call.fresh))
+  assert.doesNotMatch(s.market.status.value, /失败|网站需更新/)
+  assert.equal(s.market.rows.value[0].offers[0].quotePrice, '0')
+})
 
 test('每日启动不加载市场，隐藏事件优先于迟到查询，恢复后按需刷新，离开市场暂停', async t => {
   let loads = 0

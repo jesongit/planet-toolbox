@@ -75,7 +75,8 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   })
   const canFilter = computed(() => filter.value !== 'all' || source.value.some(item => item.max))
   const marketVisible = computed(() => tab.value === 'market' ||
-    (tab.value === 'quick' && source.value.some(item => item.kind === 'market')))
+    (tab.value === 'quick' && (source.value.some(item => item.kind === 'market') ||
+      (demand.value && /寄售.*(?:失败|限流)/.test(status.value)))))
   function openSearch() {
     tab.value = 'quick'
     filter.value = 'all'

@@ -3,6 +3,8 @@ use serde_json::Value;
 use std::{sync::OnceLock, time::Duration};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+// 全量寄售约两万条时可能超过 8 MiB，其他频道仍使用原限制。
+const MAX_CONSIGNMENT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MARKET_AGENT: &str = concat!("planet-toolbox/", env!("CARGO_PKG_VERSION"));
 static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
 
@@ -19,15 +21,21 @@ fn transport_error(error: reqwest::Error) -> Value {
 }
 
 // The webview selects a public board, never a URL, header or query string.
-#[tauri::command]
-pub async fn read_market(section: String, fresh: bool) -> Result<Value, Value> {
-    let url = match section.as_str() {
+fn market_url(section: &str, fresh: bool) -> Result<&'static str, Value> {
+    Ok(match section {
         "crops" if fresh => "https://xbgd.pid.im/api/market/crops?fresh=1",
         "crops" => "https://xbgd.pid.im/api/market/crops",
-        "consignments" => "https://xbgd.pid.im/api/market/consignments",
+        "consignments" if fresh => "https://xbgd.pid.im/api/market/consignments?view=all&fresh=1",
+        "consignments" => "https://xbgd.pid.im/api/market/consignments?view=all",
+        "shop" if fresh => "https://xbgd.pid.im/api/market/shop?fresh=1",
         "shop" => "https://xbgd.pid.im/api/market/shop",
         _ => return Err("未知市场分类".into()),
-    };
+    })
+}
+
+#[tauri::command]
+pub async fn read_market(section: String, fresh: bool) -> Result<Value, Value> {
+    let url = market_url(&section, fresh)?;
     let client = CLIENT
         .get_or_init(|| {
             Client::builder()
@@ -40,10 +48,10 @@ pub async fn read_market(section: String, fresh: bool) -> Result<Value, Value> {
         .as_ref()
         .map_err(|_| "无法初始化市场请求")?;
     let response = client.get(url).send().await.map_err(transport_error)?;
-    read_response(response).await
+    read_response(&section, response).await
 }
 
-async fn read_response(mut response: reqwest::Response) -> Result<Value, Value> {
+async fn read_response(section: &str, response: reqwest::Response) -> Result<Value, Value> {
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry = response
             .headers()
@@ -51,13 +59,32 @@ async fn read_response(mut response: reqwest::Response) -> Result<Value, Value> 
             .and_then(|value| value.to_str().ok());
         return Err(serde_json::json!({"status": 429, "retryAfter": retry}));
     }
+    if section == "consignments" && response.status() == reqwest::StatusCode::BAD_REQUEST {
+        // 旧站不支持 view=all；禁止回退到只含最近 200 条的列表。
+        if let Ok(body) = read_json(response, 4096).await {
+            let error = &body["error"];
+            if error["code"] == "INVALID_FIELD" && error["field"] == "view" {
+                return Err(serde_json::json!({"status": 400, "unsupportedView": true}));
+            }
+        }
+        return Err("市场服务暂不可用".into());
+    }
     if !response.status().is_success() {
         return Err("市场服务暂不可用".into());
     }
+    let limit = if section == "consignments" {
+        MAX_CONSIGNMENT_BYTES
+    } else {
+        MAX_BYTES
+    };
+    read_json(response, limit).await
+}
+
+async fn read_json(mut response: reqwest::Response, limit: usize) -> Result<Value, Value> {
     let mut bytes = Vec::new();
     // reqwest 的 chunk() 将断流包装为 Decode，此处只读取原始字节，JSON 校验失败不重试。
     while let Some(chunk) = response.chunk().await.map_err(|_| transient_failure())? {
-        if bytes.len() + chunk.len() > MAX_BYTES {
+        if chunk.len() > limit - bytes.len() {
             return Err("市场数据过大".into());
         }
         bytes.extend_from_slice(&chunk);

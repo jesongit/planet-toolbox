@@ -420,7 +420,6 @@ onUnmounted(() => {
         </div>
         <div class="tools" :class="{ 'market-issue': marketVisible && /失败|限流/.test(status) }">
           <span v-if="quick">{{ prefs.showRecent ? '固定优先 · 最近查看' : '仅显示固定' }}</span>
-          <span v-else-if="tab === 'market' && channel === 'consignments'">{{ rows.length }} 种 · 最近 200 条寄售</span>
           <span v-else>{{ rows.length }} {{ tab === 'market' ? '种商品' : '项' }}</span>
           <div v-if="marketVisible" class="market-status" role="status" :title="status">{{ status }}</div>
           <select v-if="canFilter" v-model="filter" aria-label="标记进度" :class="{ active: filter !== 'all' }">

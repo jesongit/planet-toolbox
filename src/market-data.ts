@@ -31,6 +31,8 @@ function consignment(entry: ConsignmentInput) {
     typeof entry.size === 'number' ? `尺寸 ${entry.size}` : ''].filter(Boolean).join(' · ')
 }
 
+const keyPrefix = (section: Section, id: string) => `market:${section}:${id}:`
+
 function item(section: Section, id: string, key: string, detail: string, lookup: Lookup): Item {
   const local = lookup(section, id)
   return { kind: 'market', section, key, id, max: 0, name: local?.name ?? `${labels[section]} #${id}`,
@@ -55,7 +57,7 @@ export function parseBoard(section: Section, data: unknown, lookup: Lookup, star
   function add(post: CropPost | ShopPost | Listing, number: number, detail: string, time: number, rank = 0) {
     if (post.period !== board.period || typeof post.id !== 'string' || !post.id) throw Error('无效市场记录')
     const id = String(positive(number))
-    const key = `market:${section}:${id}:${post.id}`
+    const key = keyPrefix(section, id) + post.id
     const previous = rows.get(key)
     if (previous && previous.time >= time) return
     const row = item(section, id, key, detail, lookup)
@@ -95,7 +97,10 @@ export function saveBoard(section: Section, snapshot?: Snapshot) {
   try {
     if (!snapshot) return localStorage.removeItem(cacheKey(section))
     const { received, expires, rows } = snapshot
-    localStorage.setItem(cacheKey(section), JSON.stringify({ received, expires, rows: rows.map(row => [row.id, row.key, row.info[0]]) }))
+    // 全量寄售只存帖子 ID，恢复时补回重复的频道和商品前缀。
+    const view = section === 'consignments' ? 'all' : undefined
+    const quotes = rows.map(({ id, key, info }) => [id, view ? key.slice(keyPrefix(section, id).length) : key, info[0]])
+    localStorage.setItem(cacheKey(section), JSON.stringify({ received, expires, view, rows: quotes }))
   } catch { /* Storage can be disabled or full. Keep serving live results. */ }
 }
 
@@ -103,13 +108,18 @@ export function cachedBoard(section: Section, lookup: Lookup, now: number): Snap
   try {
     const raw = localStorage.getItem(cacheKey(section))
     if (!raw) return
-    const { received, expires, rows } = JSON.parse(raw)
+    const { received, expires, view, rows } = JSON.parse(raw)
+    // 旧版缓存最多只有最近 200 条，不能用条数判断是否完整。
+    if (section === 'consignments' && view !== 'all') throw Error('寄售缓存需更新')
     if (!Number.isSafeInteger(received) || !Number.isSafeInteger(expires) || received > now || now >= expires ||
         expires - received > 86_400_000 || !Array.isArray(rows)) throw Error('缓存过期')
-    return { received, expires, rows: rows.map(([id, key, detail]) => {
-      if (typeof id !== 'string' || !/^\d+$/.test(id) || !key.startsWith(`market:${section}:${id}:`) || typeof detail !== 'string') {
+    return { received, expires, rows: rows.map(([id, stored, detail]) => {
+      if (typeof id !== 'string' || !/^\d+$/.test(id) || typeof stored !== 'string' || !stored || typeof detail !== 'string') {
         throw Error('缓存格式异常')
       }
+      const prefix = keyPrefix(section, id)
+      const key = section === 'consignments' ? prefix + stored : stored
+      if (!key.startsWith(prefix)) throw Error('缓存格式异常')
       return item(section, id, key, detail, lookup)
     }) }
   } catch { saveBoard(section) }

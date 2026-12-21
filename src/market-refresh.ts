@@ -20,7 +20,7 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
   const boards = sections.map(section => {
     const now = Date.now()
     const snapshot = cachedBoard(section, lookup, now)
-    return { section, snapshot, reset: nextReset(section, now), generation: 0, failed: false,
+    return { section, snapshot, reset: nextReset(section, now), generation: 0, failed: false, reason: '',
       retry: false, pending: false, fresh: false, limitedUntil: 0, strikes: 0,
       next: snapshot ? snapshot.received + interval(section, minutes) : 0 }
   })
@@ -44,6 +44,7 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
     const messages: string[] = []
     if (failed.length) {
       messages.push(`${failed.map(b => names[b.section]).join('、')}刷新失败`)
+      for (const board of failed) if (board.reason) messages.push(board.reason)
       // 空列表和其他频道的报价都不能说明本频道保留了可查的报价。
       const retained = failed.filter(b => b.snapshot?.rows.length && b.snapshot.received <= now && now < b.snapshot.expires)
       if (retained.length) {
@@ -73,6 +74,7 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
     const generation = ++board.generation
     board.pending = true
     board.retry = false
+    board.reason = ''
     let deadline: ReturnType<typeof setTimeout> | undefined
     try {
       const timeout = new Promise<never>((_, reject) => {
@@ -89,7 +91,12 @@ export function startMarket(read: Read, lookup: Lookup, publish: Publish, minute
       saveBoard(board.section, snapshot)
     } catch (error) {
       if (stopped || generation !== board.generation) return
-      if (error && typeof error === 'object' && 'status' in error && error.status === 429) {
+      if (board.section === 'consignments' && error && typeof error === 'object' && 'status' in error &&
+          error.status === 400 && 'unsupportedView' in error && error.unsupportedView === true) {
+        board.reason = '网站需更新后才能读取全部寄售'
+      } else if (error === '市场数据过大') {
+        board.reason = `${names[board.section]}数据过大`
+      } else if (error && typeof error === 'object' && 'status' in error && error.status === 429) {
         const now = Date.now()
         const delay = retryDelay('retryAfter' in error ? error.retryAfter : null, now)
         const fallback = Math.min(3_600_000, interval(board.section, minutes) * 2 ** board.strikes++)
