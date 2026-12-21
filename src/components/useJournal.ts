@@ -113,7 +113,7 @@ export function useJournal(notify: (message: string) => void) {
     return true
   }
 
-  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'share-code' | { radiantKey: string }, cleared: readonly string[] = []): Promise<boolean> {
+  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'uid-sync' | { radiantKey: string }, cleared: readonly string[] = []): Promise<boolean> {
     if (!loaded) return false
     const base = marks.value
     const snapshot = { ...next }
@@ -124,10 +124,10 @@ export function useJournal(notify: (message: string) => void) {
       if (source === 'manual-capture' && cleared.includes(key) && !(key in snapshot)) continue
       if (value === 4 && key.startsWith('creatures:')) snapshot[key] = 4
     }
-    if (source !== 'manual-capture' && source !== 'share-code' && Object.entries(snapshot).some(([key, value]) =>
+    if (source !== 'manual-capture' && source !== 'uid-sync' && Object.entries(snapshot).some(([key, value]) =>
       value === 4 && key.startsWith('creatures:') && base[key] !== 4 && key !== radiantKey)) return false
-    // Recognition already loads this chunk. Keep it out of startup and share-code imports.
-    const names = source !== 'share-code' && Object.keys(snapshot).some(key => key.startsWith('creatures:') && snapshot[key] > (base[key] ?? 0))
+    // Recognition already loads this chunk. Keep it out of startup and uid-sync imports.
+    const names = source !== 'uid-sync' && Object.keys(snapshot).some(key => key.startsWith('creatures:') && snapshot[key] > (base[key] ?? 0))
       ? await creatureNames() : undefined
     if (!await persist(({ marks: current, todayCreatures }) => {
       // A manual edit may have completed between recognition/preview and this queued write.

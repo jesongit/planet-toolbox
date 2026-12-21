@@ -148,7 +148,7 @@ for (const { kind, id, key, max, info } of rows) {
   if (kind === 'furniture' && furnitureAliases[key] && furnitureAliases[key] !== key &&
     info.every(line => ['家具与装饰', '家具与装饰 · 家具', '家具'].includes(line))) categoryAliases.push(key)
 }
-// 分享码里的拾光收藏使用果实、花材或采集物 ID，本机植物沿用植株键。
+// 备份里的拾光收藏使用果实、花材或采集物 ID，本机植物沿用植株键。
 const codexAliases = {}
 for (const kind of ['crops', 'flowers', 'other']) {
   for (const { id, codexId } of extras[kind]) {

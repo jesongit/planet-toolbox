@@ -261,8 +261,8 @@ fn main() {
             visit::visit_planet,
             shop_buy::shop_buy_status,
             shop_buy::shop_buy_configure,
-            share::create_share_code,
-            share::read_share_code
+            share::upload_journal_backup,
+            share::fetch_journal_backup
         ])
         .setup(move |app| {
             // Resolve capture policy before registering shortcuts or starting any scanner.

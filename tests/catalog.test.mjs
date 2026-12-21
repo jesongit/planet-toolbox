@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { items, search } from '../src/model.ts'
 import { deflateSync } from 'node:zlib'
-import { exportCode, readMarks, mergeMarks, shareCount } from '../src/backup.ts'
+import { uploadBackup, readMarks, decodeMarks, mergeMarks, shareCount } from '../src/backup.ts'
 import { compactBackup, decodeBackup, JOURNAL_VERSION } from '../offline/lib/journal-backup.ts'
 
 test('工具箱包含网站的页眉字标、图标及日夜纸张主题', () => {
@@ -43,15 +43,17 @@ test('备选食材、成品 ID 和别名均能查到菜谱，礼物反查区分�
   assert.match(search('不喜欢 果蔬沙拉').find(x => x.name === '萨飞里').info[0], /^不喜欢/)
 })
 
+const profile = { nick: '', starCode: '', uid: '00012345678901234567' }
+
 test('网页可识别的八类手账往返，菜谱键使用配方 ID', async () => {
   const marks = Object.fromEntries(items.filter(x => x.max).map(x => [x.key, x.max]))
   let uploaded
-  const code = await exportCode(marks, async (cmd, { token }) => {
-    assert.equal(cmd, 'create_share_code')
+  const code = await uploadBackup(marks, profile, async (cmd, { token }) => {
+    assert.equal(cmd, 'upload_journal_backup')
     uploaded = token
-    return 'zB9-_a'
+    return profile.uid
   })
-  assert.equal(code, 'zB9-_a')
+  assert.equal(code, profile.uid)
   const web = await decodeBackup(uploaded)
   assert.equal(web.version, JOURNAL_VERSION)
   assert.equal(web.cookingStars['2110024'], 4)
@@ -59,7 +61,7 @@ test('网页可识别的八类手账往返，菜谱键使用配方 ID', async ()
   const ref = '@' + 'abc0'.repeat(8)
   const calls = []
   const preview = await readMarks(` ${code} `, async (cmd, { value }) => {
-    assert.equal(cmd, 'read_share_code')
+    assert.equal(cmd, 'fetch_journal_backup')
     calls.push(value)
     return value === code ? ref : uploaded
   })
@@ -79,35 +81,37 @@ test('网页可识别的八类手账往返，菜谱键使用配方 ID', async ()
 test('导入旧手账只合并支持的条目并保留较高星级', async () => {
   const old = { version: 3, collected: { creatures: ['41001', '99999999'], cooking: ['2110024'], titles: ['1'] } }
   const groups = compactBackup(old)[2]
-  const legacy = data => async () => 'z' + deflateSync(JSON.stringify(data)).toString('base64url')
-  const { incoming, skipped } = await readMarks('123456', legacy([3, null, groups, [], {}]))
+  const legacy = data => 'z' + deflateSync(JSON.stringify(data)).toString('base64url')
+  const v3 = legacy([3, null, groups, [], {}])
+  const { incoming, skipped } = await decodeMarks(v3)
   assert.equal(skipped, 2)
   assert.deepEqual(incoming, {'creatures:41001': 1, 'cooking:2110024': 1})
   assert.deepEqual(mergeMarks({'creatures:41001': 3}, incoming), {'creatures:41001': 3, 'cooking:2110024': 1})
-  const v4 = await readMarks('000001', legacy([4, null, groups, [], {}, {'41001': 2}]))
+  const v4 = await decodeMarks(legacy([4, null, groups, [], {}, {'41001': 2}]))
   assert.equal(v4.incoming['creatures:41001'], 2)
+  await assert.rejects(readMarks('123456', async () => v3), /缺少 UID/)
 })
 
-test('仅接受六位分享码，拒绝错误响应及循环引用', async () => {
+test('仅接受 1–20 位数字 UID，拒绝错误响应及循环引用', async () => {
   let calls = 0
-  for (const invalid of ['https://xbgd.pid.im/?import=123456', '12345', '1234567', '123/45', '{}', '{"version":5}', 'z01234567', '@' + 'a'.repeat(32)]) {
-    await assert.rejects(readMarks(invalid, async () => { calls++ }), /六位/)
-    await assert.rejects(exportCode({}, async () => invalid), /无效/)
+  for (const invalid of [123456, 'https://xbgd.pid.im/?import=123456', '', '1'.repeat(21), 'ABC987', '１２３', '123/45', '{}', '{"version":5}', 'z01234567', '@' + 'a'.repeat(32)]) {
+    await assert.rejects(readMarks(invalid, async () => { calls++ }), /UID/)
+    await assert.rejects(uploadBackup({}, profile, async () => invalid), /UID/)
   }
   assert.equal(calls, 0)
-  for (const invalid of [null, { token: 'abc' }, 'z' + '0'.repeat(16), '@bad']) await assert.rejects(readMarks('ABC987', async () => invalid))
-  await assert.rejects(readMarks('ABC987', async () => { calls++; return '@' + 'a'.repeat(32) }))
+  for (const invalid of [null, { token: 'abc' }, 'z' + '0'.repeat(16), '@bad']) await assert.rejects(readMarks('0', async () => invalid))
+  await assert.rejects(readMarks('0', async () => { calls++; return '@' + 'a'.repeat(32) }))
   assert.equal(calls, 2)
 })
 
-test('分享请求失败不会自动重发，可手动重试', async () => {
+test('上传请求失败不会自动重发，可手动重试', async () => {
   let attempts = 0
   const send = async () => {
     if (++attempts === 1) throw Error('请求超时')
-    return 'ABC987'
+    return profile.uid
   }
-  await assert.rejects(exportCode({}, send), /超时/)
+  await assert.rejects(uploadBackup({}, profile, send), /超时/)
   assert.equal(attempts, 1)
-  assert.equal(await exportCode({}, send), 'ABC987')
+  assert.equal(await uploadBackup({}, profile, send), profile.uid)
   assert.equal(attempts, 2)
 })

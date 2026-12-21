@@ -41,11 +41,11 @@ import DownloadProgress from './DownloadProgress.vue'
 import PlanetSettings from './PlanetSettings.vue'
 import changelog from '../../CHANGELOG.md?raw'
 import cookingLicense from '../../offline/maapetit/v0.2.6-beta.3/LICENSE?raw'
-import type { Marks, ShareRestore } from '../backup'
+import type { Marks, SyncRestore } from '../backup'
 import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
 
-defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: ShareRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
+defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: SyncRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
 const showVersion = ref(false)
 const prefs = defineModel<Preferences>({ required: true })
 const opacity = defineModel<number>('opacity', { required: true })
@@ -78,6 +78,11 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
       </template>
       <small v-else class="warning" role="alert">无法读取个人信息，已保留原记录。</small>
     </div>
+    <h2>手账备份</h2>
+    <div class="group">
+      <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
+      <BackupPanel v-if="personal" :marks="marks" :restore="restore" :personal="personal" :visible="visible" :warning="warning" :blocked="uidDraft !== personal.uid" />
+    </div>
     <h2>界面显示</h2>
     <div class="group">
       <div class="pref">主题<div class="pair">
@@ -102,11 +107,6 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
         <option v-for="n in [5,10,15]" :key="n" :value="n">{{ n === 5 ? '5 分钟（商店 10 分钟）' : `每 ${n} 分钟` }}</option>
       </select></label>
       <div class="pref"><small role="status">{{ status || '等待更新' }}</small><button class="refresh" :disabled="refreshing" @click="$emit('refresh')">{{ refreshing ? '刷新中…' : '↻ 立即刷新' }}</button></div>
-    </div>
-    <h2>导入导出</h2>
-    <div class="group">
-      <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
-      <BackupPanel :marks="marks" :restore="restore" :personal="personal" :visible="visible" />
     </div>
     <template v-if="native">
       <h2>游戏资料</h2>

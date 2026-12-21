@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { decodeBackup, encodeBackup } from '../offline/lib/journal-backup.ts'
-import { exportCode, importMarks, mergeMarks, readMarks, shareCount } from '../src/backup.ts'
+import { uploadBackup, importMarks, mergeMarks, readMarks, shareCount } from '../src/backup.ts'
 import { journalEntries } from '../src/catalog-core.ts'
 
 const storage = new Map()
@@ -66,28 +66,28 @@ test('仅手动录入显式清除的未解锁项可移除焕彩，取消保存�
   assert.deepEqual(reopened.marks.value, { 'creatures:41002': 4 })
 })
 
-test('v6 分享码往返焕彩和菜肴四星，显式分享码来源可写入焕彩', async () => {
+test('UID 同步支持 v6 焕彩和菜肴四星，显式确认后可写入焕彩', async () => {
   let token
-  await exportCode(local, async (_, payload) => { token = payload.token; return 'ABC123' })
+  await uploadBackup(local, { nick: '', starCode: '', uid: '00123' }, async (_, payload) => { token = payload.token; return '00123' })
   const web = await decodeBackup(token)
   assert.equal(web.version, 6)
   assert.deepEqual(web.creatureStars, { 41001: 4, 41002: 4, 41003: 2 })
   assert.equal(web.cookingStars['2110024'], 4)
-  const { incoming } = await readMarks('ABC123', async () => token)
+  const { incoming } = await readMarks('00123', async () => token)
   assert.deepEqual(incoming, local)
   assert.deepEqual(importMarks(local, incoming), { next: local, removed: 0, lowered: 0 })
   assert.deepEqual(mergeMarks(local, incoming), local)
   assert.equal(local[fish.key], 4)
   const forged = await encodeBackup({ ...web, version: 5 })
-  await assert.rejects(readMarks('ABC123', async () => forged), /无效/)
+  await assert.rejects(readMarks('00123', async () => forged), /无效/)
   assert.deepEqual(importMarks({}, radiant).next, radiant)
   assert.deepEqual(mergeMarks({ [fish.key]: 3 }, radiant), radiant)
   storage.clear()
   const state = useJournal(() => {})
   assert.equal(await state.ready, true)
   assert.equal(await state.restore(incoming, true), false)
-  assert.equal(await state.restore(incoming, true, undefined, 'share-code'), true)
-  assert.equal(await state.restore({ [fish.key]: 2 }, true, undefined, 'share-code'), true)
+  assert.equal(await state.restore(incoming, true, undefined, 'uid-sync'), true)
+  assert.equal(await state.restore({ [fish.key]: 2 }, true, undefined, 'uid-sync'), true)
   assert.deepEqual(state.marks.value, radiant)
 })
 
@@ -102,11 +102,11 @@ test('作物、花卉和采集以仅合并模式导出，未涉及这些分组�
   const plants = Object.fromEntries(journalEntries().filter(x => ['crops', 'flowers', 'other'].includes(x.kind) && x.max === 1).map(x => [x.key, 1]))
   assert.ok(Object.keys(plants).length > 0)
   assert.equal(shareCount(plants), Object.keys(plants).length)
-  await exportCode({ ...plants, ...radiant }, async (_, { token }) => {
+  await uploadBackup({ ...plants, ...radiant }, { nick: '', starCode: '', uid: '00123' }, async (_, { token }) => {
     const backup = await decodeBackup(token)
     assert.deepEqual(backup.mergeOnly, ['crop-variants', 'flowers', 'gathering'])
     assert.deepEqual(Object.keys(backup.collected), ['creatures', ...backup.mergeOnly])
-    return 'ABC123'
+    return '00123'
   })
   assert.deepEqual(importMarks(plants, { [fish.key]: 3 }).next, { ...plants, [fish.key]: 3 })
 })

@@ -17,15 +17,21 @@ export function effectiveCookingStar(marked: boolean, stored: CookingStar | 0 | 
 }
 export const IMPORT_ORIGIN = "https://xbgd.pid.im";
 export const SHORT_ORIGIN = "https://s.pid.im";
+export const SHORT_GROUP = "xbgd";
+export const BACKUP_ENDPOINT = "/api/journal-backup";
+// 旧客户端在默认分组读写随机码，与 UID 空间严格隔离。
 export const SHARE_ENDPOINT = "/api/journal-share";
-export const SHARE_CODE_LENGTH = 6;
+export const CODE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 export const MAX_DIRECT_LINK = 4000;
 export const MAX_BACKUP_BYTES = 16 * 1024 * 1024;
 export const MAX_COMPRESSED_BYTES = MAX_BACKUP_BYTES + 128 * 1024;
 export const MAX_TOKEN_LENGTH = Math.ceil(MAX_COMPRESSED_BYTES * 4 / 3) + 1;
 export const TOKEN_PATTERN = /^z[\w-]+$/;
 export const REF_PATTERN = /^@[a-f0-9]{32}$/;
-export const CODE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function shortLink(uid: string) {
+  return `${SHORT_ORIGIN}/${SHORT_GROUP}/${encodeURIComponent(uid)}`;
+}
 
 export const labels: Record<string, string> = {
   creatures: "动物", cooking: "菜谱", furniture: "家具", appearance: "外观",
@@ -51,8 +57,8 @@ export type JournalBackup = Omit<Journal, "craftBag"> & {
 export function validJournalProfile(value: unknown): value is JournalProfile {
   if (!record(value) || Object.keys(value).length !== 3) return false;
   const { nick, starCode, uid } = value;
-  return typeof nick === "string" && !!nick.trim() && [...nick].length <= 16 && !/[\u0000-\u001f\u007f]/.test(nick)
-    && typeof starCode === "string" && /^[A-Za-z0-9_-]{1,32}$/.test(starCode)
+  return typeof nick === "string" && [...nick].length <= 16 && !/[\u0000-\u001f\u007f]/.test(nick)
+    && typeof starCode === "string" && (!starCode || /^[A-Za-z0-9_-]{1,32}$/.test(starCode))
     && typeof uid === "string" && /^\d{1,20}$/.test(uid);
 }
 
@@ -167,7 +173,7 @@ function validateBackup(data: unknown): JournalBackup {
     migrated.mergeOnly = data.mergeOnly.filter(knownKind);
   }
   if (profile !== undefined) {
-    if (!validJournalProfile(profile)) throw new BackupError("请核对昵称（1–16 字）、星空码（1–32 位）和 UID（1–20 位数字）");
+    if (!validJournalProfile(profile)) throw new BackupError("请核对 UID（1–20 位数字），昵称和星空码可以留空");
     migrated.profile = profile;
   }
   if (craftBag !== undefined) {

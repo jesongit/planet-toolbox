@@ -1,32 +1,36 @@
 import {
-  JOURNAL_VERSION, SHARE_CODE_LENGTH, CODE_PATTERN, REF_PATTERN,
+  JOURNAL_VERSION, REF_PATTERN,
   encodeBackup, decodeBackup, validJournalProfile, type JournalBackup, type CreatureStar, type CookingStar,
 } from '../offline/lib/journal-backup.ts'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { journalEntries, journalKey, normalizeFurnitureMarks } from './catalog-core.ts'
 
-import { profileError, readLocalProfile, saveProfile, type Profile, type LocalProfile } from './shop-publish.ts'
+import { readLocalProfile, saveProfile, type Profile, type LocalProfile } from './shop-publish.ts'
 import { journal } from './runtime-data.ts'
 
 export type Marks = Record<string, number>
-export type ShareRestore = (marks: Marks, silent: true, canCommit: undefined, source: 'share-code') => Promise<boolean>
+export type SyncRestore = (marks: Marks, silent: true, canCommit: () => boolean, source: 'uid-sync') => Promise<boolean>
 
-function sharedProfile({ nick, starCode, uid }: Profile): Profile {
+export function backupProfile({ nick, starCode, uid }: Profile): Profile {
   const profile = { nick: nick.trim(), starCode: starCode.trim(), uid: uid.trim() }
-  const error = profileError(profile)
-  if (error || !validJournalProfile(profile)) throw Error(error || '请核对昵称、星空码和 UID。')
+  if (!validJournalProfile(profile)) throw Error('请核对 UID、昵称和星空码，后两项可留空。')
   return profile
 }
 
-export function adoptProfile(profile: Profile, previous: LocalProfile | undefined) {
+export function profileUnchanged(previous: LocalProfile) {
   const current = readLocalProfile()
-  if (!current || !previous || JSON.stringify(current) !== JSON.stringify(previous)) {
+  return current?.uid === previous.uid && current.nick === previous.nick && current.starCode === previous.starCode
+    && current.recognizedNick === previous.recognizedNick && current.reviewed === !!previous.reviewed
+}
+
+export function adoptProfile(profile: Profile, previous: LocalProfile | undefined) {
+  if (!previous || !profileUnchanged(previous)) {
     throw Error('本机个人信息已变化或无法读取，未覆盖。')
   }
-  const next = sharedProfile(profile)
-  const same = next.uid === current.uid
+  const next = backupProfile(profile)
+  const same = next.uid === previous.uid
   try {
-    saveProfile(same ? { ...current, ...next, reviewed: current.nick === next.nick && current.reviewed } : next)
+    saveProfile(same ? { ...previous, ...next, reviewed: previous.nick === next.nick && previous.reviewed } : next)
   } catch { throw Error('个人信息保存失败，请检查本机存储。') }
   window.dispatchEvent(new Event('shop-profile'))
 }
@@ -47,21 +51,21 @@ export function shareCount(marks: Marks) {
   return recordable.filter(({ key }) => marks[key] > 0).length
 }
 
-export function isShareCode(code: unknown): code is string {
-  return typeof code === 'string' && code.length === SHARE_CODE_LENGTH && CODE_PATTERN.test(code)
+export function validUid(uid: unknown): uid is string {
+  return typeof uid === 'string' && /^\d{1,20}$/.test(uid)
 }
 
-type ShareRequest = (command: 'create_share_code' | 'read_share_code', args: Record<string, string>) => Promise<unknown>
-const request: ShareRequest = async (command, args) => {
-  if (!isTauri()) throw Error('请在桌面工具箱中使用分享码')
+type BackupRequest = (command: 'upload_journal_backup' | 'fetch_journal_backup', args: Record<string, string>) => Promise<unknown>
+const request: BackupRequest = async (command, args) => {
+  if (!isTauri()) throw Error('请在桌面工具箱中使用手账备份')
   try { return await invoke(command, args) }
-  catch (reason) { throw Error(typeof reason === 'string' ? reason : '分享码请求失败，请稍后重试') }
+  catch (reason) { throw Error(typeof reason === 'string' ? reason : '手账备份请求失败，请稍后重试') }
 }
 
-export async function exportCode(marks: Marks, send = request, profile?: Profile) {
+export async function uploadBackup(marks: Marks, personal: Profile, send = request, canUpload = () => true) {
+  const profile = backupProfile(personal)
   const backup: JournalBackup = { version: JOURNAL_VERSION, collected: {}, creatureStars: {}, cookingStars: {},
-    scope: sharedGroups, mergeOnly: partial }
-  if (profile) backup.profile = sharedProfile(profile)
+    scope: sharedGroups, mergeOnly: partial, profile }
   const normalized = normalizeFurnitureMarks(marks)
   for (const { key, id, kind, max, group } of recordable) {
     const level = normalized[key]
@@ -73,24 +77,34 @@ export async function exportCode(marks: Marks, send = request, profile?: Profile
     if (kind === 'creatures') backup.creatureStars[id] = level as CreatureStar
     if (kind === 'cooking') backup.cookingStars[id] = level as CookingStar
   }
-  if (profile && !Object.keys(backup.collected).length) {
+  if (!Object.keys(backup.collected).length) {
     backup.scope = []
     backup.mergeOnly = []
   }
-  const code = await send('create_share_code', { token: await encodeBackup(backup) })
-  if (!isShareCode(code)) throw Error('服务返回的分享码无效，请稍后重试')
-  return code
+  const token = await encodeBackup(backup)
+  if (!canUpload()) throw Error('本机资料已变化，请重新确认上传。')
+  const uid = await send('upload_journal_backup', { token })
+  if (uid !== profile.uid) throw Error('服务返回的 UID 不一致，无法确认上传结果。')
+  return profile.uid
 }
 
 export async function readMarks(input: string, send = request) {
-  const code = input.trim()
-  if (!isShareCode(code)) throw Error('请输入六位分享码，区分大小写')
-  let token = await send('read_share_code', { value: code })
+  const uid = typeof input === 'string' ? input.trim() : ''
+  if (!validUid(uid)) throw Error('UID 限 1–20 位数字')
+  let token = await send('fetch_journal_backup', { value: uid })
   if (typeof token === 'string' && REF_PATTERN.test(token)) {
-    token = await send('read_share_code', { value: token })
+    token = await send('fetch_journal_backup', { value: token })
   }
-  if (typeof token !== 'string') throw Error('未找到分享码对应的手账')
-  const backup = await decodeBackup(token).catch(() => { throw Error('手账数据无效或版本不兼容，请核对分享码') })
+  if (typeof token !== 'string') throw Error('未找到该 UID 的手账')
+  const data = await decodeMarks(token)
+  if (!data.profile) throw Error('备份缺少 UID，已取消同步。')
+  if (data.profile.uid !== uid) throw Error('备份 UID 不一致，已取消同步。')
+  return { ...data, profile: data.profile }
+}
+
+// 旧分享档可独立解析，但没有匹配名片的内容不能用于 UID 同步。
+export async function decodeMarks(token: string) {
+  const backup = await decodeBackup(token).catch(() => { throw Error('手账数据无效或版本不兼容') })
   const incoming: Marks = {}
   const scope = (backup.scope ?? Object.keys(backup.collected)).filter(group => sharedGroups.includes(group))
   // 网站全量备份不会标注工具箱只支持部分 ID 的分组，接收端也要限制覆盖。

@@ -70,7 +70,7 @@ test('旧手账不反推今日数据，手动、Alt+W 和自动双帧保存合�
   assert.ok(await state.restore({ [key]: 1, [other]: 4 }, true, () => true, { radiantKey: other }))
   const expected = { day, entries: [rainbow(4), grass(3)] }
   assert.deepEqual(updates.at(-1), expected)
-  assert.ok(await state.restore({ [key]: 4 }, true, undefined, 'share-code'))
+  assert.ok(await state.restore({ [key]: 4 }, true, undefined, 'uid-sync'))
   assert.ok(await state.restore({}, true, undefined, 'manual-capture', [key, other]))
   assert.deepEqual(JSON.parse(raw).todayCreatures, expected)
   assert.deepEqual(JSON.parse(raw).marks, {})
@@ -145,13 +145,13 @@ test('北京时间零点仍是上一游戏日，06:00 定时清空，休眠后�
   assert.deepEqual(updates.at(-1), { day: day + 2, entries: [] })
 })
 
-test('损坏的统计拒绝写回，分享码与重复点星不计入今日统计', async t => {
+test('损坏的统计拒绝写回，UID 同步与重复点星不计入今日统计', async t => {
   for (const entries of [[grass(0)], [grass(5)], [grass(2), grass(3)], [null]]) {
     assert.throws(() => readJournal(JSON.stringify({ ...old, todayCreatures: { day, entries } })))
   }
   const state = open(t)
   await state.ready
-  assert.ok(await state.restore({ [key]: 3, [other]: 4 }, true, undefined, 'share-code'))
+  assert.ok(await state.restore({ [key]: 3, [other]: 4 }, true, undefined, 'uid-sync'))
   assert.ok(await state.record(fish, 3))
   assert.deepEqual(updates, [{ day, entries: [] }])
   assert.equal(JSON.parse(raw).todayCreatures, undefined)
