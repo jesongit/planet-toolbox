@@ -7,7 +7,8 @@ import { useOfflineData } from './useOfflineData.ts'
 export const pages = { daily: '每日', tools: '工具', explore: '探索', market: '市场', atlas: '图鉴', settings: '设置' }
 export const channels = { crops: '菜市', consignments: '寄售', shop: '商店' }
 export const books = { creatures: '生物', crops: '作物', flowers: '花卉', cooking: '菜肴', furniture: '家具', clothing: '服饰', appearance: '外观', other: '其他', neighbors: '友邻', islands: '星屿', achievements: '成就' }
-export const filters = { all: '全部进度', missing: '未标记', partial: '未满星', marked: '已标记' }
+const defaultFilters = { all: '全部进度', missing: '未标记', partial: '未满星', marked: '已标记' }
+const creatureFilters = { ...defaultFilters, full: '已满星' }
 export const sectionOf = (item: Item) => item.kind === 'appearance' && item.section === 'clothing' ? 'clothing' : item.kind
 export function isPartial(item: Item, value: number) {
   if (item.targets) return value < item.max
@@ -32,7 +33,8 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
     tab.value = page
   }
   const channel = ref<keyof typeof channels>('crops')
-  const filter = ref<keyof typeof filters>('all')
+  const filters = computed(() => tab.value === 'atlas' && book.value === 'creatures' ? creatureFilters : defaultFilters)
+  const filter = ref<keyof typeof creatureFilters>('all')
   const quick = computed(() => tab.value === 'quick' && !query.value.trim())
   const shortcutKeys = computed(() => [...new Set([...fixed.value, ...(prefs.showRecent ? recent.value : [])])])
   const demand = computed(() => tab.value === 'market' || (tab.value === 'quick' &&
@@ -66,6 +68,7 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
     const result = filter.value === 'all' ? source.value : source.value.filter(item => {
       if (filter.value === 'marked') return valueOf(item) > 0
       if (filter.value === 'missing') return item.max > 0 && !valueOf(item)
+      if (filter.value === 'full') return item.kind === 'creatures' && !isPartial(item, valueOf(item))
       return isPartial(item, valueOf(item))
     })
     // Only promote matches. Empty search and ordinary browsing keep their pin order.
@@ -93,6 +96,6 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   }
   watch(query, openSearch, { flush: 'sync' })
   watch([tab, channel, book], () => { filter.value = 'all' }, { flush: 'sync' })
-  return { navigate, islandView, query, tab, book, channel, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+  return { navigate, islandView, query, tab, book, channel, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
     canFilter, refreshing, marketVisible, status, refresh, catalogStatus: catalog.status, retryCatalog: catalog.retry }
 }

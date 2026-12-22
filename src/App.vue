@@ -12,7 +12,7 @@ import { createManualCapture } from './manual-capture'
 import { useWindowVisible } from './window-visible'
 import { checkIdleCache } from './storage'
 import { flushRecords } from './records'
-import { useBrowse, pages as tabs, channels, books, filters, labelOf } from './components/useBrowse'
+import { useBrowse, pages as tabs, channels, books, labelOf } from './components/useBrowse'
 import Tools from './components/Tools.vue'
 import Daily from './components/Daily.vue'
 import StartupNotice from './components/StartupNotice.vue'
@@ -82,7 +82,7 @@ watch(prefs, value => {
 }, { deep: true })
 const { ready, journalReady, marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
-const { navigate, islandView, query, tab, book, channel, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+const { navigate, islandView, query, tab, book, channel, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
 const settingsLoaded = ref(false)
 watch(tab, (next, previous) => {

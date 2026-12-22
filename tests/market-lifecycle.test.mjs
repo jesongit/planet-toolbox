@@ -195,3 +195,19 @@ test('Tab 循环主页面，Shift+Tab 仅在图鉴循环子页，星屿页也可
   assert.equal(b.tab.value, 'daily')
   assert.equal(b.query.value, '')
 })
+
+test('已满星只在生物图鉴出现，包含三星与焕彩，切换分类重置', async t => {
+  const { useBrowse } = await import('../src/components/useBrowse.ts')
+  const { items } = await import('../src/model.ts')
+  const keys = items.filter(item => item.kind === 'creatures').slice(0, 5).map(item => item.key)
+  const { market: browse } = mount(t, null, visible => useBrowse({ fixed: ref([]), recent: ref([]) },
+    item => Math.max(0, keys.indexOf(item.key)), { minutes: 5 }, visible))
+  browse.navigate('atlas', 'creatures')
+  await settle()
+  assert.equal(browse.filters.value.full, '已满星')
+  browse.filter.value = 'full'
+  assert.deepEqual(browse.rows.value.map(item => item.key), keys.slice(3))
+  browse.navigate('atlas', 'cooking')
+  assert.equal(browse.filter.value, 'all')
+  assert.equal(browse.filters.value.full, undefined)
+})
