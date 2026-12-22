@@ -1,3 +1,4 @@
+import display from './shop-display.json' with { type: 'json' }
 import templates from './shop-listing-templates.json' with { type: 'json' }
 
 export type ShopListingItem = { itemId: number; name: string; price: number; slots?: number }
@@ -38,18 +39,36 @@ const products = templates.items.map(row => {
 const productsByTab = templates.tabs.map((_, tab) => products.filter(p => p.tabs & (1 << tab)))
 const offsets = [-1, 0, 1]
 
-function frame(rgba: Uint8Array, width: number, height: number) {
-  const sx = width/W, sy = height/H
-  function green(x: number, y: number) {
+function frame(rgba: Uint8Array, width: number, height: number, baseWidth = W, baseHeight = H) {
+  const sx = width/baseWidth, sy = height/baseHeight
+  function channel(x: number, y: number, offset: number) {
     const u = x*sx - .5, v = y*sy - .5, ix = Math.floor(u), iy = Math.floor(v)
-    const p = (iy*width + ix)*4 + 1, q = p + width*4, a = u - ix, b = v - iy
+    const p = (iy*width + ix)*4 + offset, q = p + width*4, a = u - ix, b = v - iy
     return (rgba[p]*(1-a)+rgba[p+4]*a)*(1-b) + (rgba[q]*(1-a)+rgba[q+4]*a)*b
   }
-  function patch(x: number, y: number, w: number, h: number, cols: number, rows: number, mode: 'title' | 'name' | 'price') {
+  const green = (x: number, y: number) => channel(x, y, 1)
+
+  // 展品名称是米白色（原图 #fffad9，绿蓝差 33）。按色差削弱白色高光和
+  // 橙黄背景，再合并 3×3 邻域的笔画，避免单个采样点落在描边或压缩噪点上。
+  function displayInk(x: number, y: number) {
+    let sum = 0
+    for (const dx of offsets) for (const dy of offsets) {
+      const g = green(x+dx, y+dy), b = channel(x+dx, y+dy, 2)
+      sum += Math.max(0, g-185 - 2*Math.abs(g-b-33))
+    }
+    return sum
+  }
+
+  function patch(x: number, y: number, w: number, h: number, cols: number, rows: number, mode: 'title' | 'name' | 'price' | 'bright' | 'displayName') {
     const values = new Float32Array(cols*rows)
     for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
-      const v = green(x + ((i+.5)/cols-.5)*w, y + ((j+.5)/rows-.5)*h)
-      values[j*cols+i] = mode === 'title' ? Math.max(0, v-215) : mode === 'name' ? 230-v : v
+      const px = x + ((i+.5)/cols-.5)*w, py = y + ((j+.5)/rows-.5)*h
+      if (mode === 'displayName') {
+        values[j*cols+i] = displayInk(px, py)
+        continue
+      }
+      const v = green(px, py)
+      values[j*cols+i] = mode === 'bright' ? Math.max(0, v-165) : mode === 'title' ? Math.max(0, v-215) : mode === 'name' ? 230-v : v
     }
     return normalize(values)
   }
@@ -105,17 +124,22 @@ function product({ green, patch }: Frame, x: number, y: number, tab: number) {
   }
   if (Math.abs(left+right) > 8 || right-left < 12) return
   const candidates = productsByTab[tab].filter(p => Math.abs(p.width-(right-left+3)) <= 9)
+  return matchName(patch, candidates, x, y, pitch, false, price => priceMatches({ green, patch }, x, y+46.5, price))
+}
+
+function matchName(patch: Frame['patch'], candidates: typeof products, x: number, y: number, size: number,
+  leftAligned: boolean, checkPrice: (price: number) => boolean) {
   const samples: Float32Array[][] = []
   const ranked = candidates.map(p => {
     const cache = samples[p.layout] ??= []
     let score = 0, weakest = 0, offset = 0
     for (const dy of offsets) for (const dx of offsets) {
-      let start = x + dx - p.width/2, sum = 0, min = 1
+      let start = x + dx - (leftAligned ? 0 : p.width/2), sum = 0, min = 1
       // Reserve a full row even when a weak letter ends this offset early.
       let slot = offset++ * p.letters.length
       for (const letter of p.letters) {
-        const width = pitch*letter.advance
-        const pixels = cache[slot++] ??= patch(start+width/2, y+dy, width, pitch, 12, 12, 'name')
+        const width = size*letter.advance
+        const pixels = cache[slot++] ??= patch(start+width/2, y+dy, width, size, 12, 12, leftAligned ? 'displayName' : 'name')
         const s = similarity(pixels, letter.pixels)
         min = Math.min(min, s); sum += s
         start += width
@@ -130,26 +154,83 @@ function product({ green, patch }: Frame, x: number, y: number, tab: number) {
   if (!best || best.score < .69 || best.weakest < .55) return
   // Only the best name can pass. Distinct visible prices resolve close names like
   // 蓝调墙板 (1,090) and 蓝调地板 (630). Same-price variants must win on text alone.
-  if (!priceMatches({ green, patch }, x, y+46.5, best.item.price)) return
+  if (!checkPrice(best.item.price)) return
   for (const rival of ranked.slice(1)) {
     if (best.score-rival.score >= .06) break
-    if (rival.item.price === best.item.price || priceMatches({ green, patch }, x, y+46.5, rival.item.price)) return
+    if (rival.item.price === best.item.price || checkPrice(rival.item.price)) return
   }
   return best.item
 }
 
 function priceMatches({ green, patch }: Frame, x: number, y: number, price: number) {
   const text = String(price), comma = text.length > 3 ? 10 : 0
-  let cursor = x + 15.3 - (text.length*19.4 + comma)/2
+  const cursor = x + 15.3 - (text.length*19.4 + comma)/2
   if (green(cursor-20, y) < 150 || green(cursor-41, y) > 110) return false
+  return priceDigits({ green, patch }, text, cursor, y, false)
+}
+
+function priceDigits({ green, patch }: Frame, text: string, cursor: number, y: number, onDisplay: boolean) {
+  const step = onDisplay ? 23.5 : 19.4
   for (let i = 0; i < text.length; i++) {
-    if (i === text.length-3) cursor += comma
-    const pixels = patch(cursor+9.7, y, 20, 26, 10, 14, 'price')
+    if (text.length > 3 && i === text.length-3) cursor += onDisplay ? 12 : 10
+    const pixels = patch(cursor+step/2, y, onDisplay ? 24 : 20, onDisplay ? 32 : 26, 10, 14, 'price')
     const scores = digits.map(d => similarity(pixels, d)), expected = scores.splice(Number(text[i]), 1)[0]
     if (expected < .73 || expected < Math.max(...scores)+.045) return false
-    cursor += 19.4
+    cursor += step
   }
-  return green(cursor+5, y) < 110
+  return green(cursor+(onDisplay ? 8 : 5), y) < 110
+}
+
+// 店内展品交互菜单，按钮字形取自 2560 × 1440 无损画面。
+const buy = decode(display.buy), tryOn = decode(display.tryOn), furniture = decode(display.furniture)
+function buttonMatches(template: Float32Array, pixels: Float32Array) {
+  if (similarity(template, pixels) < .8) return false
+  // 拆开检查每个字，避免缺失末字的长按钮仍通过整体匹配。
+  const cols = pixels.length / 16
+  for (let x = 0; x < cols; x += 16) {
+    let dot = 0, a = 0, b = 0
+    for (let y = 0; y < 16; y++) for (let i = y*cols+x; i < y*cols+x+16; i++) {
+      dot += template[i]*pixels[i]
+      a += template[i]**2
+      b += pixels[i]**2
+    }
+    if (dot <= .7*Math.sqrt(a*b)) return false
+  }
+  return true
+}
+const displayProducts = productsByTab[templates.tabs.indexOf('服饰家居')]
+// 展板等浅色背景也可能比文字更亮。只把横向或纵向两侧都有暗边的亮笔画
+// 计入标题宽度，同一列至少命中两处，排除孤立亮点。
+function displayNameEnd(green: Frame['green']) {
+  for (let x = 2129; x >= 1754; x--) {
+    let hits = 0
+    for (let y = 770; y <= 805; y += 2) {
+      const ink = green(x, y)
+      if (ink <= 226) continue
+      const edge = ink - 30
+      const vertical = green(x-4, y) <= edge && green(x+4, y) <= edge
+      const horizontal = green(x, y-4) <= edge && green(x, y+4) <= edge
+      if ((vertical || horizontal) && ++hits >= 2) return x
+    }
+  }
+  return 0
+}
+
+function displayListing({ green, patch }: Frame): ShopListingScan | undefined {
+  if (!buttonMatches(buy, patch(1835, 888, 84, 42, 32, 16, 'bright'))) return
+  const clothing = buttonMatches(tryOn, patch(1835, 1001, 84, 42, 32, 16, 'bright'))
+  const decor = buttonMatches(furniture, patch(1919, 1001, 252, 42, 96, 16, 'bright'))
+  if (clothing === decor) return
+  // 服饰家居目录中 6xxxx 是服饰，四位编号为家具。标题左对齐，核对尾端以免截取同名前缀。
+  const end = displayNameEnd(green)
+  const candidates = displayProducts.filter(p =>
+    (clothing ? p.item.itemId >= 60000 && p.item.itemId < 70000 : p.item.itemId < 10000) &&
+    Math.abs(1754 + p.width*42/pitch - end) <= 10)
+  const item = matchName(patch, candidates, 1754, 788, 42, true, price => {
+    if (green(1956, 888) < 150 || green(1986, 888) > 120) return false
+    return priceDigits({ green, patch }, String(price), 1991, 888.5, true)
+  })
+  return { tab: '服饰家居', items: item ? [item] : [] }
 }
 
 /** Same little-endian width/height + RGBA client frame as capture.recognize. */
@@ -158,7 +239,7 @@ export function recognizeShopListing(buffer: ArrayBuffer): ShopListingScan | und
   const header = new DataView(buffer), width = header.getUint32(0, true), height = header.getUint32(4, true)
   if (width < 800 || height < 450 || buffer.byteLength !== 8 + width*height*4) return
   const view = frame(new Uint8Array(buffer, 8), width, height), index = shopTab(view)
-  if (index === undefined) return
+  if (index === undefined) return displayListing(frame(new Uint8Array(buffer, 8), width, height, 2560, 1440))
   const tab = templates.tabs[index], items = new Map<number, ShopListingItem>()
   if (index !== 0) for (const {x, y} of cards(view)) {
     const item = product(view, x, y-21.5, index)

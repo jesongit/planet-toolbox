@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { publishListing } from '../src/shop-publish.ts'
 import { scanProfile } from '../src/profile-scan.ts'
 import { recognizeShopListing } from '../src/shop-listing.ts'
 import templates from '../src/shop-listing-templates.json' with { type: 'json' }
@@ -47,6 +48,10 @@ const fixtures = [
   ['自动上架格连商店/*170914*.png','星球建设',[2038,2085,2089,2080,1767,1881,1949,2166,1957,140018]],
   ['商店购买/1 *.png','杂货小物',grocery],
   ['商店购买/2 *.png'], ['商店购买/3 *.png'], ['植物图鉴/*093031*.png'],
+  ['*20261222-135935-136.png','服饰家居',[60895]],
+  ['*20261222-135943-406.png','服饰家居',[1572]],
+  ['*20261222-142249-413.png','服饰家居',[1619]],
+  ['*20261222-142841-343.png','服饰家居',[1547]],
 ]
 for (const [file,tab,ids] of fixtures) test(file, { skip: !process.env.SHOP_SHOTS }, () => {
   const expected = tab && { tab, items: ids.map(itemId => ({itemId, name: market[itemId].name, price: market[itemId].price})) }
@@ -105,4 +110,59 @@ test('手机与星空码页的 UID 一致，取消黄色选中或遮挡时不录
   const phone = new Uint32Array(menu, 8)
   for (let y = 264; y < 291; y++) phone.fill(0xffeeeeee, y*2244+312, y*2244+325)
   assert.ok(scanProfile(menu)?.error)
+})
+
+test('展品仅提交当前商品，遮挡、错价和类别冲突均不提交', { skip: !process.env.SHOP_SHOTS }, async () => {
+  const profile = { nick: '测试', uid: '012345678', starCode: 'ABCD9876' }
+  const calls = []
+  const submit = (...args) => calls.push(args)
+  const displays = fixtures.filter(([, tab]) => tab === '服饰家居')
+  const shots = displays.map(([file]) => frame(file, 0))
+  for (const [index, original] of shots.entries()) {
+    assert.equal(scanProfile(original), undefined)
+    const scan = recognizeShopListing(original)
+    const [id] = displays[index][2]
+    assert.ok((await publishListing(scan, profile, submit)).includes(market[id].name))
+    assert.deepEqual(calls.pop(), [profile, [id]])
+    const other = new Uint32Array(shots[index === 0 ? 1 : 0], 8)
+    for (const [x, y, w, h, swap] of [
+      [1793, 867, 84, 42], [1793, 980, 252, 42], [1838, 760, 42, 55], [1990, 867, 110, 42],
+      [1990, 867, 110, 42, true], [1793, 980, 252, 42, true], [index ? 2003 : 1835, 980, 42, 42],
+    ]) {
+      const changed = original.slice(0), pixels = new Uint32Array(changed, 8)
+      for (let j = y; j < y+h; j++) {
+        const start = j*2560+x
+        if (swap) pixels.set(other.subarray(start, start+w), start)
+        else pixels.fill(0xff303030, start, start+w)
+      }
+      const result = recognizeShopListing(changed)
+      if (result) await publishListing(result, profile, submit)
+      assert.equal(calls.length, 0, [index, x, y, swap].join(','))
+    }
+  }
+})
+
+test('浅色展板不延长商品名，额外文字和被遮住的末字不能按前缀上架', { skip: !process.env.SHOP_SHOTS }, () => {
+  const original = frame('*20261222-142249-413.png', 0)
+  const expected = { tab: '服饰家居', items: [{ itemId: 1619, name: '晶石收藏柜', price: 1180 }] }
+  for (const mode of ['展板', '多一个字', '遮住末字']) {
+    const changed = original.slice(0), pixels = new Uint32Array(changed, 8)
+    for (let y = 765; y < 811; y++) {
+      const row = y*2560
+      pixels.fill(0xfff0faff, row+1964, row+2140)
+      if (mode === '多一个字') pixels.copyWithin(row+1964, row+1922, row+1964)
+      if (mode === '遮住末字') pixels.fill(0xfff0faff, row+1922, row+1964)
+    }
+    assert.deepEqual(recognizeShopListing(changed), mode === '展板' ? expected : { tab: '服饰家居', items: [] }, mode)
+  }
+})
+
+test('展品名称中的高光不能代替缺失的字形', { skip: !process.env.SHOP_SHOTS }, () => {
+  const original = frame('*20261222-142841-343.png', 0)
+  for (const color of [0xffffffff, 0xffd9faff]) {
+    const changed = original.slice(0), pixels = new Uint32Array(changed, 8)
+    // 盖住「芒」字，保留其余五字、右端边界、购买按钮和原价。
+    for (let y = 765; y < 811; y++) pixels.fill(color, y*2560+1796, y*2560+1838)
+    assert.deepEqual(recognizeShopListing(changed), { tab: '服饰家居', items: [] })
+  }
 })
