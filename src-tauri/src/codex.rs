@@ -71,13 +71,26 @@ pub struct CaptureState {
 }
 
 impl CaptureState {
-    pub(crate) fn claim_publish(&self, token: u32) -> bool {
+    pub(crate) fn claim_publish(&self, token: u32, names: &str) -> bool {
         let mut slot = self.request.lock().unwrap();
-        slot.token == token
-            && slot.request.as_mut().is_some_and(|request| {
-                request.start.elapsed() < Duration::from_secs(20)
-                    && std::mem::take(&mut request.publish_available)
-            })
+        if slot.token != token {
+            return false;
+        }
+        let Some(request) = slot.request.as_mut() else {
+            return false;
+        };
+        if request.start.elapsed() >= Duration::from_secs(20)
+            || !std::mem::take(&mut request.publish_available)
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let anchor = request.anchor;
+            drop(slot);
+            win::capture_progress(anchor, token, &format!("正在上架…\n{names}"));
+        }
+        true
     }
 }
 
@@ -175,7 +188,7 @@ pub fn capture_codex(
             }
         }
         drop(slot);
-        win::capture_progress(anchor, token);
+        win::capture_progress(anchor, token, "正在识别…");
         Ok(tauri::ipc::Response::new(bytes))
     }
     #[cfg(not(windows))]
@@ -217,7 +230,7 @@ mod tests {
             last_press: Mutex::default(),
         };
         let token = state.request.lock().unwrap().begin(Instant::now()).unwrap();
-        assert!(!state.claim_publish(token));
+        assert!(!state.claim_publish(token, "神秘熊发箍"));
         state
             .request
             .lock()
@@ -226,11 +239,11 @@ mod tests {
             .as_mut()
             .unwrap()
             .publish_available = true;
-        assert!(!state.claim_publish(token + 1));
-        assert!(state.claim_publish(token));
-        assert!(!state.claim_publish(token));
+        assert!(!state.claim_publish(token + 1, "黄色硅藻地毯"));
+        assert!(state.claim_publish(token, "神秘熊发箍"));
+        assert!(!state.claim_publish(token, "神秘熊发箍"));
         state.request.lock().unwrap().finish(token);
-        assert!(!state.claim_publish(token));
+        assert!(!state.claim_publish(token, "神秘熊发箍"));
     }
 
     #[test]

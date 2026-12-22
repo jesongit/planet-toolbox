@@ -69,7 +69,7 @@ export function recordIdentity(scan: Identity, expectedUid?: string) {
   return message
 }
 export async function publishListing(scan: ShopListingScan, profile: Profile | undefined,
-  submit: (profile: Profile, ids: number[]) => Promise<void>) {
+  submit: (profile: Profile, ids: number[], names: string) => Promise<void>) {
   if (scan.tab === '备忘所需') return '备忘所需页面的商品无法上架'
   if (!['杂货小物', '缤纷园艺', '星球建设', '服饰家居'].includes(scan.tab) || !scan.items.length) return '当前页未识别到可上架商品'
   if (!profile) return '无法上架\n发布资料读取失败'
@@ -81,20 +81,21 @@ export async function publishListing(scan: ShopListingScan, profile: Profile | u
     total += slots
     items.set(itemId, { name, slots: (items.get(itemId)?.slots ?? 0) + slots })
   }
-  try {
-    await submit(profile, [...items.keys()])
-    const heading = `已上架 ${items.size} 种商品`
-    const lines = [total > items.size ? `${heading}（${total} 格去重后）` : heading]
-    let row = ''
-    for (const { name, slots } of items.values()) {
-      const label = slots > 1 ? `${name}（${slots}格）` : name
-      if (row && [...row, ...label].length + 1 > 20) {
-        lines.push(row)
-        row = ''
-      }
-      row += (row ? '、' : '') + label
+  const lines: string[] = []
+  let row = ''
+  for (const { name, slots } of items.values()) {
+    const label = slots > 1 ? `${name}（${slots}格）` : name
+    if (row && [...row, ...label].length + 1 > 20) {
+      lines.push(row)
+      row = ''
     }
-    return [...lines, row].join('\n')
+    row += (row ? '、' : '') + label
+  }
+  const names = [...lines, row].join('\n')
+  try {
+    await submit(profile, [...items.keys()], names)
+    const heading = `已上架 ${items.size} 种商品`
+    return (total > items.size ? `${heading}（${total} 格去重后）` : heading) + '\n' + names
   } catch (e) {
     return `上架未确认\n${typeof e === 'string' ? e : '请在市场核对后再试'}`
   }

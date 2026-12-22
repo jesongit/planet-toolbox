@@ -5,7 +5,7 @@ use std::{sync::OnceLock, time::Duration};
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 // 全量寄售约两万条时可能超过 8 MiB，其他频道仍使用原限制。
 const MAX_CONSIGNMENT_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MARKET_AGENT: &str = concat!("planet-toolbox/", env!("CARGO_PKG_VERSION"));
+const MARKET_AGENT: &str = concat!("planet-toolbox/", env!("CARGO_PKG_VERSION"));
 static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
 
 // 只标记传输故障，重试和换期由各频道统一调度。不要将请求地址或响应体传给前端。
@@ -33,10 +33,9 @@ fn market_url(section: &str, fresh: bool) -> Result<&'static str, Value> {
     })
 }
 
-#[tauri::command]
-pub async fn read_market(section: String, fresh: bool) -> Result<Value, Value> {
-    let url = market_url(&section, fresh)?;
-    let client = CLIENT
+// 同一市场的查询和上架共用连接池，请求头和超时由各自的请求设置。
+pub(crate) fn market_client() -> Result<&'static Client, &'static str> {
+    CLIENT
         .get_or_init(|| {
             Client::builder()
                 .user_agent(MARKET_AGENT)
@@ -46,8 +45,17 @@ pub async fn read_market(section: String, fresh: bool) -> Result<Value, Value> {
                 .build()
         })
         .as_ref()
-        .map_err(|_| "无法初始化市场请求")?;
-    let response = client.get(url).send().await.map_err(transport_error)?;
+        .map_err(|_| "无法初始化市场请求")
+}
+
+#[tauri::command]
+pub async fn read_market(section: String, fresh: bool) -> Result<Value, Value> {
+    let url = market_url(&section, fresh)?;
+    let response = market_client()?
+        .get(url)
+        .send()
+        .await
+        .map_err(transport_error)?;
     read_response(&section, response).await
 }
 

@@ -123,7 +123,7 @@ test('展品仅提交当前商品，遮挡、错价和类别冲突均不提交',
     const scan = recognizeShopListing(original)
     const [id] = displays[index][2]
     assert.ok((await publishListing(scan, profile, submit)).includes(market[id].name))
-    assert.deepEqual(calls.pop(), [profile, [id]])
+    assert.deepEqual(calls.pop(), [profile, [id], market[id].name])
     const other = new Uint32Array(shots[index === 0 ? 1 : 0], 8)
     for (const [x, y, w, h, swap] of [
       [1793, 867, 84, 42], [1793, 980, 252, 42], [1838, 760, 42, 55], [1990, 867, 110, 42],

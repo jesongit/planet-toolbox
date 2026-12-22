@@ -1,9 +1,9 @@
 use crate::codex::CaptureState;
-use reqwest::{redirect::Policy, Client, StatusCode};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
-use tauri::{State, WebviewWindow};
+use tauri::{Manager, WebviewWindow};
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -61,23 +61,31 @@ fn verify(bytes: &[u8], ids: &[u32]) -> Result<(), &'static str> {
 #[tauri::command]
 pub async fn publish_shop(
     window: WebviewWindow,
-    state: State<'_, CaptureState>,
     token: u32,
     profile: Profile,
     ids: Vec<u32>,
+    names: String,
 ) -> Result<(), &'static str> {
-    if window.label() != "main" || !state.claim_publish(token) {
-        return Err("请重新按 Alt+W 识别");
+    let expired = "请重新按 Alt+W 识别";
+    if window.label() != "main" || names.trim().is_empty() || names.chars().count() > 1024 {
+        return Err(expired);
     }
     let body = payload(profile, &ids)?;
-    let client = Client::builder()
-        .user_agent(crate::market::MARKET_AGENT)
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| "无法初始化市场请求")?;
-    let mut response = client
+    // 胶囊状态属于主线程。先核销本次截图授权并刷新商品名，再开始联网。
+    let app = window.app_handle().clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .run_on_main_thread(move || {
+            let claimed = app.state::<CaptureState>().claim_publish(token, &names);
+            let _ = tx.send(claimed);
+        })
+        .map_err(|_| expired)?;
+    if !rx.await.unwrap_or(false) {
+        return Err(expired);
+    }
+    let mut response = crate::market::market_client()?
         .post("https://xbgd.pid.im/api/market/shop")
+        .timeout(Duration::from_secs(10))
         .header("Origin", "https://xbgd.pid.im")
         .header("Content-Type", "application/json")
         .body(body.to_string())

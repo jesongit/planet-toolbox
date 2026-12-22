@@ -51,7 +51,10 @@ test('只允许三个固定公开 GET，寄售始终读取全量，手动刷新�
   const publish = readFileSync(new URL('../src-tauri/src/shop_publish.rs', import.meta.url), 'utf8')
   assert.match(rust, /concat!\("planet-toolbox\/", env!\("CARGO_PKG_VERSION"\)\)/)
   assert.match(rust, /\.user_agent\(MARKET_AGENT\)/)
-  assert.match(publish, /\.user_agent\(crate::market::MARKET_AGENT\)/)
+  assert.match(rust, /market_client\(\)\?\s*\.get\(url\)/)
+  assert.match(publish, /crate::market::market_client\(\)\?\s*\.post\(/)
+  assert.doesNotMatch(publish, /Client::builder/)
+  assert.match(publish, /\.timeout\(Duration::from_secs\(10\)\)/)
   assert.match(rust, /RETRY_AFTER/)
   const base = 'https://xbgd.pid.im/api/market/'
   assert.deepEqual(rust.match(/https?:[^"\s]+/g), [

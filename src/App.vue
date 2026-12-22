@@ -283,8 +283,8 @@ const manual = createManualCapture({
     }
     const scan = await scanFrame(frame, false)
     if (!current()) return ''
-    if ('tab' in scan) return publishListing(scan, readProfile(), (profile, ids) =>
-      invoke('publish_shop', { token, profile, ids }))
+    if ('tab' in scan) return publishListing(scan, readProfile(), (profile, ids, names) =>
+      invoke('publish_shop', { token, profile, ids, names }))
     const readable = await journalReady
     if (!current()) return ''
     if (!readable) throw Error(warning.value || '手账读取失败')

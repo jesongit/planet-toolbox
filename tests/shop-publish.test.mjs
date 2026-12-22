@@ -16,19 +16,27 @@ test('备忘所需、无商品和个人信息不全均不向网站提交', async
   }
   assert.equal(calls, 0)
 })
-test('仅发送商品编号和个人信息，未收到确认时不报成功', async () => {
+test('上架前提供去重后的本地提示，未收到确认时不报成功', async () => {
   const calls = []
-  assert.match(await publishListing(shop, profile, (...args) => calls.push(args)), /已上架 1 种/)
-  assert.deepEqual(calls, [[profile, [meat.itemId]]])
+  const receipt = Promise.withResolvers()
+  const pending = publishListing(shop, profile, (...args) => {
+    calls.push(args)
+    return receipt.promise
+  })
+  assert.deepEqual(calls, [[profile, [meat.itemId], '肉（2格）']])
+  assert.equal(await Promise.race([pending, Promise.resolve('等待回执')]), '等待回执')
+  receipt.resolve()
+  assert.match(await pending, /已上架 1 种/)
   assert.match(await publishListing(shop, profile, async () => { throw Error() }), /未确认/)
 })
 test('上架清单逐一列出所有名称和重复格数，每种只提交一次', async () => {
   const names = ['小麦种子', '番茄种子', '胡萝卜种子', '土豆种子', '菠萝种子', '玉米种子', '甜瓜种子', '卷心菜种子', '茄子种子']
   const items = names.map((name, i) => ({ name, itemId: i + 1, slots: i < 3 ? 2 : 1 }))
-  let sent
-  const message = await publishListing({ tab: '缤纷园艺', items }, profile, (_, ids) => { sent = ids })
+  let sent, progress
+  const message = await publishListing({ tab: '缤纷园艺', items }, profile, (_, ids, names) => { sent = ids; progress = names })
   assert.deepEqual(sent, items.map(item => item.itemId))
   const [title, ...lines] = message.split('\n')
+  assert.equal(progress, lines.join('\n'))
   assert.match(title, /已上架 9 种商品.*12 格/)
   assert.ok(lines.length >= 3 && lines.every(line => [...line].length <= 20))
   assert.deepEqual(lines.join('、').split('、'), names.map((name, i) => i < 3 ? `${name}（2格）` : name))

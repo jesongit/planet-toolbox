@@ -472,11 +472,11 @@ fn supports_exclusion() -> bool {
     unsafe { RtlGetVersion(&mut info) == 0 && info.dwBuildNumber >= 19041 }
 }
 
-pub(super) fn capture_progress(anchor: NoticeAnchor, token: u32) {
+pub(super) fn capture_progress(anchor: NoticeAnchor, token: u32, message: &str) {
     island::show(
         island::Notice::Recognition,
         anchor,
-        "正在识别…",
+        message,
         15000,
         Some(token),
     );

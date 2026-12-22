@@ -103,3 +103,53 @@ fn only_transport_failures_hint_an_early_retry() {
         assert_eq!(valid, json!({"listings":[]}));
     });
 }
+
+#[test]
+fn market_reads_and_consecutive_posts_reuse_one_connection() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    // 只接受一个本机连接，不发送任何真实商品或个人资料。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        for method in ["GET", "POST", "POST"] {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(method));
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        }
+    });
+    tauri::async_runtime::block_on(async {
+        for method in [
+            reqwest::Method::GET,
+            reqwest::Method::POST,
+            reqwest::Method::POST,
+        ] {
+            let response = market_client()
+                .unwrap()
+                .request(method, &url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), "{}");
+        }
+    });
+    server.join().unwrap();
+}

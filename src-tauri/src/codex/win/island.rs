@@ -1065,7 +1065,14 @@ mod tests {
         TEST_SCREEN.set(Some(monitor));
         fertilizer_set(Some(now_ms() + 100000)).unwrap();
         let a = notice_anchor();
-        capture_progress(a, 5);
+        capture_progress(a, 5, "正在识别…");
+        capture_progress(a, 5, "正在上架…\n神秘熊发箍");
+        STATE.with_borrow(|s| {
+            let msg = s.message.as_ref().unwrap();
+            let panel = msg.kind.panel(&msg.body);
+            assert_eq!(panel.summary, "正在上架…");
+            assert_eq!(panel.detail, "神秘熊发箍");
+        });
         assert!(!unlock_notice("不抢占识别"));
         dismiss_capture(4);
         assert_eq!(token(), Some(5));
