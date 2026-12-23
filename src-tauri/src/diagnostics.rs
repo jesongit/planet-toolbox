@@ -67,6 +67,7 @@ pub(crate) struct FeedPress {
 
 // Keep visit diagnostics independent from clipboard data and game frames.
 pub(crate) fn visit_event(
+    run_id: u64,
     step: usize,
     event: &'static str,
     frames: usize,
@@ -74,11 +75,12 @@ pub(crate) fn visit_event(
     elapsed: Duration,
     reason: Option<&'static str>,
 ) {
-    metrics().record_visit(step, event, frames, hits, elapsed, reason);
+    metrics().record_visit(run_id, step, event, frames, hits, elapsed, reason);
 }
 impl Metrics {
     fn record_visit(
         &self,
+        run_id: u64,
         step: usize,
         event: &'static str,
         frames: usize,
@@ -90,10 +92,24 @@ impl Metrics {
             return;
         }
         let mut events = self.visit_events.lock().unwrap_or_else(|e| e.into_inner());
-        if events.len() < 128 && self.active.load(Acquire) {
-            events.push(json!({"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
-            "step":step,"event":event,"frames":frames,"hits":hits,"elapsed_ms":elapsed.as_millis(),"reason":reason}));
+        if !self.active.load(Acquire) {
+            return;
         }
+        let terminal = |label: &str| matches!(label, "stop" | "complete");
+        if events.len() >= 128 {
+            if let Some(i) = events
+                .iter()
+                .position(|row| !terminal(row["event"].as_str().unwrap_or_default()))
+            {
+                events.remove(i);
+            } else if terminal(event) {
+                events.remove(0);
+            } else {
+                return;
+            }
+        }
+        events.push(json!({"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+            "run_id":run_id,"step":step,"event":event,"frames":frames,"hits":hits,"elapsed_ms":elapsed.as_millis(),"reason":reason}));
     }
 }
 

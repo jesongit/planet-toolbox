@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{
     ptr::null_mut,
-    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     thread,
     time::Instant,
 };
@@ -37,11 +37,11 @@ static EXIT: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const CHANGED: &str = "剪贴板已变化，拜访已停止";
 const STAGES: [(&str, &str); 5] = [
-    ("打开联机面板", "未找到联机图标，请回到游戏主界面"),
+    ("打开联机面板", "未找到联机图标或星空码按钮，请核对游戏画面"),
     ("打开星空码", "未找到联机面板的星空码按钮"),
     ("选中第一格", "请确认使用星空码页面已打开，且输入框为空"),
     ("粘贴星空码", "未确认空白输入框和粘贴按钮"),
-    ("核对星空码", "未确认目标星空码或拜访按钮，未点击拜访"),
+    ("前往拜访", "未找到可用的「前往拜访」按钮"),
 ];
 
 // During shutdown, wait only for a currently held modifier, never for capture.
@@ -172,15 +172,7 @@ pub async fn visit_planet(window: WebviewWindow, code: String) -> Outcome {
             }
             trace.activated = true;
             trace.log("activate", None);
-            run(
-                &app,
-                panel,
-                hwnd,
-                pid,
-                seq,
-                &code.to_ascii_uppercase(),
-                &mut trace,
-            )
+            run(&app, panel, hwnd, pid, seq, &mut trace)
         })();
         trace.log(
             if result.is_ok() { "complete" } else { "stop" },
@@ -199,7 +191,32 @@ pub async fn visit_planet(window: WebviewWindow, code: String) -> Outcome {
     .map_err(|_| "无法执行自动拜访")?
 }
 
+// Keep stage timeouts distinct from a rejected click or a manual stop.
+fn stop_code(reason: &'static str) -> &'static str {
+    match reason {
+        "已停止拜访" => "manual_stop",
+        CHANGED => "clipboard_changed",
+        "等待工具箱收起或游戏前台就绪超时" => "timeout_focus",
+        "游戏未保持前台，已停止拜访"
+        | win::FOREGROUND
+        | "游戏已失焦或窗口已切换，请切回游戏后重试" => "focus_lost",
+        win::OBSCURED => "window_blocked",
+        "系统未接受点击，请检查游戏与工具箱的运行权限" => "input_failed",
+        "其他自动操作正在运行，请稍后重试" | "暂时无法开始新的拜访" => {
+            "busy"
+        }
+        _ if reason == STAGES[0].1 => "timeout_entry",
+        _ if reason == STAGES[1].1 => "timeout_button",
+        _ if reason == STAGES[2].1 => "timeout_slots",
+        _ if reason == STAGES[3].1 => "timeout_paste",
+        _ if reason == STAGES[4].1 => "timeout_visit_button",
+        // Other native failures are fixed static diagnostics with no user data.
+        _ => reason,
+    }
+}
+
 struct Progress {
+    run_id: u64,
     started: Instant,
     activated: bool,
     step: usize,
@@ -208,7 +225,9 @@ struct Progress {
 }
 impl Progress {
     fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            run_id: NEXT.fetch_add(1, SeqCst),
             started: Instant::now(),
             activated: false,
             step: 0,
@@ -225,12 +244,13 @@ impl Progress {
     }
     fn log(&self, event: &'static str, reason: Option<&'static str>) {
         diag::visit_event(
+            self.run_id,
             self.step,
             event,
             self.frames,
             self.hits,
             self.started.elapsed(),
-            reason,
+            reason.map(stop_code),
         );
     }
     fn begin(&mut self, index: usize) {
@@ -285,7 +305,6 @@ fn run(
     hwnd: HWND,
     pid: u32,
     seq: u32,
-    code: &str,
     trace: &mut Progress,
 ) -> Outcome {
     let _task = Task::Visit.begin();
@@ -331,6 +350,7 @@ fn run(
         let mut after = Instant::now() + pace::SETTLE;
         let deadline = after + pace::STEP;
         let mut evidence = Evidence::default();
+        let mut panel_open = Evidence::default();
         loop {
             game.check()?;
             if !unchanged() {
@@ -354,23 +374,38 @@ fn run(
                 )
             })?
             else {
+                evidence = Evidence::default();
+                panel_open = Evidence::default();
                 continue;
             };
             if at <= after || at > Instant::now() || at.elapsed() > timing::cook::MAX_AGE {
                 evidence = Evidence::default();
+                panel_open = Evidence::default();
                 continue;
             }
             after = at;
             trace.frames += 1;
             let started = Instant::now();
-            let point = vision::locate(pixels, w, h, step, code);
+            let point = vision::locate(pixels, w, h, step);
+            // A visit can start in an already open multiplayer panel. Never
+            // pass its button coordinates to the Alt-click path. Stage 2
+            // independently checks the label twice before sending any input.
+            let panel_button = if step == 0 && point.is_none() {
+                vision::locate(pixels, w, h, 1)
+            } else {
+                None
+            };
             diag::timing(Feature::Visit, started.elapsed());
-            if point.is_some() {
+            if point.is_some() || panel_button.is_some() {
                 diag::hit(Feature::Visit);
                 trace.hits += 1;
                 if trace.hits == 1 {
                     trace.log("matched", None);
                 }
+            }
+            if panel_open.observe(at, panel_button).is_some() {
+                trace.log("panel_already_open", None);
+                break;
             }
             let Some((x, y)) = evidence.observe(at, point) else {
                 continue;
@@ -427,6 +462,16 @@ mod tests {
         assert!(gate.ready(t + pace::READY * 2, false, true, false).is_err());
         assert!(Handoff::default().ready(t, false, false, true).is_err());
     }
+    #[test]
+    fn visit_runs_and_entry_timeouts_are_distinguishable() {
+        assert_ne!(Progress::new().run_id, Progress::new().run_id);
+        assert_eq!(stop_code(STAGES[0].1), "timeout_entry");
+        assert_eq!(stop_code(STAGES[1].1), "timeout_button");
+        assert_eq!(stop_code(STAGES[4].1), "timeout_visit_button");
+        assert_eq!(stop_code("已停止拜访"), "manual_stop");
+        assert_eq!(stop_code(CHANGED), "clipboard_changed");
+    }
+
     #[test]
     fn only_eight_ascii_characters() {
         assert!(valid("23Ac59NP"));

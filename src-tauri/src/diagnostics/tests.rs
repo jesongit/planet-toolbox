@@ -237,7 +237,7 @@ fn wgc_traces_are_opt_in_bounded_and_isolated() {
 #[test]
 fn visit_trace_keeps_stages_and_stop_reason_only_when_enabled() {
     let m = Metrics::default();
-    let event = |label, why| m.record_visit(1, label, 2, 2, Duration::from_millis(400), why);
+    let event = |label, why| m.record_visit(42, 1, label, 2, 2, Duration::from_millis(400), why);
     event("request", None);
     assert_eq!(m.drain(), json!({}));
     m.active.store(true, Release);
@@ -249,6 +249,61 @@ fn visit_trace_keeps_stages_and_stop_reason_only_when_enabled() {
     assert_eq!(rows[0]["event"], "confirmed");
     assert_eq!(rows[1]["step"], 1);
     assert_eq!(rows[1]["reason"], "pointer");
-    assert_eq!(rows[1].as_object().unwrap().len(), 7);
+    assert_eq!(rows[1]["run_id"], 42);
+    assert_eq!(rows[1].as_object().unwrap().len(), 8);
     assert_eq!(m.drain(), json!({}));
+}
+
+#[test]
+fn visit_log_preserves_panel_entry_and_outcomes_without_clipboard_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = service(temp.path());
+    assert!(s.set(true).enabled);
+    for (id, outcome) in [
+        (1, None),
+        (2, Some("manual_stop")),
+        (3, Some("timeout_visit_button")),
+    ] {
+        let event = |step, label, why| {
+            s.metrics
+                .record_visit(id, step, label, 2, 2, Duration::from_millis(120), why)
+        };
+        event(1, "panel_already_open", None);
+        event(2, "search", None);
+        event(
+            if id == 2 { 2 } else { 5 },
+            if outcome.is_some() {
+                "stop"
+            } else {
+                "complete"
+            },
+            outcome,
+        );
+    }
+    assert!(!s.set(false).enabled);
+    let records = read(&temp.path().join("logs/toolbox-0.jsonl"));
+    let rows = records.last().unwrap()["actions"]["visit"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 9);
+    for group in rows.chunks_exact(3) {
+        assert_eq!(group[0]["event"], "panel_already_open");
+        assert_eq!(group[1]["step"], 2);
+        assert!(group.iter().all(|row| row["run_id"] == group[0]["run_id"]
+            && row.as_object().unwrap().keys().all(|key| matches!(
+                key.as_str(),
+                "unix_ms"
+                    | "run_id"
+                    | "step"
+                    | "event"
+                    | "frames"
+                    | "hits"
+                    | "elapsed_ms"
+                    | "reason"
+            ))));
+    }
+    assert_eq!(rows[2]["event"], "complete");
+    assert_eq!(rows[5]["reason"], "manual_stop");
+    assert_eq!(rows[8]["reason"], "timeout_visit_button");
+    assert_eq!(rows[8]["step"], 5);
 }
