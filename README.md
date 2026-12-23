@@ -230,6 +230,12 @@ pnpm portable
 
 便携版输出到 `release/星笺工具箱.exe`。仓库中的旧版游戏资料快照和图标仅供开发与测试，正式程序在运行时获取游戏资料。识别模板、计算逻辑及部分补充资料（如友邻礼物好感值和喜好标签）仍随程序提供。
 
+## 官网预览
+
+在仓库根目录用 Node.js 24 执行 `pnpm build:site`，再用 `python -m http.server 47124 --bind 127.0.0.1 --directory artifacts/tasks/pages/public` 启动本地预览，打开 [工具箱官网](http://127.0.0.1:47124/planet-toolbox/)。官网单独构建。页面中的图鉴仅为交互示例，图标取自 [planet-data 的 data-8 快照](https://github.com/jesongit/planet-data/releases/tag/data-8)，文件名对应条目编号。
+
+官网打开时向 GitHub 查询最新正式版，页面保持可见时每 10 分钟复查。发布新版后，版本号、发布日期、文件大小和更新摘要会自动刷新，无需重新部署官网。读取失败时显示标有「上次读取」的缓存，首次访问没有缓存时保留构建时的 `CHANGELOG.md` 摘要。下载按钮始终指向本仓库最新正式版的 `toolbox.exe`。
+
 ## 第三方许可
 
 自动烹饪使用 MaaPetit v0.2.6-beta.3 的识别模板。可查阅 [MaaPetit 原始许可（AGPL-3.0）](https://raw.githubusercontent.com/architect9331/MaaPetit/v0.2.6-beta.3/LICENSE)、[随附许可全文](offline/maapetit/v0.2.6-beta.3/LICENSE)和[素材来源清单](offline/maapetit/v0.2.6-beta.3/manifest.json)。

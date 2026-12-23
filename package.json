@@ -7,6 +7,7 @@
     "data": "node scripts/catalog.mjs",
     "dev": "pnpm data && vite",
     "build": "pnpm data && vue-tsc --noEmit && vite build",
+    "build:site": "node website/build.mjs",
     "test": "pnpm data && node --test tests/*.test.mjs",
     "tauri": "tauri",
     "portable": "node scripts/portable.mjs",
