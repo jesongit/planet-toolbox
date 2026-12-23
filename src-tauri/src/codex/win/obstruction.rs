@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostics::{self as diag, Reason};
 use std::borrow::Cow;
 
 fn pass_through(style: u32) -> bool {
@@ -11,15 +12,48 @@ fn invisible(alpha: Option<(u32, u8)>, affinity: Option<u32>, supports: bool) ->
         || (supports && affinity == Some(WDA_EXCLUDEFROMCAPTURE))
 }
 
-// NVIDIA App 11 uses a screen-sized per-pixel HUD plus a separate dormant
-// surface. The latter must stay fully transparent and non-activating.
+// NVIDIA's mouse-transparent HUD can use either per-pixel or global alpha.
+// The separate dormant surface is not click-through and must stay invisible.
 const HUD: u32 = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT;
 const DORMANT: u32 = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-fn nvidia_surface(style: u32, opacity: Option<(u32, u8)>) -> bool {
-    matches!(
-        (style, opacity),
-        (HUD, Some((0, _))) | (DORMANT, Some((LWA_ALPHA, 0)))
-    )
+
+fn monitor_sized(bounds: RECT, screen: RECT) -> bool {
+    // NVIDIA can place the last edge one physical pixel inside the monitor.
+    bounds.left.abs_diff(screen.left) <= 1
+        && bounds.top.abs_diff(screen.top) <= 1
+        && bounds.right.abs_diff(screen.right) <= 1
+        && bounds.bottom.abs_diff(screen.bottom) <= 1
+}
+
+unsafe fn covers_monitor(hwnd: HWND) -> bool {
+    let mut bounds = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    !monitor.is_null()
+        && GetMonitorInfoW(monitor, &mut info) != 0
+        && GetWindowRect(hwnd, &mut bounds) != 0
+        && monitor_sized(bounds, info.rcMonitor)
+}
+
+fn nvidia_surface(
+    style: u32,
+    opacity: Option<(u32, u8)>,
+    affinity: Option<u32>,
+    full_screen: impl FnOnce() -> bool,
+) -> Result<(), Reason> {
+    if affinity != Some(WDA_NONE) {
+        return Err(Reason::OverlayAffinity);
+    }
+    if style == DORMANT && opacity == Some((LWA_ALPHA, 0)) {
+        return Ok(());
+    }
+    if style & HUD != HUD || style & WS_EX_APPWINDOW != 0 {
+        return Err(Reason::OverlayStyle);
+    }
+    full_screen().then_some(()).ok_or(Reason::OverlayBounds)
 }
 
 fn nvidia_path(path: &[u16]) -> bool {
@@ -65,9 +99,6 @@ unsafe fn nvidia_widget(hwnd: HWND) -> bool {
 pub(super) unsafe fn safe_overlay(hwnd: HWND, outside: bool) -> bool {
     let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     let through = pass_through(style);
-    if !through && style != DORMANT {
-        return false;
-    }
     if through && outside {
         return true;
     }
@@ -76,11 +107,25 @@ pub(super) unsafe fn safe_overlay(hwnd: HWND, outside: bool) -> bool {
         .then_some((flags, alpha));
     let mut value = 0;
     let affinity = (GetWindowDisplayAffinity(hwnd, &mut value) != 0).then_some(value);
-    if affinity == Some(WDA_NONE) && nvidia_surface(style, opacity) && nvidia_widget(hwnd) {
-        return GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 == style && GetForegroundWindow() != hwnd;
-    }
     static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    through && invisible(opacity, affinity, *SUPPORTS.get_or_init(supports_exclusion))
+    if through && invisible(opacity, affinity, *SUPPORTS.get_or_init(supports_exclusion)) {
+        return true;
+    }
+    if !nvidia_widget(hwnd) {
+        return false;
+    }
+    let decision =
+        nvidia_surface(style, opacity, affinity, || covers_monitor(hwnd)).and_then(|_| {
+            if GetForegroundWindow() == hwnd {
+                Err(Reason::Focus)
+            } else if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 != style {
+                Err(Reason::OverlayStyle)
+            } else {
+                Ok(())
+            }
+        });
+    diag::nvidia_overlay(decision);
+    decision.is_ok()
 }
 
 // Keep only the failed check's identity. Resolve the display name later.
@@ -182,13 +227,74 @@ pub(crate) fn explain(reason: &'static str) -> Cow<'static, str> {
 mod tests {
     use super::*;
     #[test]
+    fn nvidia_hud_is_independent_of_alpha_and_matches_one_monitor() {
+        let screen = RECT {
+            left: -3840,
+            top: 0,
+            right: 0,
+            bottom: 2160,
+        };
+        let hud = RECT {
+            right: -1,
+            ..screen
+        };
+        assert!(monitor_sized(screen, screen));
+        assert!(monitor_sized(hud, screen));
+        assert!(!monitor_sized(
+            RECT {
+                left: 0,
+                right: 3840,
+                ..screen
+            },
+            screen
+        ));
+        assert!(!monitor_sized(RECT { bottom: 400, ..hud }, screen));
+        for alpha in [
+            Some((0, 0)),
+            Some((LWA_ALPHA, 255)),
+            Some((LWA_ALPHA, 128)),
+            None,
+        ] {
+            assert_eq!(
+                nvidia_surface(0x800a8, alpha, Some(WDA_NONE), || true),
+                Ok(())
+            );
+            assert_eq!(
+                nvidia_surface(HUD | WS_EX_NOACTIVATE, alpha, Some(WDA_NONE), || true),
+                Ok(())
+            );
+            assert_eq!(
+                nvidia_surface(HUD, alpha, Some(WDA_NONE), || false),
+                Err(Reason::OverlayBounds)
+            );
+        }
+    }
+
+    #[test]
     fn nvidia_panel_and_unrelated_binaries_do_not_match() {
-        assert!(nvidia_surface(0x800a8, Some((0, 0))));
-        assert!(nvidia_surface(0x8080080, Some((LWA_ALPHA, 0))));
-        assert!(!nvidia_surface(HUD & !WS_EX_TRANSPARENT, Some((0, 0))));
-        assert!(!nvidia_surface(HUD, None));
-        assert!(!nvidia_surface(DORMANT, Some((LWA_ALPHA, 1))));
-        assert!(!nvidia_surface(DORMANT, Some((0, 0))));
+        let surface = |style, opacity| nvidia_surface(style, opacity, Some(WDA_NONE), || true);
+        assert_eq!(surface(0x8080080, Some((LWA_ALPHA, 0))), Ok(()));
+        for style in [
+            HUD & !WS_EX_TRANSPARENT,
+            HUD & !WS_EX_LAYERED,
+            HUD & !WS_EX_TOPMOST,
+            HUD & !WS_EX_TOOLWINDOW,
+            HUD | WS_EX_APPWINDOW,
+        ] {
+            assert_eq!(
+                surface(style, Some((LWA_ALPHA, 255))),
+                Err(Reason::OverlayStyle)
+            );
+        }
+        for affinity in [None, Some(WDA_MONITOR)] {
+            assert_eq!(
+                nvidia_surface(HUD, Some((0, 0)), affinity, || true),
+                Err(Reason::OverlayAffinity)
+            );
+        }
+        for opacity in [None, Some((LWA_ALPHA, 1)), Some((0, 0))] {
+            assert_eq!(surface(DORMANT, opacity), Err(Reason::OverlayStyle));
+        }
         assert!(!nvidia_path(
             &r"C:\Temp\NVIDIA Overlay.exe"
                 .encode_utf16()
@@ -217,8 +323,29 @@ mod tests {
             );
         }
         eprintln!("NVIDIA window styles and acceptance: {rows:x?}");
-        assert!(rows.contains(&(HUD, true)));
+        assert!(rows.iter().any(|(style, ok)| style & HUD == HUD && *ok));
         assert!(rows.iter().all(|(_, ok)| *ok));
+    }
+
+    #[test]
+    #[ignore = "requires the unobstructed game in foreground with NVIDIA HUD enabled"]
+    fn live_game_visibility_read_only() {
+        use windows_sys::Win32::UI::HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        unsafe {
+            let (hwnd, pid) = foreground_game().expect("game not in foreground");
+            let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            assert!(!old.is_null());
+            let result = visible_client(hwnd, pid);
+            SetThreadDpiAwarenessContext(old);
+            let rect = result.unwrap_or_else(|reason| panic!("{}", explain(reason)));
+            eprintln!(
+                "visible game client: {}x{}",
+                rect.right - rect.left,
+                rect.bottom - rect.top
+            );
+        }
     }
 
     #[test]
@@ -258,6 +385,9 @@ mod tests {
             assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 172, LWA_ALPHA), 0);
             assert!(!safe_overlay(hwnd, false));
             assert!(safe_overlay(hwnd, true));
+            SetWindowLongW(hwnd, GWL_EXSTYLE, HUD as i32);
+            assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA), 0);
+            assert!(!safe_overlay(hwnd, false));
             SetWindowLongW(hwnd, GWL_EXSTYLE, WS_EX_LAYERED as i32);
             assert!(!safe_overlay(hwnd, true));
             assert_ne!(DestroyWindow(hwnd), 0);

@@ -11,6 +11,37 @@ fn read(path: &Path) -> Vec<Value> {
         .collect()
 }
 #[test]
+fn nvidia_checks_are_opt_in_and_aggregate_without_window_details() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = service(temp.path());
+    s.metrics.record_nvidia_overlay(Ok(()));
+    assert_eq!(s.metrics.drain(), json!({}));
+    assert!(s.set(true).enabled);
+    for _ in 0..100 {
+        s.metrics.record_nvidia_overlay(Ok(()));
+    }
+    for reason in [
+        Reason::OverlayStyle,
+        Reason::OverlayBounds,
+        Reason::OverlayAffinity,
+        Reason::Focus,
+    ] {
+        s.metrics.record_nvidia_overlay(Err(reason));
+    }
+    assert!(!s.set(false).enabled);
+    let records = read(&temp.path().join("logs/toolbox-0.jsonl"));
+    assert_eq!(
+        records.last().unwrap()["actions"]["nvidia_overlay"],
+        json!({
+            "hit":100, "sent":0, "samples":0, "mean_us":null,
+            "blocked":{"overlay_style":1,"overlay_bounds":1,"overlay_affinity":1,"focus":1}
+        })
+    );
+    s.metrics.record_nvidia_overlay(Err(Reason::OverlayStyle));
+    assert_eq!(s.metrics.drain(), json!({}));
+}
+
+#[test]
 fn repeated_item_clicks_and_dialog_timeouts_retain_slot_and_run() {
     let temp = tempfile::tempdir().unwrap();
     let mut s = service(temp.path());

@@ -1271,6 +1271,16 @@ fn monitor(
     }
     Ok(())
 }
+fn visibility_reason(reason: &str) -> Option<Reason> {
+    match reason {
+        WAIT | win::FOREGROUND => Some(Reason::Focus),
+        win::OBSCURED => Some(Reason::Obscured),
+        win::OFFSCREEN => Some(Reason::Offscreen),
+        win::MOVED => Some(Reason::WindowMoved),
+        BLOCKED => Some(Reason::Blocked),
+        _ => None,
+    }
+}
 fn run(state: &Control, app: &AppHandle) {
     let mut edges = Edges::default();
     loop {
@@ -1293,18 +1303,8 @@ fn run(state: &Control, app: &AppHandle) {
         }
         edges.interrupt();
         if let Err(reason) = monitor(state, token, &mut edges, app) {
-            if matches!(
-                reason,
-                WAIT | BLOCKED | win::OBSCURED | win::OFFSCREEN | win::FOREGROUND | win::MOVED
-            ) {
-                diag::blocked(
-                    Feature::Experience,
-                    if matches!(reason, WAIT | win::FOREGROUND) {
-                        Reason::Focus
-                    } else {
-                        Reason::Blocked
-                    },
-                );
+            if let Some(code) = visibility_reason(reason) {
+                diag::blocked(Feature::Experience, code);
             }
             state.report(token, reason);
             thread::park_timeout(Duration::from_millis(250))
@@ -1315,6 +1315,16 @@ fn run(state: &Control, app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visibility_failures_keep_the_specific_reason() {
+        assert_eq!(visibility_reason(WAIT), Some(Reason::Focus));
+        assert_eq!(visibility_reason(win::FOREGROUND), Some(Reason::Focus));
+        assert_eq!(visibility_reason(win::OBSCURED), Some(Reason::Obscured));
+        assert_eq!(visibility_reason(win::OFFSCREEN), Some(Reason::Offscreen));
+        assert_eq!(visibility_reason(win::MOVED), Some(Reason::WindowMoved));
+        assert_eq!(visibility_reason(BLOCKED), Some(Reason::Blocked));
+        assert_eq!(visibility_reason("other"), None);
+    }
     #[test]
     fn repeated_feeding_does_not_change_other_action_deadlines() {
         let start = Instant::now();
