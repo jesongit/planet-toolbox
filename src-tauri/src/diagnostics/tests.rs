@@ -329,6 +329,62 @@ fn wgc_traces_are_opt_in_bounded_and_isolated() {
 }
 
 #[test]
+fn gather_records_actions_and_first_stop_without_character_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = service(temp.path());
+    s.metrics
+        .record_gather(0, "arrival", "start", 0, Duration::ZERO, None);
+    assert_eq!(s.metrics.drain(), json!({}));
+    assert!(s.set(true).enabled);
+    for reason in [
+        Reason::NoBanner,
+        Reason::BannerText,
+        Reason::Obscured,
+        Reason::Confirm,
+        Reason::Suppressed,
+    ] {
+        s.metrics.counts[Feature::Gather as usize].blocked[reason as usize].fetch_add(1, Relaxed);
+    }
+    for (id, reason) in [
+        (1, None),
+        (2, Some("manual_stop")),
+        (3, Some("timeout_confirm")),
+        (4, Some("busy")),
+    ] {
+        s.metrics
+            .record_gather(id, "arrival", "start", 0, Duration::ZERO, None);
+        s.metrics.record_gather(
+            id,
+            if id == 1 { "closed" } else { "confirm" },
+            if id == 1 { "complete" } else { "stop" },
+            2,
+            Duration::from_millis(500),
+            reason,
+        );
+    }
+    assert!(!s.set(false).enabled);
+    let records = read(&temp.path().join("logs/toolbox-0.jsonl"));
+    assert_eq!(
+        records.last().unwrap()["actions"]["gather"]["blocked"],
+        json!({"no_banner":1,"banner_text":1,"obscured":1,"confirm":1,"suppressed":1})
+    );
+    let rows = records.last().unwrap()["actions"]["gather"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    for pair in rows.chunks_exact(2) {
+        assert_eq!(pair[0]["run_id"], pair[1]["run_id"]);
+        assert_eq!(pair[1]["row"], 2);
+        assert_eq!(pair[1]["elapsed_ms"], 500);
+        assert!(pair.iter().all(|r| r.as_object().unwrap().len() == 7));
+    }
+    assert_eq!(rows[1]["event"], "complete");
+    assert_eq!(rows[3]["reason"], "manual_stop");
+    assert_eq!(rows[5]["reason"], "timeout_confirm");
+    assert_eq!(rows[7]["reason"], "busy");
+}
+
+#[test]
 fn visit_trace_keeps_stages_and_stop_reason_only_when_enabled() {
     let m = Metrics::default();
     let event = |label, why| m.record_visit(42, 1, label, 2, 2, Duration::from_millis(400), why);

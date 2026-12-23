@@ -19,8 +19,8 @@ use windows_sys::Win32::{
 };
 
 type Outcome<T = ()> = Result<T, &'static str>;
-pub(super) const LOST: &str = "游戏已失焦或窗口已切换，请切回游戏后重试";
-pub(super) const POINT_BLOCKED: &str = "点击位置不属于游戏窗口，请移开鼠标附近的悬浮窗";
+pub(crate) const LOST: &str = "游戏已失焦或窗口已切换，请切回游戏后重试";
+pub(crate) const POINT_BLOCKED: &str = "点击位置不属于游戏窗口，请移开鼠标附近的悬浮窗";
 fn stage_feature(signal: vision::Signal) -> Option<Feature> {
     use vision::Signal::*;
     match signal {
@@ -262,13 +262,14 @@ impl Game {
             control, x, y, captured, deadline, feature, authorized, false,
         )
     }
-    pub(crate) fn visit_icon(
+    pub(crate) fn multiplayer_icon(
         &self,
         control: &Control,
         x: i32,
         y: i32,
         captured: Instant,
         deadline: Instant,
+        feature: Feature,
         authorized: impl Fn() -> bool,
     ) -> Outcome<bool> {
         self.check()?;
@@ -276,7 +277,11 @@ impl Game {
             return Err("检测到鼠标或按键占用，未按下左 Alt");
         }
         if !authorized() {
-            return Err("剪贴板已变化，拜访已停止");
+            return if feature == Feature::Visit {
+                Err("剪贴板已变化，拜访已停止")
+            } else {
+                Ok(false)
+            };
         }
         fresh(Instant::now(), captured, deadline)?;
         (self.check_cancel)()?;
@@ -291,7 +296,7 @@ impl Game {
                 y,
                 captured,
                 deadline,
-                Some(Feature::Visit),
+                Some(feature),
                 authorized,
                 true,
             )
@@ -340,7 +345,11 @@ impl Game {
             }
             if own_alt {
                 if !alt_exclusive(held) {
-                    return Err("左 Alt 已松开或检测到其他输入，已停止拜访");
+                    return if visit {
+                        Err("左 Alt 已松开或检测到其他输入，已停止拜访")
+                    } else {
+                        Ok(false)
+                    };
                 }
                 return Ok(allowed);
             }
@@ -358,7 +367,7 @@ impl Game {
             }
             // Let the game process the pointer move before sending the pair.
             // Never reposition over a manual movement or repeat a sent click.
-            if visit {
+            if matches!(feature, Some(Feature::Visit | Feature::Gather)) {
                 thread::sleep(timing::visit::HOVER);
             }
             if !guard()? {
@@ -403,14 +412,7 @@ impl Game {
                     let released = release_partial(control, || {
                         SendInput(1, &pair[1], size_of::<INPUT>() as i32) == 1
                     });
-                    diag::blocked(
-                        if visit {
-                            Feature::Visit
-                        } else {
-                            Feature::Cooking
-                        },
-                        Reason::Partial,
-                    );
+                    diag::blocked(feature.unwrap_or(Feature::Cooking), Reason::Partial);
                     released?;
                 }
                 return Err("系统未接受点击，请检查游戏与工具箱的运行权限");

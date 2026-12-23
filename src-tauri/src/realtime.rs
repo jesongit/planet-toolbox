@@ -62,13 +62,14 @@ impl Source {
         protected: Option<fn(RECT) -> Option<RECT>>,
         dialogue: bool,
         skip: bool,
+        gather: bool,
     ) -> Result<Self, &'static str> {
         let (w, h) = dimensions(rect)?;
         Self::bind(
             hwnd,
             rect,
             protected,
-            Scaler::assists(w, h, protected.is_some(), dialogue, skip),
+            Scaler::assists(w, h, protected.is_some(), dialogue, skip).arrival(gather),
         )
     }
     fn bind(

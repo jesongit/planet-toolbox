@@ -5,6 +5,7 @@ mod backpack_shortcut;
 mod dialog_click;
 mod dialogue;
 mod feed;
+mod gather;
 mod input;
 mod reel;
 mod skip;
@@ -43,7 +44,7 @@ const DIALOGUE: u64 = 1024;
 const SHELL: u64 = 2048;
 const SKIP: u64 = 4096;
 const ICONS: u64 = REEL | CATCHING | VAULT | SHELL;
-const ACTIONS: u64 = ICONS | FEEDING | DIALOGUE | SKIP;
+const ACTIONS: u64 = ICONS | FEEDING | DIALOGUE | SKIP | GATHER;
 const UNLOCK: u64 = 512;
 const ENABLED: u64 = ACTIONS | UNLOCK;
 const COOKING: u64 = 16;
@@ -53,7 +54,8 @@ const FAULT: u64 = 128;
 const UNAVAILABLE: u64 = 256;
 const BACKPACK: u64 = SKIP << 1;
 const REEL_ACTIVE: u64 = BACKPACK << 1;
-const EPOCH: u64 = REEL_ACTIVE << 1;
+const GATHER: u64 = REEL_ACTIVE << 1;
+const EPOCH: u64 = GATHER << 1;
 use crate::timing::assist::{ABSENCE, CONFIRM_WAIT, FEED_HOLD_MS, IDLE_INTERVAL, MAX_AGE};
 const _: () = assert!(
     (ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | BACKPACK | REEL_ACTIVE) == EPOCH - 1
@@ -75,6 +77,7 @@ pub struct Status {
     unlock: bool,
     dialogue: bool,
     skip: bool,
+    gather: bool,
     #[serde(rename = "skipError")]
     skip_error: Option<&'static str>,
     message: String,
@@ -213,6 +216,7 @@ impl Control {
             unlock: token & UNLOCK != 0,
             dialogue: token & DIALOGUE != 0,
             skip: token & SKIP != 0,
+            gather: token & GATHER != 0,
             skip_error: *self.skip_error.lock().unwrap(),
             message: message.into(),
         }
@@ -282,6 +286,7 @@ pub fn experience_configure(
     dialogue: bool,
     shell: Option<bool>,
     skip: Option<bool>,
+    gather: Option<bool>,
 ) -> Result<Status, &'static str> {
     let requested = Experience {
         feed_interval_ms: state.legacy_feed_interval.get().copied().flatten(),
@@ -293,6 +298,7 @@ pub fn experience_configure(
         unlock,
         dialogue,
         skip: skip.unwrap_or(false),
+        gather: gather.unwrap_or(false),
     };
     state.configure(requested, |value| {
         tool_settings::save_experience(&app, value)
@@ -316,6 +322,7 @@ impl Control {
             (value.dialogue, DIALOGUE),
             (value.shell, SHELL),
             (value.skip, SKIP),
+            (value.gather, GATHER),
             (value.unlock && self.scanner.available(), UNLOCK),
         ]
         .into_iter()
@@ -643,6 +650,7 @@ enum Prompt {
 struct Edges {
     arrow: Arrow,
     skip: skip::Tracker,
+    arrival: gather::Trigger,
     reel_previous: bool,
     reel_latched: bool,
     reel_absent: Option<Instant>,
@@ -669,6 +677,7 @@ impl Edges {
     fn interrupt_prompts(&mut self) {
         self.arrow.interrupt();
         self.skip.interrupt();
+        self.arrival.interrupt();
         self.reel_previous = false;
         self.reel_absent = None;
     }
@@ -737,7 +746,7 @@ fn can_feed(token: u64, icons: [bool; 4]) -> bool {
         && icons.iter().filter(|&&present| present).count() <= 1
         && hit_mask(token, icons, false, false) == 0
 }
-const ASSISTS: [(u64, Feature); 7] = [
+const ASSISTS: [(u64, Feature); 8] = [
     (REEL, Feature::Reel),
     Pulse::Catch.action(),
     Pulse::Shell.action(),
@@ -745,6 +754,7 @@ const ASSISTS: [(u64, Feature); 7] = [
     (FEEDING, Feature::Feed),
     (DIALOGUE, Feature::Dialogue),
     (SKIP, Feature::Skip),
+    (GATHER, Feature::Gather),
 ];
 
 // Count only enabled hits. A disabled icon can still prevent a different assist.
@@ -842,6 +852,7 @@ fn monitor(
         region,
         token & DIALOGUE != 0,
         token & SKIP != 0,
+        token & GATHER != 0,
     )?;
     let mut seq = 0;
     let reel_listener = (token & REEL != 0).then(input::ReelListener::new);
@@ -965,6 +976,16 @@ fn monitor(
         if state.gate.load(SeqCst) != token {
             record_hits(hits, Some(Reason::Cancelled));
             break;
+        }
+        if token & GATHER != 0 {
+            if feed_only {
+                diag::blocked(Feature::Gather, Reason::Obscured);
+            } else if edges.arrival.observe(frame.bgra, frame.captured) {
+                drop(source);
+                gather::start(state, token, app, &game);
+                edges.interrupt();
+                break;
+            }
         }
         let availability = if token & FEEDING != 0 {
             edges
@@ -1317,6 +1338,7 @@ mod tests {
             feeding: true,
             dialogue: true,
             skip: true,
+            gather: true,
             unlock: true,
         };
         assert!(state.configure(all, |_| panic!("not ready")).is_err());
@@ -1514,7 +1536,10 @@ mod tests {
     #[test]
     fn diagnostic_hits_exclude_disabled_assists_and_separate_waits() {
         let all = [true; 4];
-        assert_eq!(hit_mask(ENABLED, all, true, true), ACTIONS & !SKIP);
+        assert_eq!(
+            hit_mask(ENABLED, all, true, true),
+            ACTIONS & !(SKIP | GATHER)
+        );
         assert_eq!(hit_mask(CATCHING | UNLOCK, all, true, true), CATCHING);
         assert_eq!(hit_mask(ENABLED, [false; 4], false, false), 0);
         let now = Instant::now();

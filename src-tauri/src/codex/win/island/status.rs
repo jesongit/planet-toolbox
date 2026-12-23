@@ -8,6 +8,7 @@ use std::{
 pub(crate) enum Task {
     Cooking,
     Visit,
+    Gather,
     Shop,
     Backpack,
     Reel,
@@ -93,6 +94,7 @@ impl Feed {
             let (name, source) = match task {
                 Task::Cooking => ("烹饪", 1),
                 Task::Shop => ("购买", 2),
+                Task::Gather => ("自动同意采集", 5),
                 Task::Visit => ("星空码拜访", 5),
                 Task::Backpack => ("一键丢东西", 5),
                 Task::Reel => ("收杆", 3),

@@ -9,6 +9,7 @@ export const features = [
   ['dialogue', '自动对话'],
   ['shell', '自动赶海'],
   ['skip', '自动跳过'],
+  ['gather', '自动同意采集'],
 ] as const
 
 type Feature = typeof features[number][0]
@@ -20,15 +21,15 @@ type Status = Options & {
   restored?: boolean
   persistenceError?: string | null
 }
-type NativeStatus = Omit<Status, 'shell' | 'skip'> & { shell?: boolean; skip?: boolean }
+type NativeStatus = Omit<Status, 'shell' | 'skip' | 'gather'> & { shell?: boolean; skip?: boolean; gather?: boolean }
 type Request = (command: 'experience_status' | 'experience_configure', options?: Options) => Promise<NativeStatus>
 
-function normalize({ shell = false, skip = false, ...rest }: NativeStatus): Status {
-  return { ...rest, shell, skip }
+function normalize({ shell = false, skip = false, gather = false, ...rest }: NativeStatus): Status {
+  return { ...rest, shell, skip, gather }
 }
 
 export function useExperience(request: Request) {
-  const state = ref<Status>({ reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false, message: '' })
+  const state = ref<Status>({ reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false, gather: false, message: '' })
   const ready = ref(false)
   const saving = ref(false)
   const warning = ref('')
@@ -57,8 +58,8 @@ export function useExperience(request: Request) {
     // A status request started before this write must never overwrite its response.
     revision++
     saving.value = true
-    const { reel, catching, vault, feeding, unlock, dialogue, shell, skip } = state.value
-    const next: Options = { reel, catching, vault, feeding, unlock, dialogue, shell, skip }
+    const { reel, catching, vault, feeding, unlock, dialogue, shell, skip, gather } = state.value
+    const next: Options = { reel, catching, vault, feeding, unlock, dialogue, shell, skip, gather }
     next[key] = !next[key]
     try {
       state.value = normalize(await request('experience_configure', next))

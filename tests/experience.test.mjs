@@ -6,17 +6,17 @@ import { parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { useExperience, features } from '../src/experience.ts'
 
-const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false }
+const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false, gather: false }
 const initial = { ...off, message: '' }
 
-test('体验优化保留八个开关和备用背包快捷键，旧配置也不显示喂食间隔', async () => {
+test('体验优化保留九个开关和备用背包快捷键，旧配置也不显示喂食间隔', async () => {
   const source = readFileSync(new URL('../src/components/Experience.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename: 'Experience.vue' })
   const html = await renderToString(h({
     setup: () => ({ features, state: { ...initial, feedIntervalMs: 1250 }, ready: true, saving: false, hints: {}, toggle() {} }),
     render: compile(descriptor.template.content),
   }))
-  assert.equal(html.match(/role="switch"/g)?.length, 8)
+  assert.equal(html.match(/role="switch"/g)?.length, 9)
   assert.doesNotMatch(html, /喂食间隔|<input\b/)
   assert.doesNotMatch(html, /巡塘|自动钓鱼|砍树|斧头/)
   assert.equal(html.match(/Alt \+ F/g)?.length, 1)
@@ -31,7 +31,7 @@ test('体验优化读取前保持关闭，读取时不发送配置，切换各�
     return { ...initial, ...options }
   })
   assert.deepEqual(ui.state.value, initial)
-  assert.deepEqual(features.map(([, label]) => label), ['自动收杆', '自动捕抓', '自动越障', '自动喂食', '自动录入图鉴', '自动对话', '自动赶海', '自动跳过'])
+  assert.deepEqual(features.map(([, label]) => label), ['自动收杆', '自动捕抓', '自动越障', '自动喂食', '自动录入图鉴', '自动对话', '自动赶海', '自动跳过', '自动同意采集'])
   await ui.toggle('vault')
   await ui.refresh()
   await ui.toggle('reel')
@@ -44,6 +44,25 @@ test('体验优化读取前保持关闭，读取时不发送配置，切换各�
     ['experience_configure', { ...off, reel: true, catching: true }],
     ['experience_configure', { ...off, reel: true, catching: true, vault: true }],
     ['experience_configure', { ...off, catching: true, vault: true }],
+  ])
+})
+
+test('旧版设置默认不同意采集，开关独立保存', async () => {
+  const { gather: _, ...legacy } = { ...off, feeding: true }
+  const writes = []
+  const ui = useExperience(async (_, options) => {
+    if (options) writes.push(options)
+    return { ...options || legacy, message: '' }
+  })
+  await ui.refresh()
+  assert.equal(ui.state.value.gather, false)
+  await ui.toggle('gather')
+  await ui.toggle('skip')
+  await ui.toggle('gather')
+  assert.deepEqual(writes, [
+    { ...legacy, gather: true },
+    { ...legacy, gather: true, skip: true },
+    { ...legacy, gather: false, skip: true },
   ])
 })
 
@@ -64,9 +83,9 @@ test('旧版六项状态默认关闭赶海，切换捕抓和赶海时互不影�
   assert.equal(ui.state.value.message, '自动烹饪期间暂停')
   await ui.toggle('shell')
   assert.deepEqual(calls, [
-    { ...legacy, shell: true, skip: false },
-    { ...legacy, catching: false, shell: true, skip: false },
-    { ...legacy, catching: false, shell: false, skip: false },
+    { ...legacy, shell: true, skip: false, gather: false },
+    { ...legacy, catching: false, shell: true, skip: false, gather: false },
+    { ...legacy, catching: false, shell: false, skip: false, gather: false },
   ])
 })
 
@@ -264,7 +283,7 @@ test('初始化前禁止保存，重开读回全部八项，关闭失败提示�
   assert.equal(writes.length, 2)
 })
 
-test('读取旧状态后切换喂食和其他开关只提交八个开关，旧间隔由原生端保留', async () => {
+test('读取旧状态后切换喂食和其他开关只提交九个开关，旧间隔由原生端保留', async () => {
   const writes = []
   const ui = useExperience(async (name, options) => {
     if (name === 'experience_status') return { ...initial, feedIntervalMs: 1250 }

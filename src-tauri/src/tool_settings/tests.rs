@@ -11,6 +11,7 @@ const ENABLED: Experience = Experience {
     unlock: true,
     dialogue: true,
     skip: true,
+    gather: true,
 };
 
 #[test]
@@ -65,7 +66,21 @@ fn both_groups_survive_concurrent_writes_and_roaming_backup() {
     assert_eq!(json["cooking"]["confirmQuality"], true);
     assert_eq!(json["cooking"]["continueOnIngredientChange"], true);
     assert_eq!(json["cooking"].as_object().unwrap().len(), 3);
-    assert_eq!(json["experience"].as_object().unwrap().len(), 8);
+    assert_eq!(json["experience"].as_object().unwrap().len(), 9);
+}
+
+#[test]
+fn gathering_requires_explicit_opt_in_even_after_upgrade() {
+    assert!(!Settings::default().experience.gather);
+    let mut old = serde_json::to_value(ENABLED).unwrap();
+    old.as_object_mut().unwrap().remove("gather");
+    assert_eq!(
+        serde_json::from_value::<Experience>(old).unwrap(),
+        Experience {
+            gather: false,
+            ..ENABLED
+        }
+    );
 }
 
 #[test]

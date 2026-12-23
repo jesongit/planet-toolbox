@@ -2,6 +2,10 @@
 //! supplies only the copied value. All five click positions come from frames.
 mod vision;
 
+pub(crate) fn multiplayer_icon(bgra: &[u8]) -> Option<(i32, i32)> {
+    vision::locate(bgra, 1280, 720, 0)
+}
+
 use crate::{
     codex::win::{
         self,
@@ -420,7 +424,8 @@ fn run(
                 let _input = ICON_INPUT.lock().unwrap_or_else(|e| e.into_inner());
                 check()?;
                 trace.log("alt_unlock", None);
-                let result = game.visit_icon(&control, x, y, at, deadline, unchanged);
+                let result =
+                    game.multiplayer_icon(&control, x, y, at, deadline, Feature::Visit, unchanged);
                 trace.log("alt_click_end", result.as_ref().err().copied());
                 result?
             } else {

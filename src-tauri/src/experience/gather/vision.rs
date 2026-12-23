@@ -1,0 +1,280 @@
+//! Fixed HUD strokes in the 1280×720 assist frame. Never read names or avatars.
+struct Frame<'a>(&'a [u8]);
+impl Frame<'_> {
+    fn rgb(&self, x: usize, y: usize) -> (u8, u8, u8) {
+        let i = (1280 * y + x) * 4;
+        (self.0[i + 2], self.0[i + 1], self.0[i])
+    }
+    fn g(&self, x: usize, y: usize) -> u8 {
+        self.rgb(x, y).1
+    }
+    fn light(&self, x: usize, y: usize) -> bool {
+        self.g(x, y) > 200
+    }
+    fn dark(&self, x: usize, y: usize) -> bool {
+        self.g(x, y) < 95
+    }
+    // Check both strokes and counters. Allow subpixel rounding at different scales.
+    fn text(
+        &self,
+        x: usize,
+        y: usize,
+        ink: &[(usize, usize)],
+        gaps: &[(usize, usize)],
+        bright: bool,
+    ) -> bool {
+        (x - 1..=x + 1).any(|left| {
+            (y - 1..=y + 1).any(|top| {
+                let hit = |&(dx, dy): &(usize, usize)| {
+                    let g = self.g(left + dx, top + dy);
+                    if bright {
+                        g > 144
+                    } else {
+                        g < 158
+                    }
+                };
+                // Each character of the landing notification needs its own
+                // strokes, so a different first character cannot be masked by the rest.
+                (if bright {
+                    ink.chunks_exact(5)
+                        .all(|glyph| glyph.iter().filter(|p| hit(p)).count() >= 4)
+                } else {
+                    ink.iter().filter(|p| hit(p)).count() * 5 >= ink.len() * 4
+                }) && gaps.iter().filter(|p| !hit(p)).count() * 5 >= gaps.len() * 4
+            })
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Banner {
+    Absent,
+    Other,
+    Arrival,
+}
+
+// Stacked notifications move the caption. Locate it from the horizontal bar
+// in 上 and the paper next to the caption, never from the avatar or name.
+pub(super) fn banner(p: &[u8]) -> Banner {
+    let f = Frame(p);
+    let mut result = Banner::Absent;
+    for y in 112..=530 {
+        // The right-hand side of the bubble is clear of both lines of text.
+        let paper = |x, y| {
+            let (r, g, b) = f.rgb(x, y);
+            r.abs_diff(145) < 20 && g.abs_diff(103) < 18 && b.abs_diff(62) < 18
+        };
+        if !(1040..=1240)
+            .step_by(40)
+            .any(|x| paper(x, y) && paper(x, y + 18) && paper(x, y - 6))
+        {
+            continue;
+        }
+        for x in 928..=1156 {
+            if !paper(x - 5, y + 8) || !paper(x + 88, y + 8) || !paper(x + 48, y + 19) {
+                continue;
+            }
+            result = Banner::Other;
+            if f.g(x + 20, y + 14) > 144
+                && f.g(x + 29, y + 14) > 144
+                && f.g(x + 24, y + 9) > 144
+                && f.g(x + 20, y + 9) <= 144
+                && f.g(x + 29, y + 9) <= 144
+                && caption(&f, x, y)
+            {
+                return Banner::Arrival;
+            }
+        }
+    }
+    result
+}
+
+fn caption(f: &Frame, x: usize, y: usize) -> bool {
+    // 登上了星球
+    f.text(
+        x,
+        y,
+        &[
+            (4, 2),
+            (6, 6),
+            (4, 9),
+            (10, 11),
+            (6, 14),
+            (24, 3),
+            (24, 9),
+            (29, 6),
+            (20, 14),
+            (29, 14),
+            (36, 2),
+            (45, 2),
+            (41, 7),
+            (41, 12),
+            (38, 14),
+            (52, 2),
+            (60, 4),
+            (55, 6),
+            (57, 10),
+            (61, 14),
+            (68, 4),
+            (68, 10),
+            (73, 4),
+            (76, 8),
+            (75, 13),
+        ],
+        &[
+            (8, 10),
+            (5, 7),
+            (20, 6),
+            (28, 10),
+            (35, 6),
+            (37, 10),
+            (45, 10),
+            (54, 3),
+            (60, 13),
+            (71, 6),
+            (78, 13),
+        ],
+        true,
+    )
+}
+
+pub(super) fn confirm(p: &[u8]) -> bool {
+    let f = Frame(p);
+    // Require the paired cancel and accept buttons, including the right-hand tick.
+    if ![
+        (481, 207),
+        (788, 208),
+        (500, 450),
+        (606, 449),
+        (705, 450),
+        (822, 449),
+        (676, 442),
+        (685, 456),
+    ]
+    .iter()
+    .all(|&(x, y)| f.dark(x, y))
+        || ![
+            (502, 286),
+            (800, 390),
+            (447, 444),
+            (459, 455),
+            (447, 455),
+            (459, 444),
+            (669, 450),
+            (674, 454),
+            (684, 446),
+        ]
+        .iter()
+        .all(|&(x, y)| f.light(x, y))
+    {
+        return false;
+    }
+    // Centered sentence. Anchor on 是, then mirror around the center to skip
+    // the variable-length name. Never accept the inverse or a generic prompt.
+    let Some(start) = (409..520).find(|&x| (327..344).any(|y| f.g(x, y) < 154)) else {
+        return false;
+    };
+    // 是否确认允许
+    f.text(start-1,327,&[
+        (3,2),(13,5),(8,9),(12,11),(5,14),
+        (20,2),(26,6),(22,10),(30,10),(28,15),
+        (38,3),(40,12),(44,5),(49,6),(47,12),
+        (55,2),(55,9),(62,3),(62,8),(65,13),
+        (77,2),(72,7),(81,7),(78,12),(82,14),
+        (89,3),(89,10),(94,4),(99,9),(98,13)
+    ],&[(7,3),(12,13),(22,12),(29,12),(38,10),(44,7),(59,6),(64,4),(73,9),(81,10),(94,7),(102,13)],false) &&
+    // 在星球收集资源
+    f.text(2*640 - (start-1) - 139,327,&[
+        (6,2),(12,3),(3,12),(10,8),(12,14),
+        (21,2),(25,6),(23,9),(26,11),(29,15),
+        (37,3),(37,10),(45,4),(45,10),(44,14),
+        (53,4),(57,8),(60,5),(65,4),(63,12),
+        (72,2),(77,4),(75,7),(81,9),(77,13),
+        (89,2),(96,2),(94,6),(90,9),(94,13),
+        (104,2),(109,7),(116,5),(115,11),(109,13)
+    ],&[(12,6),(7,12),(26,3),(29,13),(42,6),(48,14),(55,6),(63,7),(83,13),(92,11),(101,5),(114,6)],false)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) struct Row {
+    pub y: i32,
+    pub enabled: bool,
+}
+
+pub(super) fn panel(p: &[u8]) -> Option<Vec<Row>> {
+    let f = Frame(p);
+    // Top X and the hollow settings gear distinguish the owner's panel from
+    // the guest panel (back arrow), which must never be acted upon.
+    if ![
+        (402, 87),
+        (414, 87),
+        (402, 100),
+        (414, 100),
+        (408, 94),
+        (59, 599),
+        (72, 599),
+        (66, 593),
+        (66, 605),
+        (260, 250),
+    ]
+    .iter()
+    .all(|&(x, y)| f.light(x, y))
+        || ![
+            (394, 93),
+            (423, 93),
+            (66, 599),
+            (83, 599),
+            (219, 597),
+            (404, 599),
+        ]
+        .iter()
+        .all(|&(x, y)| f.dark(x, y))
+    {
+        return None;
+    }
+    let mut rows = Vec::new();
+    // Locate each row by its three-dot menu. A partly covered switch must not
+    // count as on or as evidence that the list is finished.
+    for y in 298..=555 {
+        if !f.dark(387, y - 10)
+            || !f.dark(387, y + 10)
+            || ![377, 387, 397]
+                .iter()
+                .all(|&x| f.light(x, y) && f.dark(x, y - 5) && f.dark(x, y + 5))
+        {
+            continue;
+        }
+        if rows
+            .last()
+            .is_some_and(|r: &Row| r.y.abs_diff(y as i32) < 8)
+        {
+            continue;
+        }
+        let grey = |x, y| {
+            let (r, g, b) = f.rgb(x, y);
+            g.abs_diff(208) < 14 && r.abs_diff(g) < 10 && b.abs_diff(183) < 17
+        };
+        let gold = |x, y| {
+            let (r, g, b) = f.rgb(x, y);
+            r > 188 && g > 135 && r.saturating_sub(g) > 14 && g.saturating_sub(b) > 45
+        };
+        let off = [(324, y), (331, y - 7), (331, y + 7), (345, y), (346, y + 6)]
+            .iter()
+            .all(|&(x, y)| grey(x, y))
+            && [(301, y), (307, y - 7), (314, y), (312, y + 6)]
+                .iter()
+                .all(|&(x, y)| f.g(x, y) > 230)
+            && (302..312).any(|x| grey(x, y));
+        let on = [(301, y), (308, y - 6), (308, y + 6), (322, y), (340, y - 6)]
+            .iter()
+            .all(|&(x, y)| gold(x, y));
+        if off == on {
+            return None;
+        }
+        rows.push(Row {
+            y: y as i32,
+            enabled: on,
+        });
+    }
+    (!rows.is_empty()).then_some(rows)
+}

@@ -41,17 +41,26 @@ macro_rules! labels {
         impl $name { const LABELS:&'static [&'static str]=&[$($label),+]; }
     }
 }
-labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",Visit=>"visit",FeedConfirmed=>"feed_confirmed");
+labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",Visit=>"visit",Gather=>"gather",FeedConfirmed=>"feed_confirmed");
 const _: () = assert!(Feature::LABELS.len() <= u64::BITS as usize);
-labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed",Init=>"init",Readback=>"readback",RetryLater=>"retry_later",Forced=>"forced",Ingredients=>"ingredients_changed",RewardMissing=>"reward_missing",ClickFailed=>"click_failed",PointCovered=>"point_covered",WindowMoved=>"window_moved",Offscreen=>"offscreen",Obscured=>"obscured",CaptureFailed=>"capture_failed",Incomplete=>"incomplete_frame",FeedWait=>"feed_wait",Consuming=>"consuming");
+labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed",Init=>"init",Readback=>"readback",RetryLater=>"retry_later",Forced=>"forced",Ingredients=>"ingredients_changed",RewardMissing=>"reward_missing",ClickFailed=>"click_failed",PointCovered=>"point_covered",WindowMoved=>"window_moved",Offscreen=>"offscreen",Obscured=>"obscured",CaptureFailed=>"capture_failed",Incomplete=>"incomplete_frame",NoBanner=>"no_banner",BannerText=>"banner_text",FeedWait=>"feed_wait",Consuming=>"consuming");
 
-#[derive(Default)]
 struct Counts {
     hit: AtomicU64,
     sent: AtomicU64,
     blocked: [AtomicU64; Reason::LABELS.len()],
     // Pack count and sum together so a sample cannot straddle two windows.
     elapsed: AtomicU64,
+}
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            hit: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            blocked: std::array::from_fn(|_| AtomicU64::new(0)),
+            elapsed: AtomicU64::new(0),
+        }
+    }
 }
 const ONE: u64 = 1 << 40;
 #[derive(Serialize)]
@@ -91,7 +100,11 @@ impl Metrics {
         if !self.active.load(Acquire) {
             return;
         }
-        let mut events = self.visit_events.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_step(&self.visit_events, event, json!({
+            "run_id":run_id,"step":step,"event":event,"frames":frames,"hits":hits,"elapsed_ms":elapsed.as_millis(),"reason":reason}));
+    }
+    fn record_step(&self, queue: &Mutex<Vec<Value>>, event: &str, mut row: Value) {
+        let mut events = queue.lock().unwrap_or_else(|e| e.into_inner());
         if !self.active.load(Acquire) {
             return;
         }
@@ -108,9 +121,42 @@ impl Metrics {
                 return;
             }
         }
-        events.push(json!({"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
-            "run_id":run_id,"step":step,"event":event,"frames":frames,"hits":hits,"elapsed_ms":elapsed.as_millis(),"reason":reason}));
+        row["unix_ms"] = json!(SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis());
+        events.push(row);
     }
+    fn record_gather(
+        &self,
+        id: u64,
+        stage: &str,
+        event: &str,
+        row: usize,
+        elapsed: Duration,
+        reason: Option<&str>,
+    ) {
+        if self.active.load(Acquire) {
+            self.record_step(
+                &self.gather_events,
+                event,
+                json!({
+                "run_id":id, "stage":stage, "event":event, "row":row,
+                "elapsed_ms":elapsed.as_millis(), "reason":reason}),
+            );
+        }
+    }
+}
+
+pub(crate) fn gather_event(
+    id: u64,
+    stage: &'static str,
+    event: &'static str,
+    row: usize,
+    elapsed: Duration,
+    reason: Option<&'static str>,
+) {
+    metrics().record_gather(id, stage, event, row, elapsed, reason)
 }
 
 pub(crate) fn ingredient_event(
@@ -272,6 +318,7 @@ impl Default for Metrics {
             reel_events: Mutex::default(),
             alt_events: Mutex::default(),
             visit_events: Mutex::default(),
+            gather_events: Mutex::default(),
             ingredient_events: Mutex::default(),
             feed_presses: Mutex::default(),
             active: AtomicBool::new(false),
@@ -286,6 +333,7 @@ struct Metrics {
     reel_events: Mutex<Vec<Value>>,
     alt_events: Mutex<Vec<AltEvent>>,
     visit_events: Mutex<Vec<Value>>,
+    gather_events: Mutex<Vec<Value>>,
     ingredient_events: Mutex<Vec<Value>>,
     feed_presses: Mutex<Vec<FeedPress>>,
     active: AtomicBool,
@@ -429,6 +477,11 @@ impl Metrics {
             std::mem::take(&mut *self.visit_events.lock().unwrap_or_else(|e| e.into_inner()));
         if !visits.is_empty() {
             out["visit"]["events"] = Value::Array(visits);
+        }
+        let gather =
+            std::mem::take(&mut *self.gather_events.lock().unwrap_or_else(|e| e.into_inner()));
+        if !gather.is_empty() {
+            out["gather"]["events"] = Value::Array(gather);
         }
         let ingredients = std::mem::take(&mut *self.ingredient_events.lock().unwrap());
         if !ingredients.is_empty() {

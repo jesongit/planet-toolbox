@@ -98,6 +98,14 @@ impl Scaler {
         }
         Self::plan(w, h, areas)
     }
+    pub(crate) fn arrival(mut self, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        // Only the landing notification is needed until we open the panel.
+        self.areas.push(Area(920, 104, 1250, 552));
+        Self::plan(self.w, self.h, self.areas)
+    }
     fn plan(w: usize, h: usize, areas: Vec<Area>) -> Self {
         let mut crop = Area(w, h, 0, 0);
         for &Area(l, t, r, b) in &areas {

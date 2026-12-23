@@ -32,6 +32,8 @@ pub(crate) struct Experience {
     pub(crate) unlock: bool,
     pub(crate) dialogue: bool,
     pub(crate) skip: bool,
+    #[serde(default)]
+    pub(crate) gather: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
