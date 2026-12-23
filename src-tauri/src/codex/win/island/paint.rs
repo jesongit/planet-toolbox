@@ -804,6 +804,48 @@ mod tests {
     use super::*;
     use std::{fs, path::Path};
     #[test]
+    fn gather_receipt_keeps_the_reason_and_confirmation_count() {
+        let receipt = super::super::Notice::Gather.panel(
+            "本轮结束 · 已开启 1/3\n已点确认 2 次，需对方接受 · 1 人今日次数已满 · 字形相近已跳过",
+        );
+        assert_eq!(receipt.name, "自动同意采集");
+        for dpi in [96, 120, 144, 192] {
+            unsafe {
+                let sheet = Surface::new(null_mut(), 720, 600).unwrap();
+                let (width, height) = measure(
+                    sheet.dc,
+                    dpi,
+                    360,
+                    receipt.name,
+                    &receipt.summary,
+                    &receipt.detail,
+                    &Roster::default(),
+                );
+                let layout = body(
+                    sheet.dc,
+                    dpi,
+                    width,
+                    receipt.name,
+                    &receipt.summary,
+                    &receipt.detail,
+                );
+                assert!(width <= 360 && layout.bottom <= height);
+                let detail = layout.detail.unwrap();
+                assert!(detail.rect.top >= layout.summary.rect.bottom);
+                assert!(detail.rect.bottom < height);
+                for (block, expected) in [
+                    (layout.summary, &receipt.summary),
+                    (detail, &receipt.detail),
+                ] {
+                    assert_eq!(
+                        String::from_utf16(&block.text).unwrap().replace('\n', ""),
+                        *expected
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn page_strip_handles_large_lists_and_uneven_last_pages() {
         for dpi in [96, 120, 144, 192] {
             let w = scaled(306, dpi);

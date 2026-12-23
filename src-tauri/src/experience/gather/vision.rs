@@ -1,11 +1,11 @@
-//! Fixed HUD strokes in the 1280×720 assist frame. Never read names or avatars.
-struct Frame<'a>(&'a [u8]);
+//! Fixed HUD strokes in the 1280×720 assist frame. Only the panel row can supply a name.
+pub(super) struct Frame<'a>(pub(super) &'a [u8]);
 impl Frame<'_> {
     fn rgb(&self, x: usize, y: usize) -> (u8, u8, u8) {
         let i = (1280 * y + x) * 4;
         (self.0[i + 2], self.0[i + 1], self.0[i])
     }
-    fn g(&self, x: usize, y: usize) -> u8 {
+    pub(super) fn g(&self, x: usize, y: usize) -> u8 {
         self.rgb(x, y).1
     }
     fn light(&self, x: usize, y: usize) -> bool {
@@ -201,11 +201,11 @@ pub(super) struct Row {
     pub enabled: bool,
 }
 
-pub(super) fn panel(p: &[u8]) -> Option<Vec<Row>> {
+pub(super) fn owner(p: &[u8]) -> bool {
     let f = Frame(p);
     // Top X and the hollow settings gear distinguish the owner's panel from
     // the guest panel (back arrow), which must never be acted upon.
-    if ![
+    [
         (402, 87),
         (414, 87),
         (402, 100),
@@ -219,7 +219,7 @@ pub(super) fn panel(p: &[u8]) -> Option<Vec<Row>> {
     ]
     .iter()
     .all(|&(x, y)| f.light(x, y))
-        || ![
+        && [
             (394, 93),
             (423, 93),
             (66, 599),
@@ -229,9 +229,13 @@ pub(super) fn panel(p: &[u8]) -> Option<Vec<Row>> {
         ]
         .iter()
         .all(|&(x, y)| f.dark(x, y))
-    {
+}
+
+pub(super) fn panel(p: &[u8]) -> Option<Vec<Row>> {
+    if !owner(p) {
         return None;
     }
+    let f = Frame(p);
     let mut rows = Vec::new();
     // Locate each row by its three-dot menu. A partly covered switch must not
     // count as on or as evidence that the list is finished.

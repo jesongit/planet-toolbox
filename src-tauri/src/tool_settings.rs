@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const VERSION: u8 = 1;
 pub(crate) const MAX_ROUNDS: u16 = 999;
-const LIMIT: u64 = 4096;
+const LIMIT: u64 = 64 * 1024;
 const FILE: &str = "tools.json";
 static ACCESS: Mutex<()> = Mutex::new(());
 
@@ -54,10 +54,41 @@ impl Default for Cooking {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatherWhitelist {
+    pub(crate) enabled: bool,
+    pub(crate) names: Vec<String>,
+}
+
+impl GatherWhitelist {
+    pub(crate) fn valid(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.names.len() <= 256
+            && self.names.iter().all(|name| {
+                (1..=24).contains(&name.chars().count())
+                    && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+                    && seen.insert(name)
+            })
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for GatherWhitelist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatherWhitelist")
+            .field("enabled", &self.enabled)
+            .field("count", &self.names.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Settings {
     pub(crate) experience: Experience,
     pub(crate) cooking: Cooking,
+    pub(crate) whitelist: GatherWhitelist,
 }
 
 impl Default for Settings {
@@ -72,6 +103,7 @@ impl Default for Settings {
                 ..Experience::default()
             },
             cooking: Cooking::default(),
+            whitelist: GatherWhitelist::default(),
         }
     }
 }
@@ -82,6 +114,8 @@ struct Document {
     version: u8,
     experience: Experience,
     cooking: Cooking,
+    #[serde(default)]
+    whitelist: GatherWhitelist,
 }
 
 fn root(app: &AppHandle) -> Result<PathBuf, String> {
@@ -120,16 +154,24 @@ fn read_pinned(file: &Path) -> io::Result<Option<Settings>> {
     let mut bytes = Vec::new();
     input.take(LIMIT + 1).read_to_end(&mut bytes)?;
     // Serde structs also accept positional arrays. Only named switches are valid here.
-    if bytes.len() as u64 > LIMIT || bytes.contains(&b'[') {
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let shape: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if !shape["experience"].is_object()
+        || !shape["cooking"].is_object()
+        || shape.get("whitelist").is_some_and(|v| !v.is_object())
+    {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let doc: Document = serde_json::from_slice(&bytes)?;
-    if doc.version != VERSION || doc.cooking.rounds > MAX_ROUNDS {
+    if doc.version != VERSION || doc.cooking.rounds > MAX_ROUNDS || !doc.whitelist.valid() {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(Some(Settings {
         experience: doc.experience,
         cooking: doc.cooking,
+        whitelist: doc.whitelist,
     }))
 }
 
@@ -152,9 +194,10 @@ fn update(root: &Path, change: impl FnOnce(&mut Settings)) -> io::Result<()> {
     let dir = root.join("settings");
     let path = dir.join(FILE);
     let previous = read_pinned(&path)?;
+    let exists = previous.is_some();
     let mut next = previous.unwrap_or_default();
     change(&mut next);
-    if next.cooking.rounds > MAX_ROUNDS {
+    if next.cooking.rounds > MAX_ROUNDS || !next.whitelist.valid() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut tmp = NamedTempFile::new_in(&dir)?;
@@ -164,11 +207,12 @@ fn update(root: &Path, change: impl FnOnce(&mut Settings)) -> io::Result<()> {
             version: VERSION,
             experience: next.experience,
             cooking: next.cooking,
+            whitelist: next.whitelist,
         },
     )?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
-    if previous.is_some() {
+    if exists {
         tmp.persist(&path).map_err(|e| e.error)?;
     } else {
         tmp.persist_noclobber(&path).map_err(|e| e.error)?;
@@ -183,6 +227,11 @@ pub(crate) fn load(app: &AppHandle) -> Result<Option<Settings>, String> {
 pub(crate) fn save_experience(app: &AppHandle, value: Experience) -> Result<(), String> {
     update(&root(app)?, |settings| settings.experience = value)
         .map_err(|_| "体验优化设置保存失败，请检查设置文件、权限和磁盘空间".into())
+}
+
+pub(crate) fn save_whitelist(app: &AppHandle, value: GatherWhitelist) -> Result<(), String> {
+    update(&root(app)?, |settings| settings.whitelist = value)
+        .map_err(|_| "采集白名单保存失败，原设置未变".into())
 }
 
 pub(crate) fn save_cooking(app: &AppHandle, value: Cooking) -> Result<(), String> {

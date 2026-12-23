@@ -21,6 +21,7 @@ use windows_sys::Win32::{
 type Outcome<T = ()> = Result<T, &'static str>;
 pub(crate) const LOST: &str = "游戏已失焦或窗口已切换，请切回游戏后重试";
 pub(crate) const POINT_BLOCKED: &str = "点击位置不属于游戏窗口，请移开鼠标附近的悬浮窗";
+pub(crate) const POINTER_MOVED: &str = "鼠标未停在采集目标位置";
 fn stage_feature(signal: vision::Signal) -> Option<Feature> {
     use vision::Signal::*;
     match signal {
@@ -262,6 +263,14 @@ impl Game {
             control, x, y, captured, deadline, feature, authorized, false,
         )
     }
+    pub(crate) fn idle_pointer(&self) -> Outcome<Option<(i32, i32)>> {
+        self.check()?;
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return Err("无法检查鼠标位置");
+        }
+        Ok((!occupied(held) && unsafe { WindowFromPoint(p) } == self.hwnd).then_some((p.x, p.y)))
+    }
     pub(crate) fn multiplayer_icon(
         &self,
         control: &Control,
@@ -317,6 +326,9 @@ impl Game {
         let defer = |reason| {
             if let Some(feature) = feature {
                 diag::blocked(feature, reason);
+            }
+            if matches!(feature, Some(Feature::Gather)) && matches!(reason, Reason::Pointer) {
+                return Err(POINTER_MOVED);
             }
             if visit {
                 return Err(match reason {

@@ -4,19 +4,55 @@ import { readFileSync } from 'node:fs'
 import { compile, h } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
-import { useExperience, features } from '../src/experience.ts'
+import { useExperience, features, parseNames } from '../src/experience.ts'
 
 const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false, gather: false }
 const initial = { ...off, message: '' }
 
-test('体验优化保留九个开关和备用背包快捷键，旧配置也不显示喂食间隔', async () => {
+test('采集白名单按行去重，保留大小写和前导零，空名单有效', () => {
+  assert.deepEqual(parseNames(' 小星\r\n小星\n\n 001\nStar\nstar'), ['小星', '001', 'Star', 'star'])
+  assert.deepEqual(parseNames('  \n'), [])
+  assert.throws(() => parseNames('两 个'))
+  assert.throws(() => parseNames('星'.repeat(25)))
+  assert.throws(() => parseNames(Array.from({ length: 257 }, (_, i) => String(i)).join('\n')))
+})
+
+test('采集和白名单独立开关，设置失败保持原名单，重开恢复', async () => {
+  let native = { ...initial, whitelist: { enabled: false, names: [] } }
+  const open = () => useExperience(async (command, options) => {
+    if (command === 'gather_whitelist_configure') {
+      assert.deepEqual(Object.keys(options), ['whitelist'])
+      if (options.whitelist.names.includes('失败')) throw '无法保存'
+    } else if (options) assert.ok(!('whitelist' in options))
+    return native = { ...native, ...options }
+  })
+  const ui = open()
+  const value = { enabled: true, names: ['小星'] }
+  assert.equal(await ui.saveWhitelist(value), false)
+  await ui.refresh()
+  assert.equal(await ui.saveWhitelist(value), true)
+  assert.equal(ui.state.value.gather, false)
+  await ui.toggle('gather')
+  await ui.toggle('vault')
+  assert.equal(await ui.saveWhitelist({ enabled: false, names: ['失败'] }), false)
+  assert.equal(ui.warning.value, '无法保存')
+  assert.deepEqual(ui.state.value.whitelist, value)
+  await ui.saveWhitelist({ ...value, enabled: false })
+  const next = open()
+  await next.refresh()
+  assert.deepEqual(next.state.value.whitelist, { enabled: false, names: ['小星'] })
+  assert.equal(next.state.value.gather, true)
+})
+
+test('体验优化保留八个开关和备用背包快捷键，旧配置也不显示喂食间隔', async () => {
   const source = readFileSync(new URL('../src/components/Experience.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename: 'Experience.vue' })
   const html = await renderToString(h({
     setup: () => ({ features, state: { ...initial, feedIntervalMs: 1250 }, ready: true, saving: false, hints: {}, toggle() {} }),
     render: compile(descriptor.template.content),
   }))
-  assert.equal(html.match(/role="switch"/g)?.length, 9)
+  assert.equal(html.match(/role="switch"/g)?.length, 8)
+  assert.doesNotMatch(html, /同意采集|白名单/)
   assert.doesNotMatch(html, /喂食间隔|<input\b/)
   assert.doesNotMatch(html, /巡塘|自动钓鱼|砍树|斧头/)
   assert.equal(html.match(/Alt \+ F/g)?.length, 1)
@@ -31,7 +67,7 @@ test('体验优化读取前保持关闭，读取时不发送配置，切换各�
     return { ...initial, ...options }
   })
   assert.deepEqual(ui.state.value, initial)
-  assert.deepEqual(features.map(([, label]) => label), ['自动收杆', '自动捕抓', '自动越障', '自动喂食', '自动录入图鉴', '自动对话', '自动赶海', '自动跳过', '自动同意采集'])
+  assert.deepEqual(features.map(([, label]) => label), ['自动收杆', '自动捕抓', '自动越障', '自动喂食', '自动录入图鉴', '自动对话', '自动赶海', '自动跳过'])
   await ui.toggle('vault')
   await ui.refresh()
   await ui.toggle('reel')
@@ -264,7 +300,7 @@ test('初始化前禁止保存，重开读回全部八项，关闭失败提示�
   await ui.refresh()
   assert.equal(ui.ready.value, false)
   await ui.toggle('reel')
-  const enabled = Object.fromEntries(features.map(([key]) => [key, true]))
+  const enabled = { ...off, ...Object.fromEntries(features.map(([key]) => [key, true])) }
   native = { ...initial, ...enabled, settingsReady: true, restored: true }
   await ui.refresh()
   assert.deepEqual(ui.state.value, native)

@@ -19,6 +19,7 @@ tauri-build = { version = "2", features = [] }
 update-test = []
 
 [dependencies]
+ab_glyph = { version = "0.2.32", default-features = false, features = ["std"] }
 base64 = "0.22"
 dirs = "6"
 png = "0.18"

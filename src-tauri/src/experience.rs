@@ -18,7 +18,7 @@ use crate::{
     diagnostics::{self as diag, Feature, Reason},
     realtime::Source,
     repeat::Repeat,
-    tool_settings::{self, Experience},
+    tool_settings::{self, Experience, GatherWhitelist},
     tool_startup::Persistence,
 };
 use std::{
@@ -78,6 +78,7 @@ pub struct Status {
     dialogue: bool,
     skip: bool,
     gather: bool,
+    whitelist: Option<GatherWhitelist>,
     #[serde(rename = "skipError")]
     skip_error: Option<&'static str>,
     message: String,
@@ -88,6 +89,7 @@ pub struct Status {
 #[derive(Default)]
 pub struct Control {
     persistence: Mutex<Persistence>,
+    whitelist: Mutex<Option<GatherWhitelist>>,
     // Preserve older settings on save without using them to pace input.
     legacy_feed_interval: OnceLock<Option<u64>>,
     gate: AtomicU64,
@@ -217,6 +219,7 @@ impl Control {
             dialogue: token & DIALOGUE != 0,
             skip: token & SKIP != 0,
             gather: token & GATHER != 0,
+            whitelist: self.whitelist.lock().unwrap().clone(),
             skip_error: *self.skip_error.lock().unwrap(),
             message: message.into(),
         }
@@ -304,10 +307,48 @@ pub fn experience_configure(
         tool_settings::save_experience(&app, value)
     })
 }
+#[tauri::command]
+pub fn gather_whitelist_configure(
+    app: AppHandle,
+    state: State<'_, Arc<Control>>,
+    whitelist: GatherWhitelist,
+) -> Result<Status, String> {
+    state.configure_whitelist(whitelist, |value| {
+        tool_settings::save_whitelist(&app, value)
+    })
+}
 impl Control {
-    pub(crate) fn restore(&self, persistence: Persistence, settings: Option<Experience>) {
+    fn configure_whitelist(
+        &self,
+        whitelist: GatherWhitelist,
+        save: impl FnOnce(GatherWhitelist) -> Result<(), String>,
+    ) -> Result<Status, String> {
+        let current = self.persistence.lock().unwrap();
+        if !current.settings_ready || self.whitelist.lock().unwrap().is_none() {
+            return Err("未能读取采集白名单，请重启后再试".into());
+        }
+        if !whitelist.valid() {
+            return Err("请检查白名单中的昵称和数量".into());
+        }
+        save(whitelist.clone())?;
+        {
+            let mut list = self.whitelist.lock().unwrap();
+            // Invalidate any in-flight authorization before exposing the new policy.
+            if self.gate.load(SeqCst) & GATHER != 0 {
+                self.update(|token| token);
+            }
+            *list = Some(whitelist);
+        }
+        Ok(self.snapshot(current.clone()))
+    }
+    pub(crate) fn restore(
+        &self,
+        persistence: Persistence,
+        settings: Option<(Experience, GatherWhitelist)>,
+    ) {
         let mut current = self.persistence.lock().unwrap();
-        if let Some(value) = settings {
+        if let Some((value, whitelist)) = settings {
+            *self.whitelist.lock().unwrap() = Some(whitelist);
             let _ = self.legacy_feed_interval.set(value.feed_interval_ms);
             self.apply(value);
         }
@@ -343,6 +384,9 @@ impl Control {
         let mut persistence = self.persistence.lock().unwrap();
         if !persistence.settings_ready {
             return Err("工具设置尚未就绪");
+        }
+        if requested.gather && self.whitelist.lock().unwrap().is_none() {
+            return Err("未能读取采集白名单，自动同意采集已暂停");
         }
         // Disable immediately even when the settings file is damaged or read-only.
         self.apply(requested);
@@ -1355,7 +1399,7 @@ mod tests {
         assert_eq!(state.gate.load(SeqCst) & ENABLED, 0);
         let mut ready = Persistence::default();
         ready.settings_ready = true;
-        state.restore(ready, Some(all));
+        state.restore(ready, Some((all, GatherWhitelist::default())));
         assert_eq!(state.legacy_feed_interval.get(), Some(&Some(1250)));
         // Without a scanner thread, even a saved opt-in cannot start unlock.
         assert_eq!(state.gate.load(SeqCst) & ENABLED, ACTIONS);

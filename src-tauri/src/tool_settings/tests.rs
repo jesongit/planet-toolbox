@@ -15,6 +15,42 @@ const ENABLED: Experience = Experience {
 };
 
 #[test]
+fn whitelist_upgrades_preserve_other_preferences_and_reject_malformed_lists() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = root.join("settings").join(FILE);
+    update(root, |s| s.experience = ENABLED).unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("whitelist");
+    fs::write(&path, legacy.to_string()).unwrap();
+    let old = read(root).unwrap().unwrap();
+    assert!(old.experience.gather);
+    assert_eq!(old.whitelist, GatherWhitelist::default());
+    let list = GatherWhitelist {
+        enabled: true,
+        names: (0..256).map(|i| format!("访客名单测试{i}")).collect(),
+    };
+    update(root, |s| s.whitelist = list.clone()).unwrap();
+    update(root, |s| s.cooking.rounds = 55).unwrap();
+    update(root, |s| s.experience.gather = false).unwrap();
+    let saved = read(root).unwrap().unwrap();
+    assert_eq!(saved.whitelist, list);
+    assert_eq!(saved.cooking.rounds, 55);
+    assert!(!saved.experience.gather);
+    for bad in [
+        serde_json::json!([false, []]),
+        serde_json::json!({"enabled":true,"names":["重复","重复"]}),
+        serde_json::json!({"enabled":true,"names":[""]}),
+    ] {
+        legacy["whitelist"] = bad;
+        fs::write(&path, legacy.to_string()).unwrap();
+        assert!(read(root).is_err());
+        assert!(update(root, |s| s.experience = ENABLED).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy.to_string());
+    }
+}
+
+#[test]
 fn absent_settings_do_not_create_files_and_other_group_defaults_are_safe() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("roaming");
@@ -53,7 +89,8 @@ fn both_groups_survive_concurrent_writes_and_roaming_backup() {
             read(root).unwrap(),
             Some(Settings {
                 cooking,
-                experience
+                experience,
+                whitelist: GatherWhitelist::default(),
             })
         );
     }

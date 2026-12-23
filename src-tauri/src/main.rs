@@ -252,6 +252,7 @@ fn main() {
             diagnostics::diagnostics_open,
             experience::experience_status,
             experience::experience_configure,
+            experience::gather_whitelist_configure,
             experience::unlock::auto_unlock_take,
             experience::unlock::auto_unlock_valid,
             experience::unlock::auto_unlock_finish,

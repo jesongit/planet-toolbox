@@ -1,0 +1,99 @@
+//! Column masks of the fixed text and counter only, sampled from a lossless
+//! owner panel at 1280×720. No variable text or other player information.
+use super::vision::Frame;
+
+const VISITOR: [u16; 34] = [
+    0x0000, 0x00e0, 0x7fee, 0x7ffe, 0x3fcc, 0x3800, 0xf01c, 0xf81c, 0x7ffc, 0x1ffc, 0x01df, 0xe19f,
+    0xe19e, 0xff9c, 0xff9c, 0x3f9c, 0x001c, 0x0000, 0x061c, 0x06de, 0xfefe, 0xfeee, 0xdffe, 0xdffe,
+    0xdbbe, 0xdbbf, 0xdba7, 0xdba6, 0xdfe6, 0xffe6, 0xfe7e, 0xfe7e, 0x061e, 0x0200,
+];
+const LIMIT: [u16; 174] = [
+    0x0000, 0x0060, 0x0670, 0x0670, 0x0638, 0x061c, 0x064e, 0x06ef, 0xc7e7, 0xe7ce, 0xf61c, 0x7e38,
+    0x3e38, 0x1e70, 0x0660, 0x0060, 0x0000, 0x0000, 0x0000, 0x7ffe, 0xfffe, 0xfffe, 0xe38e, 0xe18e,
+    0xe18e, 0xe18e, 0xe18e, 0xe18e, 0xe18e, 0xe18e, 0xfffe, 0xfffe, 0x7ffe, 0x0000, 0x0000, 0x0000,
+    0x1ffc, 0x1ffc, 0x1c00, 0xfffe, 0xffff, 0xffff, 0xc0e0, 0xe1f8, 0x77ff, 0x7f9f, 0x3e1e, 0x3f98,
+    0x77f8, 0xe1f8, 0x6018, 0x0000, 0x0000, 0xd870, 0xdbfc, 0x7bfe, 0x7bff, 0x3b57, 0x1b54, 0xff54,
+    0xff56, 0xffff, 0x1bff, 0x3b74, 0x7b54, 0x7b54, 0xfb54, 0xcb54, 0x4800, 0x0000, 0x6000, 0x7c1e,
+    0x7f3e, 0x1f38, 0x4040, 0xe0e0, 0xf0fc, 0x787f, 0x3f1f, 0x0fdc, 0x1fdc, 0x3e1c, 0x78dc, 0xf0fc,
+    0xe0fc, 0x4038, 0x0000, 0x0000, 0xc6da, 0xdefe, 0x7f7c, 0x77ff, 0x76ff, 0x7e78, 0x7efe, 0x4ede,
+    0xe1e0, 0x71f8, 0x3fff, 0x3f1f, 0x3ff8, 0x73f8, 0xe038, 0x0008, 0x0000, 0x0000, 0x3fee, 0x7fee,
+    0xffee, 0xe18e, 0xe18e, 0xe18e, 0xe18e, 0xe18e, 0xe18e, 0xe18e, 0xe18e, 0xe1fe, 0xf9fe, 0xf9fc,
+    0x7800, 0x0000, 0x20c0, 0xf0c6, 0x7fce, 0x3fdc, 0x7fc8, 0x7410, 0x6c38, 0xee38, 0xe7b8, 0xe7ff,
+    0xe1ff, 0xe3ff, 0xe7b8, 0xef38, 0xee38, 0xe038, 0x0000, 0x0000, 0xe000, 0xe000, 0xe000, 0xe000,
+    0xe000, 0xe000, 0xffff, 0xffff, 0xfffe, 0xe0e0, 0xe0e0, 0xe0e0, 0xe0e0, 0xe060, 0xe060, 0xe000,
+    0x0000, 0xfffe, 0xfffe, 0xfffe, 0x30c6, 0x3ffe, 0x3f3e, 0x0000, 0xfffe, 0xfffe, 0x61b6, 0x63b6,
+    0x1fb6, 0x3fb6, 0x7dfe, 0xedfe, 0x4c00, 0x0000,
+];
+const THREE: [u16; 11] = [
+    0x0000, 0x180c, 0x180e, 0x380e, 0x38c6, 0x38ce, 0x39ee, 0x1ffe, 0x1f3c, 0x0600, 0x0000,
+];
+const SLASH: [u16; 7] = [0x6000, 0x7c00, 0x7fc0, 0x0ffc, 0x00fe, 0x000e, 0x0000];
+
+fn column(f: &Frame<'_>, x: usize, y: usize, bright: bool) -> u16 {
+    let mut bits = 0;
+    let height = if bright { 16 } else { 15 };
+    for dy in 0..height {
+        let g = f.g(x, y + dy);
+        let ink = if bright { g > 155 } else { g < 194 };
+        if ink {
+            bits |= 1 << dy;
+        }
+    }
+    bits
+}
+
+// Even when the owner has more guests than visible rows, 3/3 ends the pass.
+pub(super) fn full(p: &[u8]) -> bool {
+    let f = Frame(p);
+    let matches = |x: usize, mask: &[u16], max: u32| {
+        (x - 1..=x + 1).any(|left| {
+            mask.iter()
+                .enumerate()
+                .map(|(i, &bits)| (column(&f, left + i, 254, false) ^ bits).count_ones())
+                .sum::<u32>()
+                <= max
+        })
+    };
+    matches(395, &THREE, 22) && matches(388, &SLASH, 14) && matches(376, &THREE, 24)
+}
+
+// Match every character of 今日收集次数已达上限 and the mirrored 访客 prefix.
+// The variable gap between them is deliberately never decoded.
+pub(super) fn limited(p: &[u8]) -> bool {
+    let f = Frame(p);
+    for y in 172..=180 {
+        if f.g(640, y - 5) > 128 || f.g(640, y + 20) > 128 {
+            continue;
+        }
+        let columns: [u16; 440] = std::array::from_fn(|i| column(&f, 410 + i, y, true));
+        let matches = |x: usize, mask: &[u16]| {
+            let mut total = 0;
+            let mut offset = 0;
+            while offset < mask.len() {
+                let end = if mask.len() - offset <= 23 {
+                    mask.len()
+                } else {
+                    offset + 17
+                };
+                let glyph = &mask[offset..end];
+                let mut diff = 0;
+                for (i, &bits) in glyph.iter().enumerate() {
+                    diff += (columns[x - 410 + offset + i] ^ bits).count_ones() as usize;
+                }
+                if diff > glyph.len() * 4 {
+                    return false;
+                }
+                total += diff;
+                offset = end;
+            }
+            let pixels = mask.len() * 16;
+            total * 100 <= pixels * 16
+        };
+        for x in 560..=657 {
+            if matches(x, &LIMIT) && (1087 - x..=1091 - x).any(|start| matches(start, &VISITOR)) {
+                return true;
+            }
+        }
+    }
+    false
+}

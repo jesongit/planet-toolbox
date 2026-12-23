@@ -72,6 +72,16 @@ unsafe fn process_info<T>(pid: u32, inspect: impl FnOnce(&[u16]) -> T) -> Option
     Some(inspect(&path[..len as usize]))
 }
 
+pub(crate) fn game_folder(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut path = unsafe {
+        process_info(pid, |raw| {
+            game_name(raw).then(|| std::path::PathBuf::from(std::ffi::OsString::from_wide(raw)))
+        })??
+    };
+    path.pop().then_some(path)
+}
+
 unsafe fn is_game(pid: u32) -> bool {
     if let Some(matches) = process_info(pid, game_name) {
         return matches;

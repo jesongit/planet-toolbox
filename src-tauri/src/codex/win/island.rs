@@ -62,6 +62,7 @@ fn activity(now: u64, reads: [u64; 6], source: Option<usize>) -> &'static str {
 pub(crate) enum Notice {
     General,
     Visit,
+    Gather,
     Cooking,
     Shop,
     Screenshot,
@@ -74,6 +75,7 @@ impl Notice {
         match self {
             Self::General => "星笺",
             Self::Visit => "星空码拜访",
+            Self::Gather => "自动同意采集",
             Self::Cooking => "烹饪",
             Self::Shop => "购买",
             Self::Screenshot => "游戏截图",
@@ -93,7 +95,7 @@ impl Notice {
             Self::Cooking => Some(1),
             Self::Shop => Some(2),
             Self::Unlock => Some(4),
-            Self::Food | Self::Visit => Some(5),
+            Self::Food | Self::Visit | Self::Gather => Some(5),
         };
         status::Status {
             name: self.title(),

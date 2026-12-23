@@ -2,6 +2,12 @@
 //! Input deadlines and safety checks are enforced separately by each worker.
 use std::time::Duration;
 
+pub(crate) mod gather {
+    use super::Duration;
+    pub const NOTICE_MS: u32 = 5500;
+    pub const POINTER_STABLE: Duration = Duration::from_millis(360);
+}
+
 pub(crate) mod buy;
 pub(crate) mod cook;
 

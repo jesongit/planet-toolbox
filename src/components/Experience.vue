@@ -11,7 +11,6 @@ const hints: Partial<Record<typeof features[number][0], string>> = {
   unlock: '录入右侧「图鉴解锁」「破纪录！星级提升」和带 MAX 的「焕彩个体」弹窗',
   dialogue: '连点底部黄色继续箭头，直到箭头消失，不选择对话分支。光标留在点击处，不移回原位',
   skip: '可独立于自动烹饪使用，支持普通跳过按钮和奇迹盛宴展示页',
-  gather: '有访客登上星球时，逐一允许列表中未开启采集的访客收集资源，按 Esc 停止本次操作',
   shell: '出现金色贝壳图标时，在光标当前位置连点鼠标左键，直到图标消失',
 }
 const props = defineProps<{ experience: ReturnType<typeof useExperience> }>()

@@ -8,6 +8,7 @@ import TimeWheel from './TimeWheel.vue'
 import AutoCooking from './AutoCooking.vue'
 import ShopTools from './ShopTools.vue'
 import Experience from './Experience.vue'
+import Gather from './Gather.vue'
 import { features, useExperience } from '../experience'
 import { update } from '../updates'
 import { useCookingStatus } from '../cooking-status'
@@ -33,7 +34,7 @@ watch([() => update.startupFinished, () => props.visible], ([started, visible], 
   document.addEventListener('visibilitychange', sync)
   const timer = window.setInterval(() => {
     if (document.hidden) return
-    if (!experience.ready.value || features.some(([key]) => experience.state.value[key])) void experience.refresh()
+    if (!experience.ready.value || experience.state.value.gather || features.some(([key]) => experience.state.value[key])) void experience.refresh()
     void cooking.refresh()
   }, 1500)
   cleanup(() => {
@@ -137,6 +138,7 @@ async function change(n: number | null) {
     </div>
     <AutoCooking v-if="visible" :cooking="cooking" />
     <ShopTools />
+    <Gather v-if="visible" :experience="experience" />
     <Experience :experience="experience" @notify="emit('notify', $event)" />
   </section>
 </template>

@@ -9,12 +9,13 @@ export const features = [
   ['dialogue', '自动对话'],
   ['shell', '自动赶海'],
   ['skip', '自动跳过'],
-  ['gather', '自动同意采集'],
 ] as const
 
-type Feature = typeof features[number][0]
+type Feature = typeof features[number][0] | 'gather'
 type Options = Record<Feature, boolean>
+export type GatherWhitelist = { enabled: boolean; names: string[] }
 type Status = Options & {
+  whitelist?: GatherWhitelist | null
   message: string
   skipError?: string | null
   settingsReady?: boolean
@@ -22,7 +23,14 @@ type Status = Options & {
   persistenceError?: string | null
 }
 type NativeStatus = Omit<Status, 'shell' | 'skip' | 'gather'> & { shell?: boolean; skip?: boolean; gather?: boolean }
-type Request = (command: 'experience_status' | 'experience_configure', options?: Options) => Promise<NativeStatus>
+type Request = (command: 'experience_status' | 'experience_configure' | 'gather_whitelist_configure', options?: Options | { whitelist: GatherWhitelist }) => Promise<NativeStatus>
+
+export function parseNames(text: string): string[] {
+  const names = [...new Set(text.split(/\r?\n/).map(line => line.trim()).filter(Boolean))]
+  if (names.length > 256) throw Error('白名单最多可保存 256 个昵称。')
+  if (names.some(name => /[\s\p{Cc}]/u.test(name) || [...name].length > 24)) throw Error('每行填写一个完整昵称，最多 24 个字，不能含空格。')
+  return names
+}
 
 function normalize({ shell = false, skip = false, gather = false, ...rest }: NativeStatus): Status {
   return { ...rest, shell, skip, gather }
@@ -53,25 +61,31 @@ export function useExperience(request: Request) {
     } finally { if (reading === at) reading = undefined }
   }
 
-  async function toggle(key: Feature) {
-    if (!ready.value || saving.value) return
+  async function configure(change: Feature | GatherWhitelist) {
+    if (!ready.value || saving.value) return false
     // A status request started before this write must never overwrite its response.
     revision++
     saving.value = true
     const { reel, catching, vault, feeding, unlock, dialogue, shell, skip, gather } = state.value
     const next: Options = { reel, catching, vault, feeding, unlock, dialogue, shell, skip, gather }
-    next[key] = !next[key]
     try {
-      state.value = normalize(await request('experience_configure', next))
+      if (typeof change === 'string') {
+        next[change] = !next[change]
+        state.value = normalize(await request('experience_configure', next))
+      } else {
+        state.value = normalize(await request('gather_whitelist_configure', { whitelist: change }))
+      }
       ready.value = state.value.settingsReady !== false
       warning.value = ''
+      return true
     } catch (reason) {
       // A failed reply does not guarantee the native configuration was unchanged.
       ready.value = false
       saving.value = false
       await refresh()
       if (ready.value) warning.value = typeof reason === 'string' && reason || '设置失败，请重试。'
+      return false
     } finally { saving.value = false }
   }
-  return { state, ready, saving, warning, refresh, toggle }
+  return { state, ready, saving, warning, refresh, toggle: (key: Feature) => configure(key), saveWhitelist: (value: GatherWhitelist) => configure(value) }
 }

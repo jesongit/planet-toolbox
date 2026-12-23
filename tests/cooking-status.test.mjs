@@ -51,7 +51,7 @@ test('同一轮只读一次，晚到的查询不覆盖新设置，烹饪设置�
 })
 
 test('明确的跳过失败与其他提示独立，只读回不写入开关，关闭后按原生结果清除', async () => {
-  const options = Object.fromEntries(features.map(([key]) => [key, key === 'skip']))
+  const options = { gather: false, ...Object.fromEntries(features.map(([key]) => [key, key === 'skip'])) }
   const skipError = '输入被占用，未发送跳过操作'
   const calls = []
   const experience = useExperience(async (name, next) => {

@@ -360,6 +360,56 @@ fn wgc_traces_are_opt_in_bounded_and_isolated() {
 }
 
 #[test]
+fn gather_whitelist_trace_is_local_and_contains_only_decisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = service(temp.path());
+    let trace = |m: &Metrics| {
+        for (event, row, reason) in [
+            ("whitelist_on", 0, None),
+            ("skip", 1, Some("name_text_mismatch")),
+            ("skip", 2, Some("name_obscured")),
+            ("listed", 3, None),
+            ("switch", 3, None),
+            ("clicked", 3, None),
+            ("confirm_clicked", 3, None),
+            ("skip", 4, Some("name_length_mismatch")),
+            ("skip", 3, Some("daily_limit")),
+            ("capacity", 3, Some("full")),
+            ("complete", 3, None),
+            ("templates_ready", 0, Some("unsupported_glyph")),
+            ("retry_icon", 0, Some("pointer_moved")),
+            ("skip", 1, Some("name_ambiguous")),
+            ("stop", 0, Some("font_missing")),
+        ] {
+            m.record_gather(12, "list", event, row, Duration::from_millis(100), reason);
+        }
+    };
+    trace(&s.metrics);
+    assert_eq!(s.metrics.drain(), json!({}));
+    assert!(s.set(true).enabled);
+    trace(&s.metrics);
+    assert!(!s.set(false).enabled);
+    let output = read(&temp.path().join("logs/toolbox-0.jsonl"));
+    let rows = output.last().unwrap()["actions"]["gather"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 15);
+    assert_eq!(rows[11]["reason"], "unsupported_glyph");
+    assert_eq!(rows[12]["reason"], "pointer_moved");
+    assert_eq!(rows[13]["reason"], "name_ambiguous");
+    assert_eq!(rows[14]["reason"], "font_missing");
+    assert_eq!(rows[8]["reason"], "daily_limit");
+    assert_eq!(rows[9]["reason"], "full");
+    assert_eq!(rows[7]["reason"], "name_length_mismatch");
+    assert_eq!(rows[1]["reason"], "name_text_mismatch");
+    assert_eq!(rows[2]["reason"], "name_obscured");
+    assert_eq!(rows[3]["event"], "listed");
+    assert!(rows
+        .iter()
+        .all(|r| r["run_id"] == 12 && r.as_object().unwrap().len() == 7));
+}
+
+#[test]
 fn gather_records_actions_and_first_stop_without_character_data() {
     let temp = tempfile::tempdir().unwrap();
     let mut s = service(temp.path());
@@ -379,7 +429,7 @@ fn gather_records_actions_and_first_stop_without_character_data() {
     for (id, reason) in [
         (1, None),
         (2, Some("manual_stop")),
-        (3, Some("timeout_confirm")),
+        (3, Some("timeout_confirm_or_limit")),
         (4, Some("busy")),
     ] {
         s.metrics
@@ -411,7 +461,7 @@ fn gather_records_actions_and_first_stop_without_character_data() {
     }
     assert_eq!(rows[1]["event"], "complete");
     assert_eq!(rows[3]["reason"], "manual_stop");
-    assert_eq!(rows[5]["reason"], "timeout_confirm");
+    assert_eq!(rows[5]["reason"], "timeout_confirm_or_limit");
     assert_eq!(rows[7]["reason"], "busy");
 }
 

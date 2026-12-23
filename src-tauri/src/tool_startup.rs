@@ -50,9 +50,13 @@ fn preferences(
 pub(crate) fn initialize(app: &AppHandle, ready: bool) -> bool {
     let (status, settings) = preferences(ready, || tool_settings::load(app));
     app.state::<cooking::Control>()
-        .restore(status.clone(), settings.map(|s| s.cooking));
-    app.state::<Arc<experience::Control>>()
-        .restore(status, settings.map(|s| s.experience));
+        .restore(status.clone(), settings.as_ref().map(|s| s.cooking));
+    app.state::<Arc<experience::Control>>().restore(
+        status,
+        settings
+            .as_ref()
+            .map(|s| (s.experience, s.whitelist.clone())),
+    );
     settings.is_some()
 }
 
@@ -70,10 +74,10 @@ mod tests {
         let e = defaults.experience;
         assert!(e.feeding && e.reel && e.dialogue && e.skip && e.unlock);
         assert!(!e.catching && !e.shell && !e.vault);
-        let mut previous = defaults;
+        let mut previous = defaults.clone();
         previous.experience.feeding = false;
         previous.experience.vault = true;
-        let (existing, saved) = preferences(true, || Ok(Some(previous)));
+        let (existing, saved) = preferences(true, || Ok(Some(previous.clone())));
         assert!(existing.restored);
         assert_eq!(saved, Some(previous));
         assert_eq!(defaults.cooking, tool_settings::Cooking::default());
@@ -81,7 +85,7 @@ mod tests {
             experience: tool_settings::Experience::default(),
             ..defaults
         };
-        let (existing, saved) = preferences(true, || Ok(Some(off)));
+        let (existing, saved) = preferences(true, || Ok(Some(off.clone())));
         assert!(existing.restored);
         assert_eq!(saved, Some(off));
         assert!(new.persistence_error.is_none());
