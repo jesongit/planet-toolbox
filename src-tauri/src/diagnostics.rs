@@ -41,7 +41,7 @@ macro_rules! labels {
         impl $name { const LABELS:&'static [&'static str]=&[$($label),+]; }
     }
 }
-labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcTree=>"wgc_tree",GdiTree=>"gdi_tree",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",Visit=>"visit",FeedConfirmed=>"feed_confirmed");
+labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",Visit=>"visit",FeedConfirmed=>"feed_confirmed");
 const _: () = assert!(Feature::LABELS.len() <= u64::BITS as usize);
 labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed",Init=>"init",Readback=>"readback",RetryLater=>"retry_later",Forced=>"forced",Ingredients=>"ingredients_changed",RewardMissing=>"reward_missing",ClickFailed=>"click_failed",PointCovered=>"point_covered",WindowMoved=>"window_moved",Offscreen=>"offscreen",Obscured=>"obscured",CaptureFailed=>"capture_failed",Incomplete=>"incomplete_frame",FeedWait=>"feed_wait",Consuming=>"consuming");
 
@@ -135,6 +135,91 @@ pub(crate) fn feed_press(press: FeedPress) {
     metrics().record_feed(press);
 }
 
+// The shortcut handler and input worker share one id. Only fixed codes
+// and grid positions cross into the diagnostics thread.
+#[derive(Clone, Copy)]
+pub(crate) struct AltF {
+    id: u64,
+    start: Instant,
+}
+impl AltF {
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Relaxed),
+            start: Instant::now(),
+        }
+    }
+    pub(crate) fn route(self, event: &'static str, reason: &'static str) {
+        self.log(0, "route", event, reason);
+    }
+    pub(crate) fn log(
+        self,
+        slot: u32,
+        stage: &'static str,
+        event: &'static str,
+        reason: &'static str,
+    ) {
+        metrics().record_alt_f(self, slot, stage, event, reason);
+    }
+}
+#[derive(Serialize)]
+struct AltEvent {
+    run_id: u64,
+    unix_ms: u128,
+    elapsed_ms: u128,
+    slot: u32,
+    stage: &'static str,
+    event: &'static str,
+    reason: &'static str,
+}
+impl AltEvent {
+    fn terminal(&self) -> bool {
+        matches!(self.event, "stop" | "rejected")
+    }
+}
+impl Metrics {
+    fn record_alt_f(
+        &self,
+        run: AltF,
+        slot: u32,
+        stage: &'static str,
+        event: &'static str,
+        reason: &'static str,
+    ) {
+        if !self.active.load(Acquire) {
+            return;
+        }
+        let item = AltEvent {
+            run_id: run.id,
+            unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            elapsed_ms: run.start.elapsed().as_millis(),
+            slot,
+            stage,
+            event,
+            reason,
+        };
+        // Only a buffer swap on the consumer side. Never serialize or write here.
+        let mut events = self.alt_events.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.active.load(Acquire) {
+            return;
+        }
+        if events.len() >= 256 {
+            if let Some(i) = events.iter().position(|e| !e.terminal()) {
+                events.remove(i);
+            } else if item.terminal() {
+                events.remove(0);
+            } else {
+                return;
+            }
+        }
+        events.push(item);
+    }
+}
+
 pub(crate) fn reel_event(event: &str, reason: &str, interval: Duration, age: Duration) {
     if is_enabled() {
         if let Ok(mut events) = metrics().reel_events.try_lock() {
@@ -185,6 +270,7 @@ impl Default for Metrics {
         Self {
             wgc_events: Mutex::default(),
             reel_events: Mutex::default(),
+            alt_events: Mutex::default(),
             visit_events: Mutex::default(),
             ingredient_events: Mutex::default(),
             feed_presses: Mutex::default(),
@@ -198,6 +284,7 @@ impl Default for Metrics {
 struct Metrics {
     wgc_events: Mutex<Vec<(Feature, Value)>>,
     reel_events: Mutex<Vec<Value>>,
+    alt_events: Mutex<Vec<AltEvent>>,
     visit_events: Mutex<Vec<Value>>,
     ingredient_events: Mutex<Vec<Value>>,
     feed_presses: Mutex<Vec<FeedPress>>,
@@ -329,6 +416,14 @@ impl Metrics {
             out["reel"]["red_phases"] = json!(phases("red"));
             out["reel"]["unknown_phases"] = json!(phases("unknown"));
             out["reel"]["events"] = Value::Array(events);
+        }
+        let alt = std::mem::take(&mut *self.alt_events.lock().unwrap_or_else(|e| e.into_inner()));
+        let (routes, bag): (Vec<_>, Vec<_>) = alt.into_iter().partition(|e| e.stage == "route");
+        if !routes.is_empty() {
+            out["alt_f"]["events"] = json!(routes);
+        }
+        if !bag.is_empty() {
+            out["backpack"]["events"] = json!(bag);
         }
         let visits =
             std::mem::take(&mut *self.visit_events.lock().unwrap_or_else(|e| e.into_inner()));

@@ -5,6 +5,20 @@ use std::time::Duration;
 pub(crate) mod buy;
 pub(crate) mod cook;
 
+pub(crate) mod backpack {
+    use super::Duration;
+    pub const POLL: Duration = Duration::from_millis(8);
+    pub const FRAME: Duration = Duration::from_millis(850);
+    pub const CONFIRM: Duration = Duration::from_millis(80);
+    pub const SAMPLE: Duration = Duration::from_millis(50);
+    pub const STEP: Duration = Duration::from_millis(2500);
+    pub const RETRY: Duration = Duration::from_millis(300);
+    pub const HOVER: Duration = Duration::from_millis(65);
+    pub const PRESS: Duration = Duration::from_millis(65);
+    pub const BUTTON_GONE: Duration = Duration::from_millis(100);
+    pub const BANNER_SAMPLES: usize = 4;
+}
+
 pub(crate) const START_DEBOUNCE: Duration = Duration::from_millis(600);
 pub(crate) const SHORTCUT_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const SHORTCUT_POLL: Duration = Duration::from_millis(8);
@@ -47,8 +61,6 @@ pub(crate) mod assist {
     pub(crate) const PULSE_POLL: Duration = Duration::from_millis(4);
     // Each new press requires a fresh HUD sample captured after release.
     pub(crate) const FEED_HOLD_MS: u64 = 50;
-    pub(crate) const TREE_POLL: Duration = Duration::from_millis(8);
-    pub(crate) const TREE_NO_FRAME: Duration = Duration::from_secs(5);
 }
 
 pub(crate) mod capture {

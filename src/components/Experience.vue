@@ -35,7 +35,7 @@ watch(() => state.value.unlock && !update.installing, enabled => {
           <span aria-hidden="true"></span>
         </button>
       </div>
-      <div class="shortcut" title="游戏前台使用，砍树期间会自动喂食，体力恢复后继续当前步骤">自动砍树 <kbd>Alt + F</kbd> 开始/停止</div>
+      <div class="shortcut" title="仅限右上角显示「备用」的背包。按行从左到右整组丢出，周围没有空间时自动停止">一键丢东西 <kbd>Alt + F</kbd> 开始/停止 · 备用背包</div>
     </div>
   </section>
 </template>

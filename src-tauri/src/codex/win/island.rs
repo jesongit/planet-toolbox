@@ -13,7 +13,7 @@ pub(crate) use status::{Assist, Task};
 
 // Low bit denotes WGC. Per-consumer samples prevent an unrelated background
 // scan from overwriting the source of a screenshot or active task.
-static READS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static READS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 fn ticks() -> u64 {
     unsafe { GetTickCount64() }
 }
@@ -22,17 +22,16 @@ pub(super) fn sample(source: Feature, wgc: bool) {
         Feature::WgcManual => 0,
         Feature::WgcCooking => 1,
         Feature::WgcShop => 2,
-        Feature::WgcTree => 3,
-        Feature::WgcReel => 4,
-        Feature::WgcUnlock => 5,
-        _ => 6,
+        Feature::WgcReel => 3,
+        Feature::WgcUnlock => 4,
+        _ => 5,
     };
     READS[index].store((ticks() << 1) | u64::from(wgc), Relaxed);
 }
 // A named operation owns the engine label. Don't borrow another task's
 // last sample, including a recent manual screenshot. Auto-unlock may borrow
 // a shared realtime frame or read its own region.
-fn activity(now: u64, reads: [u64; 7], source: Option<usize>) -> &'static str {
+fn activity(now: u64, reads: [u64; 6], source: Option<usize>) -> &'static str {
     let fresh = |i: usize| {
         let value = reads[i];
         if now.saturating_sub(value >> 1) <= if i == 0 { 6000 } else { 2200 } {
@@ -47,17 +46,17 @@ fn activity(now: u64, reads: [u64; 7], source: Option<usize>) -> &'static str {
         _ => "GDI",
     };
     if let Some(i) = source {
-        return engine(if i == 5 {
-            fresh(5).max(fresh(6))
+        return engine(if i == 4 {
+            fresh(4).max(fresh(5))
         } else {
             fresh(i)
         });
     }
-    let background = [fresh(5), fresh(6)];
+    let background = [fresh(4), fresh(5)];
     if background.iter().all(|v| *v != 0) && (background[0] ^ background[1]) & 1 == 1 {
         return "混合";
     }
-    engine((0..7).map(fresh).max().unwrap_or_default())
+    engine((0..6).map(fresh).max().unwrap_or_default())
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Notice {
@@ -65,7 +64,6 @@ pub(crate) enum Notice {
     Visit,
     Cooking,
     Shop,
-    Tree,
     Screenshot,
     Recognition,
     Unlock,
@@ -78,7 +76,6 @@ impl Notice {
             Self::Visit => "星空码拜访",
             Self::Cooking => "烹饪",
             Self::Shop => "购买",
-            Self::Tree => "砍树",
             Self::Screenshot => "游戏截图",
             Self::Recognition => "手动识别",
             Self::Unlock => "自动录入",
@@ -95,9 +92,8 @@ impl Notice {
             Self::Recognition | Self::Screenshot => Some(0),
             Self::Cooking => Some(1),
             Self::Shop => Some(2),
-            Self::Tree => Some(3),
-            Self::Unlock => Some(5),
-            Self::Food | Self::Visit => Some(6),
+            Self::Unlock => Some(4),
+            Self::Food | Self::Visit => Some(5),
         };
         status::Status {
             name: self.title(),
@@ -269,7 +265,7 @@ fn next_face(previous: Option<&View>, panel: &status::Status) -> usize {
 
 #[test]
 fn neighbors_change_only_with_visible_content() {
-    let mut v = State::default().view(0, 0, [0; 7], status::Status::default(), 96, [0; 4]);
+    let mut v = State::default().view(0, 0, [0; 6], status::Status::default(), 96, [0; 4]);
     assert_eq!(next_face(None, &v.panel), 0);
     v.panel.name = "烹饪";
     for i in 0..100 {
@@ -315,7 +311,7 @@ impl State {
         &self,
         now: u64,
         tick: u64,
-        reads: [u64; 7],
+        reads: [u64; 6],
         status: status::Status,
         dpi: i32,
         work: [i32; 4],
@@ -979,10 +975,10 @@ mod tests {
     }
     #[test]
     fn activity_tracks_real_reads_and_expires() {
-        let mut reads = [0; 7];
+        let mut reads = [0; 6];
         assert_eq!(activity(1000, reads, None), "待机");
-        reads[6] = 2001;
-        reads[5] = 2000;
+        reads[5] = 2001;
+        reads[4] = 2000;
         reads[1] = 2011;
         assert_eq!(activity(1010, reads, None), "混合");
         assert_eq!(activity(1010, reads, Some(1)), "WGC");
@@ -1003,7 +999,7 @@ mod tests {
             ..Default::default()
         };
         let render =
-            |s: &State, now, task| s.view(now, 1000, [2001; 7], task, 96, [-1920, 0, 0, 1080]);
+            |s: &State, now, task| s.view(now, 1000, [2001; 6], task, 96, [-1920, 0, 0, 1080]);
         let idle = render(&s, 0, Default::default());
         assert!(idle.panel.name.is_empty());
         let task = Notice::Cooking.panel("第 2 轮 · 等待出锅\n高品质开 · 换料停止");

@@ -35,7 +35,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 enum ShortcutAction {
     Ignore,
     Cook(usize, u32),
-    Tree(usize, u32),
+    Backpack(usize, u32),
     Buy(usize, u32),
     Capture,
 }
@@ -52,7 +52,7 @@ fn route_shortcut(
     match (key, game) {
         (Code::KeyC, Some((id, pid))) if id == foreground => ShortcutAction::Cook(id, pid),
         (Code::KeyB, Some((id, pid))) if id == foreground => ShortcutAction::Buy(id, pid),
-        (Code::KeyF, Some((id, pid))) if id == foreground => ShortcutAction::Tree(id, pid),
+        (Code::KeyF, Some((id, pid))) if id == foreground => ShortcutAction::Backpack(id, pid),
         (Code::KeyW, Some((id, _))) if id == foreground => ShortcutAction::Capture,
         _ => ShortcutAction::Ignore,
     }
@@ -316,19 +316,21 @@ fn main() {
                 codex::win::notice("Alt+B 被占用，自动购买不可用", 5000);
             }
             app.manage(shop_buy::Control::new(registered.is_ok()));
-            let tree = Shortcut::new(Some(Modifiers::ALT), Code::KeyF);
-            if let Err(error) = app.global_shortcut().on_shortcut(tree, |app, _, event| {
-                if event.state() != ShortcutState::Pressed || experience::stop_tree(app) {
+            let backpack = Shortcut::new(Some(Modifiers::ALT), Code::KeyF);
+            if let Err(error) = app.global_shortcut().on_shortcut(backpack, |app, _, event| {
+                if event.state() != ShortcutState::Pressed || experience::stop_backpack(app) {
                     return;
                 }
                 if let Some(window) = app.get_webview_window("main") {
-                    if let ShortcutAction::Tree(id, pid) = foreground_action(&window, Code::KeyF) {
-                        experience::start_tree(app, id, pid);
+                    if let ShortcutAction::Backpack(id, pid) = foreground_action(&window, Code::KeyF) {
+                        experience::start_backpack(app, id, pid);
+                        return;
                     }
                 }
+                diagnostics::AltF::new().route("rejected", "game_not_foreground");
             }) {
                 eprintln!("无法注册 Alt+F: {error}");
-                codex::win::notice("Alt+F 被占用，自动砍树不可用", 5000);
+                codex::win::notice("Alt+F 被占用，一键丢东西不可用", 5000);
             }
 
             let show = MenuItem::with_id(app, "show", "显示工具箱", true, None::<&str>)?;
@@ -455,7 +457,7 @@ mod tests {
         assert_eq!(route_shortcut(Code::KeyC, 10, 20, game), Cook(10, 42));
         assert_eq!(route_shortcut(Code::KeyW, 10, 20, game), Capture);
         assert_eq!(route_shortcut(Code::KeyQ, 10, 20, game), Ignore);
-        assert_eq!(route_shortcut(Code::KeyF, 10, 20, game), Tree(10, 42));
+        assert_eq!(route_shortcut(Code::KeyF, 10, 20, game), Backpack(10, 42));
         assert_eq!(route_shortcut(Code::KeyB, 10, 20, game), Buy(10, 42));
         for key in [Code::KeyC, Code::KeyW, Code::KeyF, Code::KeyB] {
             assert_eq!(route_shortcut(key, 30, 20, None), Ignore);

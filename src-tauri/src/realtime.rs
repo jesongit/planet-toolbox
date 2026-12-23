@@ -56,15 +56,6 @@ impl Source {
         source.usage = win::CaptureUse::Reel;
         Ok(source)
     }
-    pub(crate) fn tree(
-        hwnd: HWND,
-        rect: RECT,
-        hud: fn(RECT) -> Option<RECT>,
-    ) -> Result<Self, &'static str> {
-        let mut source = Self::with_region(hwnd, rect, Some(hud), false, false)?;
-        source.usage = win::CaptureUse::Tree;
-        Ok(source)
-    }
     pub(crate) fn with_region(
         hwnd: HWND,
         rect: RECT,

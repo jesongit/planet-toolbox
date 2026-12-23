@@ -175,14 +175,12 @@ pub(crate) enum Use {
     Reel,
     Cooking,
     Shop,
-    Tree,
 }
 impl Use {
-    // The existing realtime source serves four named workers. Use the same
+    // The existing realtime source serves the named workers. Use the same
     // classification for diagnostics and isolation, never for permission.
     fn resolve(self, worker: Option<&str>) -> Self {
         match (self, worker) {
-            (Self::Realtime, Some("tree-hud")) => Self::Tree,
             (Self::Realtime, Some("cooking")) => Self::Cooking,
             (Self::Realtime, Some("shop-buy")) => Self::Shop,
             _ => self,
@@ -192,7 +190,6 @@ impl Use {
         match self {
             Self::Manual => (Feature::WgcManual, Feature::GdiManual),
             Self::Realtime => (Feature::Wgc, Feature::Gdi),
-            Self::Tree => (Feature::WgcTree, Feature::GdiTree),
             Self::Cooking => (Feature::WgcCooking, Feature::GdiCooking),
             Self::Shop => (Feature::WgcShop, Feature::GdiShop),
             Self::Reel => (Feature::WgcReel, Feature::GdiReel),
@@ -204,7 +201,7 @@ impl Use {
 // A temporarily slow full-frame stream must not force the independent reel
 // camera into two consecutive slow 4K BitBlts inside its 180 ms watchdog.
 type Retry = Option<(Policy, Instant)>;
-static RETRY_AT: [Mutex<Retry>; 7] = [const { Mutex::new(None) }; 7];
+static RETRY_AT: [Mutex<Retry>; 6] = [const { Mutex::new(None) }; 6];
 fn skip_wgc(policy: Policy, now: Instant, retry: Retry) -> Option<Reason> {
     if policy.status().forced {
         Some(Reason::Forced)
@@ -234,15 +231,6 @@ impl Use {
         }
     }
 }
-fn observation_boundary(begin: Instant, now: Instant) -> Instant {
-    // Scheduler jitter must never increase the maximum accepted frame age.
-    begin
-        .max(
-            now.checked_sub(crate::timing::assist::IDLE_INTERVAL)
-                .unwrap_or(now),
-        )
-        .min(now)
-}
 fn fresh(start: Instant, captured: Instant, now: Instant, deadline: Instant) -> bool {
     captured >= start && captured <= now && now <= deadline
 }
@@ -269,7 +257,6 @@ pub(crate) struct WindowReader {
     misses: u32,
     rebuild_pending: bool,
     last_rebuild: Option<Instant>,
-    prepared: Option<Instant>,
 }
 const STOPPED: &str = "WGC 采集中断，已停止当前操作，请稍后重试";
 const REVOKED: &str = "GDI 备用设置已变化，已停止当前采集，请重试";
@@ -299,7 +286,6 @@ impl WindowReader {
             return false;
         }
         let limit = match usage {
-            Use::Tree => u32::MAX, // Independent input owner enforces TREE_NO_FRAME.
             Use::Cooking | Use::Shop | Use::Realtime => 2,
             Use::Manual | Use::Unlock | Use::Reel => 0,
         };
@@ -363,7 +349,6 @@ impl WindowReader {
                 engine.retire();
             }
             self.backend = Backend::Pending;
-            self.prepared = None;
             check()?;
         }
         if matches!(self.backend, Backend::Pending) {
@@ -386,11 +371,7 @@ impl WindowReader {
             engine.trace = diag::is_enabled().then(diag::WgcTrace::default);
             engine.received = None;
             let start = Instant::now();
-            let boundary = self
-                .prepared
-                .take()
-                .filter(|_| matches!(requested, Use::Tree))
-                .map_or_else(|| engine.fence(), |t| Ok(observation_boundary(t, start)));
+            let boundary = engine.fence();
             if let Some(t) = &mut engine.trace {
                 t.prefetch_us = boundary
                     .map(|b| start.saturating_duration_since(b).as_micros() as u64)
@@ -457,9 +438,6 @@ impl WindowReader {
                             wgc_label,
                             mapped_at.unwrap_or_else(Instant::now).duration_since(start),
                         );
-                        if matches!(requested, Use::Tree) {
-                            self.prepared = Some(Instant::now());
-                        }
                         return Ok(Some((&self.pixels, captured)));
                     }
                     Ok(None) => {
@@ -569,7 +547,7 @@ mod tests {
     fn usage_has_independent_cooldowns_for_each_worker() {
         let policy = Policy::initial(Ok(true), false);
         let t = Instant::now();
-        let mut deadlines = [None; 7];
+        let mut deadlines = [None; 6];
         let uses = [
             Use::Realtime,
             Use::Manual,
@@ -577,7 +555,6 @@ mod tests {
             Use::Unlock,
             Use::Realtime.resolve(Some("cooking")),
             Use::Realtime.resolve(Some("shop-buy")),
-            Use::Realtime.resolve(Some("tree-hud")),
         ];
         for usage in uses {
             assert_eq!(skip_wgc(policy, t, deadlines[usage as usize]), None);
@@ -597,7 +574,6 @@ mod tests {
         );
         assert_eq!(uses[4].labels().0, Feature::WgcCooking);
         assert_eq!(uses[5].labels().0, Feature::WgcShop);
-        assert_eq!(uses[6].labels().0, Feature::WgcTree);
     }
     #[test]
     fn revoked_readers_and_cooldown_cannot_survive_off_on() {
@@ -641,7 +617,6 @@ mod tests {
     fn recovery_is_bounded_and_never_retries_invalid_pixels() {
         let t = Instant::now();
         for usage in [
-            Use::Tree,
             Use::Realtime,
             Use::Cooking,
             Use::Shop,
@@ -666,10 +641,7 @@ mod tests {
             assert!(!reader.rebuild_pending);
             assert!(reader.recover(usage, Reason::Stale, t));
             assert!(std::mem::take(&mut reader.rebuild_pending));
-            assert_eq!(
-                reader.recover(usage, Reason::Timeout, t),
-                matches!(usage, Use::Tree)
-            );
+            assert!(!reader.recover(usage, Reason::Timeout, t));
             assert!(!reader.rebuild_pending);
             reader.misses = 0;
             for _ in 0..2 {
@@ -679,22 +651,10 @@ mod tests {
         }
     }
     #[test]
-    fn prefetch_never_outlives_the_sampling_interval() {
-        let now = Instant::now();
-        let tick = crate::timing::assist::IDLE_INTERVAL;
-        assert_eq!(observation_boundary(now - tick, now), now - tick);
-        assert_eq!(
-            observation_boundary(now - tick - Duration::from_nanos(1), now),
-            now - tick
-        );
-        assert_eq!(observation_boundary(now, now), now);
-        assert_eq!(observation_boundary(now + tick, now), now);
-    }
-    #[test]
     fn late_arrivals_only_get_bounded_readback_time_on_relaxed_channels() {
         let start = Instant::now();
         let ms = Duration::from_millis;
-        for usage in [Use::Realtime, Use::Reel, Use::Tree] {
+        for usage in [Use::Realtime, Use::Reel] {
             assert_eq!(
                 usage.deadline(start, Some(start + ms(119))),
                 start + ms(120)

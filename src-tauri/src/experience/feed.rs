@@ -1,7 +1,9 @@
 //! Independent HUD checks for stamina and an empty food slot, both anchored to Z.
 mod icons;
 mod readiness;
-pub(crate) use readiness::{read, Availability, Icons, Readiness};
+#[cfg(test)]
+pub(crate) use readiness::Icons;
+pub(crate) use readiness::{Availability, Readiness};
 // 17×21 masks for 1..=9 from lossless PNGs. 3 is the native 720p stamina
 // glyph. The other digits are scaled from collection counters and loot text.
 const DIGITS: &[u8; 9 * 17 * 21] = include_bytes!("stamina.bin");

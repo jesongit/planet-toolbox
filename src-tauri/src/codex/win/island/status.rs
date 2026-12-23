@@ -9,7 +9,7 @@ pub(crate) enum Task {
     Cooking,
     Visit,
     Shop,
-    Tree,
+    Backpack,
     Reel,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -93,9 +93,9 @@ impl Feed {
             let (name, source) = match task {
                 Task::Cooking => ("烹饪", 1),
                 Task::Shop => ("购买", 2),
-                Task::Visit => ("星空码拜访", 6),
-                Task::Tree => ("砍树", 3),
-                Task::Reel => ("收杆", 4),
+                Task::Visit => ("星空码拜访", 5),
+                Task::Backpack => ("一键丢东西", 5),
+                Task::Reel => ("收杆", 3),
             };
             return Status {
                 name,
@@ -112,7 +112,7 @@ impl Feed {
                 name: kind.name(),
                 summary: action.into(),
                 detail: String::new(),
-                source: Some(if matches!(kind, Assist::Unlock) { 5 } else { 6 }),
+                source: Some(if matches!(kind, Assist::Unlock) { 4 } else { 5 }),
             };
         }
         Status::default()

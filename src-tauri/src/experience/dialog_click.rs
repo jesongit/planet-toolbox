@@ -1,4 +1,4 @@
-//! Only native dialogue and skip detectors can supply a target. Coordinates are physical pixels.
+//! Only bounded native detectors can supply a target. Coordinates are physical pixels.
 use super::{input, skip, Game, Reservation, DIALOGUE, MAX_AGE, SKIP};
 use crate::diagnostics::Feature;
 use std::{mem::size_of, time::Instant};
@@ -17,18 +17,14 @@ fn inside(r: RECT, (x, y): Pos) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum Target {
     Dialogue(Pos),
+    Backpack(super::backpack::Click),
     Skip(skip::Target),
 }
 impl Target {
-    fn feature(self) -> Feature {
-        match self {
-            Self::Dialogue(_) => Feature::Dialogue,
-            Self::Skip(_) => Feature::Skip,
-        }
-    }
     fn mask(self) -> u64 {
         match self {
             Self::Dialogue(_) => DIALOGUE,
+            Self::Backpack(_) => super::BACKPACK,
             Self::Skip(_) => SKIP,
         }
     }
@@ -36,6 +32,7 @@ impl Target {
 fn mapped(r: RECT, target: Target) -> Option<Pos> {
     let (x, y) = match target {
         Target::Dialogue((x @ 632..=648, y @ 688..=711)) => (x, y),
+        Target::Backpack(click) => click.point()?,
         Target::Skip(t @ skip::Target::Button(1071..=1269, 14..=84) | t @ skip::Target::Feast) => {
             t.point()
         }
@@ -116,7 +113,7 @@ fn mouse(flag: u32, (dx, dy): Pos) -> INPUT {
     // final check cannot redirect the press. A recovery UP never moves it.
     let mut mi = MOUSEINPUT {
         dwFlags: flag,
-        dwExtraInfo: 0x584A444941,
+        dwExtraInfo: input::MOUSE_TAG,
         ..Default::default()
     };
     if flag == MOUSEEVENTF_LEFTDOWN {
@@ -142,7 +139,9 @@ pub(super) fn perform(
         Target::Dialogue(_) => {
             input::occupied() || unsafe { GetAsyncKeyState(VK_SHIFT.into()) < 0 }
         }
-        Target::Skip(_) => (1..=254).any(|key| unsafe { GetAsyncKeyState(key) < 0 }),
+        Target::Skip(_) | Target::Backpack(_) => {
+            (1..=254).any(|key| unsafe { GetAsyncKeyState(key) < 0 })
+        }
     };
     if !game.valid() || !on_game(game, point) || !on_game(game, origin) {
         return Err(input::OUTSIDE);
@@ -155,22 +154,56 @@ pub(super) fn perform(
     {
         return Err(CANCEL);
     }
+    let validate = || {
+        let moved = input::last_input();
+        game.valid()
+            && destination(point) == Some(absolute)
+            && on_game(game, point)
+            && !occupied()
+            && unchanged(point, cursor(), moved, input::last_input())
+            && ready(target.mask(), lease, captured, Instant::now())
+    };
+    let feature = match target {
+        Target::Dialogue(_) => Feature::Dialogue,
+        Target::Skip(_) => Feature::Skip,
+        Target::Backpack(_) => {
+            if origin != point && unsafe { SetCursorPos(point.0, point.1) } == 0 {
+                return Err("无法移动到目标位置");
+            }
+            // Allow a real move to settle. A retry already over the item
+            // should use the fresh closed-dialog observation immediately.
+            if origin != point {
+                let moved = input::last_input();
+                std::thread::sleep(crate::timing::backpack::HOVER);
+                if !unchanged(point, cursor(), moved, input::last_input()) {
+                    return Err(CANCEL);
+                }
+            }
+            if !validate() {
+                return Err(CANCEL);
+            }
+            return press_target(lease.0, input::send, || {
+                lease.valid()
+                    && game.valid()
+                    && cursor() == Some(point)
+                    && on_game(game, point)
+                    && ![
+                        VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN, VK_ESCAPE, VK_W, VK_D,
+                        VK_A, VK_S, VK_Z, VK_SPACE, VK_F, VK_RBUTTON, VK_MBUTTON, VK_F8, VK_F9,
+                        VK_F10, VK_F12, VK_TAB,
+                    ]
+                    .into_iter()
+                    .any(input::pressed)
+            });
+        }
+    };
     click_at(
         lease.0,
-        target.feature(),
+        feature,
         origin,
         point,
         |(x, y)| unsafe { SetCursorPos(x, y) != 0 },
-        || {
-            // SetCursorPos may change GetLastInputInfo. Recheck from the new stamp.
-            let moved = input::last_input();
-            game.valid()
-                && destination(point) == Some(absolute)
-                && on_game(game, point)
-                && !occupied()
-                && unchanged(point, cursor(), moved, input::last_input())
-                && ready(target.mask(), lease, captured, Instant::now())
-        },
+        validate,
         |flags| {
             let events = [
                 mouse(flags[0], absolute),
@@ -187,6 +220,30 @@ pub(super) fn perform(
     )
 }
 
+fn press_target(
+    state: &super::Control,
+    send: impl FnMut(&[u32]) -> u32,
+    mut valid: impl FnMut() -> bool,
+) -> Result<(), &'static str> {
+    use crate::timing::backpack::{POLL, PRESS};
+    let mut button = input::Button {
+        state,
+        down: false,
+        send,
+    };
+    button.press(true)?;
+    let start = Instant::now();
+    loop {
+        if !valid() {
+            return Err("点击中断，已停止丢东西");
+        }
+        let left = PRESS.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(POLL));
+    }
+}
 fn click_at(
     state: &super::Control,
     feature: Feature,
@@ -223,6 +280,37 @@ mod tests {
     use super::super::{Control, SeqCst};
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn backpack_presses_match_their_timing_and_release_on_interruption() {
+        for valid in [true, false] {
+            let state = Control::default();
+            let mut calls = vec![];
+            let mut checks = 0;
+            let result = press_target(
+                &state,
+                |events| {
+                    calls.push((events.to_vec(), Instant::now()));
+                    events.len() as u32
+                },
+                || {
+                    checks += 1;
+                    valid
+                },
+            );
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, [MOUSEEVENTF_LEFTDOWN]);
+            assert_eq!(calls[1].0, [MOUSEEVENTF_LEFTUP]);
+            if valid {
+                let hold = crate::timing::backpack::PRESS;
+                assert!(calls[1].1.duration_since(calls[0].1) >= hold)
+            } else {
+                assert_eq!(checks, 1);
+            }
+            assert!(!state.down.load(SeqCst));
+        }
+    }
 
     #[test]
     fn skip_requires_its_own_lease_and_bounded_native_coordinates() {
@@ -266,6 +354,10 @@ mod tests {
             bottom: 0,
         };
         assert_eq!(mapped(r, Target::Dialogue((640, 702))), Some((-1280, -36)));
+        assert_eq!(
+            mapped(r, Target::Backpack(super::super::backpack::Click::Drop)),
+            Some((-930, -490))
+        );
         let r = RECT {
             left: 105,
             top: 39,

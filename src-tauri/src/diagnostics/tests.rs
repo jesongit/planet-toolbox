@@ -11,6 +11,100 @@ fn read(path: &Path) -> Vec<Value> {
         .collect()
 }
 #[test]
+fn repeated_item_clicks_and_dialog_timeouts_retain_slot_and_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = service(temp.path());
+    assert!(s.set(true).enabled);
+    for outcome in [
+        "timeout_dialog_missing",
+        "timeout_drop_missing",
+        "cancelled",
+        "visible_rows_complete",
+    ] {
+        let run = AltF::new();
+        s.metrics
+            .record_alt_f(run, 6, "item", "retry", "dialog_absent");
+        s.metrics
+            .record_alt_f(run, 6, "item", "sent", "input_accepted");
+        s.metrics.record_alt_f(run, 6, "item", "stop", outcome);
+    }
+    assert!(!s.set(false).enabled);
+    let records = read(&temp.path().join("logs/toolbox-0.jsonl"));
+    let events = records.last().unwrap()["actions"]["backpack"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 12);
+    for group in events.chunks_exact(3) {
+        assert_eq!(group[0]["reason"], "dialog_absent");
+        assert_eq!(group[1]["event"], "sent");
+        assert!(group
+            .iter()
+            .all(|e| e["slot"] == 6 && e["run_id"] == group[0]["run_id"]));
+    }
+    assert_eq!(events[2]["reason"], "timeout_dialog_missing");
+    assert_eq!(events[5]["reason"], "timeout_drop_missing");
+    assert_eq!(events[8]["reason"], "cancelled");
+    assert_eq!(events[11]["reason"], "visible_rows_complete");
+}
+
+#[test]
+fn alt_f_records_are_opt_in_bounded_and_flushed_with_the_stop_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = service(temp.path());
+    let run = AltF::new();
+    let log = |m: &Metrics, event, reason| {
+        m.record_alt_f(run, 6, "drop_2", event, reason);
+    };
+    log(&s.metrics, "planned", "spare_confirmed");
+    assert!(s.metrics.drain()["backpack"].is_null());
+    assert!(s.set(true).enabled);
+    s.metrics
+        .record_alt_f(run, 0, "route", "selected", "backpack");
+    for stage in ["drop_1", "drop_2"] {
+        s.metrics
+            .record_alt_f(run, 6, stage, "retry", "button_still_visible");
+    }
+    log(&s.metrics, "planned", "spare_confirmed");
+    log(&s.metrics, "sent", "input_accepted");
+    log(&s.metrics, "stop", "no_space");
+    assert!(!s.set(false).enabled);
+    let records = read(&temp.path().join("logs/toolbox-0.jsonl"));
+    let end = &records.last().unwrap()["actions"];
+    let route = &end["alt_f"]["events"][0];
+    let events = end["backpack"]["events"].as_array().unwrap();
+    for (e, stage) in events.iter().zip(["drop_1", "drop_2"]) {
+        assert_eq!(e["stage"], stage);
+        assert_eq!(e["reason"], "button_still_visible");
+        assert_eq!(e["event"], "retry");
+        assert_eq!(e["slot"], 6);
+        assert_eq!(e["run_id"], route["run_id"]);
+    }
+    let bag = &events[2..];
+    assert_eq!(route["reason"], "backpack");
+    assert_eq!(bag.len(), 3);
+    assert_eq!(bag[0]["run_id"], route["run_id"]);
+    assert_eq!(bag[1]["slot"], 6);
+    assert_eq!(bag[1]["stage"], "drop_2");
+    assert_eq!(bag[1]["event"], "sent");
+    assert_eq!(bag[2]["reason"], "no_space");
+    assert!(bag[2]["elapsed_ms"].is_number());
+    assert!(bag[2]["unix_ms"].is_number());
+    log(&s.metrics, "stop", "cancelled");
+    assert!(s.metrics.drain()["backpack"].is_null());
+
+    let m = Metrics::default();
+    m.active.store(true, Release);
+    log(&m, "stop", "timeout_second_visible");
+    for _ in 0..300 {
+        log(&m, "menu", "unclear");
+    }
+    let drain = m.drain();
+    let bag = drain["backpack"]["events"].as_array().unwrap();
+    assert_eq!(bag.len(), 256);
+    assert_eq!(bag[0]["reason"], "timeout_second_visible");
+}
+
+#[test]
 fn opt_in_persistence_final_record_and_isolation() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("app");

@@ -25,7 +25,7 @@ use windows_sys::Win32::{
 const TAG: usize = 0x584A455850;
 // Keep the mouse marker intact even if a hook forwards only the low DWORD.
 // Use a positive 32-bit value so sign extension cannot change the comparison.
-const MOUSE_TAG: usize = 0x4A455850;
+pub(super) const MOUSE_TAG: usize = 0x4A455850;
 const CANCEL: &str = "";
 pub(super) const OUTSIDE: &str = "请将鼠标移到游戏窗口内";
 pub(super) const OCCUPIED: &str = "请松开鼠标或组合键";
@@ -272,7 +272,7 @@ impl ActionKey {
     }
     fn enabled(self) -> u64 {
         match self {
-            Self::Feed => super::FEEDING | super::TREE,
+            Self::Feed => super::FEEDING,
             Self::Vault => super::VAULT,
         }
     }
@@ -1293,15 +1293,15 @@ mod tests {
         }
     }
     #[test]
-    fn tree_can_feed_without_enabling_vault_or_overriding_manual_input() {
+    fn backpack_does_not_grant_feed_or_vault_input() {
         let state = Control::default();
-        state.update(|_| super::super::TREE);
+        state.update(|_| super::super::BACKPACK);
         let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
-        assert!(can_press(&lease, ActionKey::Feed, KeyState::Free));
+        assert!(!can_press(&lease, ActionKey::Feed, KeyState::Free));
         assert!(!can_press(&lease, ActionKey::Vault, KeyState::Free));
         assert!(!can_press(&lease, ActionKey::Feed, KeyState::Manual));
         assert!(!can_press(&lease, ActionKey::Feed, KeyState::Modified));
-        state.update(|v| v & !super::super::TREE);
+        state.update(|v| v & !super::super::BACKPACK);
         assert!(!can_press(&lease, ActionKey::Feed, KeyState::Free));
     }
     #[test]

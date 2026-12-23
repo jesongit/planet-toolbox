@@ -9,7 +9,7 @@ import { useExperience, features } from '../src/experience.ts'
 const off = { reel: false, catching: false, vault: false, feeding: false, unlock: false, dialogue: false, shell: false, skip: false }
 const initial = { ...off, message: '' }
 
-test('体验优化保留八个开关和砍树快捷键，旧配置也不显示喂食间隔', async () => {
+test('体验优化保留八个开关和备用背包快捷键，旧配置也不显示喂食间隔', async () => {
   const source = readFileSync(new URL('../src/components/Experience.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source, { filename: 'Experience.vue' })
   const html = await renderToString(h({
@@ -18,7 +18,10 @@ test('体验优化保留八个开关和砍树快捷键，旧配置也不显示�
   }))
   assert.equal(html.match(/role="switch"/g)?.length, 8)
   assert.doesNotMatch(html, /喂食间隔|<input\b/)
-  assert.match(html.replace(/<[^>]+>/g, ''), /自动砍树\s*Alt \+ F\s*开始\/停止/)
+  assert.doesNotMatch(html, /巡塘|自动钓鱼|砍树|斧头/)
+  assert.equal(html.match(/Alt \+ F/g)?.length, 1)
+  assert.match(html.replace(/<[^>]+>/g, ''), /一键丢东西\s*Alt \+ F\s*开始\/停止 · 备用背包/)
+  assert.match(html, /仅限右上角显示「备用」.*整组丢出.*没有空间时自动停止/)
 })
 
 test('体验优化读取前保持关闭，读取时不发送配置，切换各项仅更新对应开关', async () => {

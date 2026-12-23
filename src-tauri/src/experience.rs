@@ -1,13 +1,14 @@
 //! Foreground-only game assists. The read-only unlock worker is independent of input. A hold never
 //! waits for another frame, and only its owner can release the button.
+mod backpack;
+mod backpack_shortcut;
 mod dialog_click;
 mod dialogue;
 mod feed;
 mod input;
 mod reel;
 mod skip;
-mod tree;
-pub(crate) use tree::{start_tree, stop_tree};
+pub(crate) use backpack_shortcut::{start_backpack, stop_backpack};
 pub(crate) mod unlock;
 mod vision;
 
@@ -50,12 +51,12 @@ const CLOSED: u64 = 32;
 const BUSY: u64 = 64;
 const FAULT: u64 = 128;
 const UNAVAILABLE: u64 = 256;
-const TREE: u64 = SKIP << 1;
-const REEL_ACTIVE: u64 = TREE << 1;
+const BACKPACK: u64 = SKIP << 1;
+const REEL_ACTIVE: u64 = BACKPACK << 1;
 const EPOCH: u64 = REEL_ACTIVE << 1;
 use crate::timing::assist::{ABSENCE, CONFIRM_WAIT, FEED_HOLD_MS, IDLE_INTERVAL, MAX_AGE};
 const _: () = assert!(
-    (ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | TREE | REEL_ACTIVE) == EPOCH - 1
+    (ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | BACKPACK | REEL_ACTIVE) == EPOCH - 1
 );
 const EMPTY: &str = "食物不足，补充后将自动喂食";
 const RELEASE_ERROR: &str = "鼠标释放失败，体验优化已停用，请手动点击并松开左键";
@@ -87,8 +88,7 @@ pub struct Control {
     // Preserve older settings on save without using them to pace input.
     legacy_feed_interval: OnceLock<Option<u64>>,
     gate: AtomicU64,
-    tree_target: Mutex<Option<(usize, u32)>>,
-    tree_key: AtomicU64,
+    backpack_target: Mutex<Option<((usize, u32), diag::AltF)>>,
     // Serialize the cooking handoff and input. Only holds and targeted clicks
     // also set BUSY in the scanner's gate; short presses do not break its frames.
     reserved: AtomicBool,
@@ -145,7 +145,7 @@ impl Control {
             .then_some(token)
     }
     fn pause(&self) -> bool {
-        if self.gate.load(SeqCst) & TREE != 0 {
+        if self.gate.load(SeqCst) & BACKPACK != 0 {
             return false;
         }
         // Do not arm cooking over another owner. Only a reel may keep its
@@ -154,7 +154,7 @@ impl Control {
             self.update_unless(REEL_ACTIVE, |v| v);
             return false;
         }
-        let blocked = BUSY | CLOSED | COOKING | TREE;
+        let blocked = BUSY | CLOSED | COOKING | BACKPACK;
         let prior = self.update(|v| if v & blocked == 0 { v | COOKING } else { v });
         self.reserved.store(false, SeqCst);
         prior & blocked == 0
@@ -172,9 +172,7 @@ impl Control {
         }
     }
     fn release_error(&self) -> &'static str {
-        if self.tree_key.load(SeqCst) != 0 {
-            "砍树按键释放失败，请手动按下并松开 W、F、D"
-        } else if self.space_down.load(SeqCst) {
+        if self.space_down.load(SeqCst) {
             "空格键释放失败，自动操作已停用，请手动按下并松开空格键"
         } else if self.z_down.load(SeqCst) {
             "Z 键释放失败，自动操作已停用，请手动按下并松开 Z 键"
@@ -223,7 +221,7 @@ impl Control {
         self.reserve_action(token, true)
     }
     fn reserve_reel(&self, token: u64) -> Option<Reservation<'_>> {
-        if token & (REEL | TREE) != REEL {
+        if token & (REEL | BACKPACK) != REEL {
             return None;
         }
         self.reserve_with(token, BUSY | REEL_ACTIVE)
@@ -233,7 +231,7 @@ impl Control {
     }
     fn reserve_with(&self, token: u64, flags: u64) -> Option<Reservation<'_>> {
         if token & (CLOSED | COOKING | BUSY) != 0
-            || token & (ACTIONS | TREE) == 0
+            || token & (ACTIONS | BACKPACK) == 0
             || self.reserved.swap(true, SeqCst)
         {
             return None;
@@ -324,7 +322,7 @@ impl Control {
         .fold(0, |mask, (on, bit)| if on { mask | bit } else { mask });
         self.update(|v| {
             if v & (CLOSED | UNAVAILABLE | FAULT) == 0 {
-                (v & !(ENABLED | TREE)) | selected
+                (v & !(ENABLED | BACKPACK)) | selected
             } else {
                 v & !ENABLED
             }
@@ -392,7 +390,6 @@ pub fn shutdown(app: &AppHandle) {
         while state.reserved.load(SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1))
         }
-        tree::emergency_up(&state);
         if state.down.load(SeqCst) {
             input::emergency_up();
         }
@@ -439,9 +436,8 @@ impl Game {
         }
     }
     fn invalid_reason(&self) -> Reason {
-        if diag::is_enabled()
-            && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
-                != self.hwnd
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+            != self.hwnd
         {
             Reason::Focus
         } else {
@@ -1261,9 +1257,9 @@ fn run(state: &Control, app: &AppHandle) {
         if token & CLOSED != 0 {
             return;
         }
-        if token & TREE != 0 {
+        if token & BACKPACK != 0 {
             edges.interrupt();
-            tree::run(state, token, &mut edges.feeding, app);
+            backpack_shortcut::run(state, token, app);
             continue;
         }
         if token & FEEDING == 0 {
