@@ -1,5 +1,8 @@
 //! Release metadata and executable verification. No path or URL comes from IPC.
 mod install;
+use crate::diagnostics::Distribution;
+#[cfg(not(feature = "update-test"))]
+use crate::distributor::{http, Plan};
 pub use install::startup;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -18,9 +21,6 @@ use tauri::{AppHandle, Emitter};
 
 #[cfg(feature = "update-test")]
 use std::{fs::File, io::Read};
-#[cfg(any(test, not(feature = "update-test")))]
-const LATEST: &str =
-    "https://github.com/jesongit/planet-toolbox/releases/latest/download/update.json";
 const RELEASES: &str = "https://github.com/jesongit/planet-toolbox/releases/download/";
 const MANIFEST_LIMIT: usize = 64 * 1024;
 const ASSET_LIMIT: u64 = 256 * 1024 * 1024;
@@ -121,59 +121,13 @@ fn newer(version: &Version, current: &str) -> Result<bool> {
     Ok(version.cmp_precedence(&old).is_gt())
 }
 
-pub(super) fn client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(6))
-        .read_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .user_agent("planet-toolbox-updater")
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let host = attempt.url().host_str().unwrap_or_default();
-            if attempt.previous().len() < 5
-                && attempt.url().scheme() == "https"
-                && (host == "github.com" || host.ends_with(".githubusercontent.com"))
-            {
-                attempt.follow()
-            } else {
-                attempt.error("无效的更新重定向")
-            }
-        }))
-        .build()
-        .map_err(|_| "无法初始化更新连接".into())
-}
-
 #[cfg(feature = "update-test")]
 fn fixture(name: &str) -> Result<File> {
     let base = std::env::var_os("PLANET_UPDATE_TEST_DIR").ok_or("未配置测试清单目录")?;
     File::open(Path::new(&base).join(name)).map_err(|e| format!("测试文件读取失败 {e}"))
 }
 
-// 仅传输失败时换线路。校验、文件写入等错误直接返回，不因重试而跳过。
-pub(super) async fn via_sources<T, F: std::future::Future<Output = Result<Option<T>>>>(
-    url: &str,
-    mut attempt: impl FnMut(String) -> F,
-) -> Result<T> {
-    if let Some(value) = attempt(url.to_owned()).await? {
-        return Ok(value);
-    }
-    attempt(format!("https://gh.pid.im/{url}"))
-        .await?
-        .ok_or_else(|| "更新连接失败".into())
-}
-
-#[cfg(not(feature = "update-test"))]
-async fn response(client: &reqwest::Client, url: &str, timeout: u64) -> Option<reqwest::Response> {
-    let response = client
-        .get(url)
-        .timeout(Duration::from_secs(timeout))
-        .send()
-        .await
-        .ok()?;
-    (response.status() == reqwest::StatusCode::OK).then_some(response)
-}
-
-async fn manifest(_client: &reqwest::Client) -> Result<(Vec<u8>, Release)> {
+async fn manifest(log: Distribution) -> Result<(Vec<u8>, Release, Vec<String>)> {
     #[cfg(feature = "update-test")]
     let raw = {
         let mut raw = Vec::new();
@@ -184,25 +138,33 @@ async fn manifest(_client: &reqwest::Client) -> Result<(Vec<u8>, Release)> {
         raw
     };
     #[cfg(not(feature = "update-test"))]
-    let raw = via_sources(LATEST, |url| async move {
-        let Some(mut response) = response(_client, &url, 10).await else {
-            return Ok(None);
-        };
-        let mut raw = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if raw.len() + chunk.len() <= MANIFEST_LIMIT => {
-                    raw.extend_from_slice(&chunk)
-                }
-                Ok(Some(_)) => return Err("更新清单过大".into()),
-                Ok(None) => return Ok(Some(raw)),
-                Err(_) => return Ok(None),
-            }
-        }
-    })
-    .await?;
+    let plan = Plan::latest(&crate::planet_data::root()?, "toolbox", log).await?;
+    #[cfg(not(feature = "update-test"))]
+    let raw = plan
+        .metadata("update.json", MANIFEST_LIMIT as u64, log)
+        .await?;
     let release = verify(&raw, KEY)?;
-    Ok((raw, release))
+    log.log(
+        "verified",
+        "update_signature",
+        "executable_bytes",
+        release.size,
+    );
+    #[cfg(not(feature = "update-test"))]
+    let sources = executable_sources(&plan, &release)?;
+    #[cfg(feature = "update-test")]
+    let sources = vec![release.url.clone()];
+    Ok((raw, release, sources))
+}
+
+#[cfg(not(feature = "update-test"))]
+fn executable_sources(plan: &Plan, release: &Release) -> Result<Vec<String>> {
+    if plan.version() != format!("v{}", release.version)
+        || release.url != format!("{RELEASES}{}/toolbox.exe", plan.version())
+    {
+        return Err("程序版本与分发清单不匹配".into());
+    }
+    plan.checked_sources("toolbox.exe", plan.version(), release.size, &release.sha256)
 }
 
 fn progress(app: &AppHandle, phase: &'static str, downloaded: u64, total: u64) {
@@ -217,50 +179,67 @@ fn progress(app: &AppHandle, phase: &'static str, downloaded: u64, total: u64) {
 }
 
 async fn download(
-    _client: &reqwest::Client,
+    urls: Vec<String>,
+    log: Distribution,
     app: &AppHandle,
     release: &Release,
     to: &Path,
 ) -> Result<()> {
-    #[cfg(feature = "update-test")]
-    let file = download_once(_client, app, release, &release.url, to)
-        .await?
-        .ok_or("测试更新读取失败")?;
-    #[cfg(not(feature = "update-test"))]
-    let file = via_sources(&release.url, |url| async move {
-        download_once(_client, app, release, &url, to).await
-    })
-    .await?;
-    file.as_file()
-        .sync_all()
-        .map_err(|e| format!("更新文件写入失败 {e}"))?;
-    file.persist_noclobber(to)
-        .map_err(|e| format!("无法保存更新文件 {e}"))?;
-    Ok(())
+    let mut last = "无可用更新来源".to_owned();
+    for (index, url) in urls.into_iter().enumerate() {
+        match download_once(app, release, &url, to).await {
+            Ok(file) => {
+                file.as_file()
+                    .sync_all()
+                    .map_err(|e| format!("更新文件写入失败 {e}"))?;
+                file.persist_noclobber(to)
+                    .map_err(|e| format!("无法保存更新文件 {e}"))?;
+                log.log("verified", "executable", "sha256", release.size);
+                return Ok(());
+            }
+            Err(DownloadError::Local(e)) => return Err(e),
+            Err(DownloadError::Source(e)) => {
+                log.log(
+                    "retry",
+                    "executable",
+                    Distribution::reason(&e),
+                    index as u64,
+                );
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+enum DownloadError {
+    Local(String),
+    Source(String),
 }
 
 async fn download_once(
-    _client: &reqwest::Client,
     app: &AppHandle,
     release: &Release,
     _url: &str,
     to: &Path,
-) -> Result<Option<tempfile::NamedTempFile>> {
+) -> std::result::Result<tempfile::NamedTempFile, DownloadError> {
+    use DownloadError::{Local, Source};
     // 每个线路独立写入，失败时丢弃残缺文件，仅提交完整且校验成功的内容。
-    let mut file = tempfile::NamedTempFile::new_in(to.parent().ok_or("无效的下载目录")?)
-        .map_err(|e| format!("无法创建临时文件 {e}"))?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(to.parent().ok_or_else(|| Local("无效的下载目录".into()))?)
+            .map_err(|e| Local(format!("无法创建临时文件 {e}")))?;
     let mut count = 0u64;
     let mut hash = Sha256::new();
     let mut last = Instant::now();
     let total = release.size;
     progress(app, "downloading", 0, total);
-    let mut consume = |bytes: &[u8]| -> Result<()> {
+    let mut consume = |bytes: &[u8]| -> std::result::Result<(), DownloadError> {
         count += bytes.len() as u64;
         if count > total {
-            return Err("下载文件超过签名清单标注的大小".into());
+            return Err(Source("下载文件超过签名清单标注的大小".into()));
         }
         file.write_all(bytes)
-            .map_err(|e| format!("更新写入失败 {e}"))?;
+            .map_err(|e| Local(format!("更新写入失败 {e}")))?;
         hash.update(bytes);
         if last.elapsed() >= Duration::from_millis(120) || count == total {
             progress(app, "downloading", count, total);
@@ -270,10 +249,13 @@ async fn download_once(
     };
     #[cfg(feature = "update-test")]
     {
-        let mut source = fixture(release.url.rsplit('/').next().unwrap_or_default())?;
+        let mut source =
+            fixture(release.url.rsplit('/').next().unwrap_or_default()).map_err(Local)?;
         let mut buf = vec![0; 65536];
         loop {
-            let n = source.read(&mut buf).map_err(|_| "无法读取测试更新")?;
+            let n = source
+                .read(&mut buf)
+                .map_err(|_| Local("无法读取测试更新".into()))?;
             if n == 0 {
                 break;
             }
@@ -282,20 +264,19 @@ async fn download_once(
     }
     #[cfg(not(feature = "update-test"))]
     {
-        let Some(mut response) = response(_client, _url, 300).await else {
-            return Ok(None);
-        };
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => consume(&chunk)?,
-                Ok(None) => break,
-                Err(_) => return Ok(None),
-            }
+        let mut response = http::response(_url, 300).await.map_err(Source)?;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(http::network)
+            .map_err(Source)?
+        {
+            consume(&chunk)?;
         }
     }
     progress(app, "verifying", count, total);
-    check_hash(release, count, hash)?;
-    Ok(Some(file))
+    check_hash(release, count, hash).map_err(Source)?;
+    Ok(file)
 }
 
 fn check_hash(release: &Release, size: u64, hash: Sha256) -> Result<()> {
@@ -308,7 +289,10 @@ fn check_hash(release: &Release, size: u64, hash: Sha256) -> Result<()> {
 
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> Result<Status> {
-    let (_, r) = manifest(&client()?).await?;
+    let log = Distribution::new("toolbox_check");
+    let result = manifest(log).await;
+    log.finish(&result, "check");
+    let (_, r, _) = result?;
     let current = app.package_info().version.to_string();
     Ok(Status {
         available: newer(&r.version, &current)?,
@@ -319,9 +303,8 @@ pub async fn check_update(app: AppHandle) -> Result<Status> {
     })
 }
 
-async fn prepare(app: &AppHandle, requested: &str) -> Result<()> {
-    let client = client()?;
-    let (raw, r) = manifest(&client).await?;
+async fn prepare(app: &AppHandle, requested: &str, log: Distribution) -> Result<()> {
+    let (raw, r, sources) = manifest(log).await?;
     if !newer(&r.version, &app.package_info().version.to_string())?
         || r.version.to_string() != requested
     {
@@ -332,24 +315,28 @@ async fn prepare(app: &AppHandle, requested: &str) -> Result<()> {
         .tempdir()
         .map_err(|e| e.to_string())?;
     fs::write(stage.path().join("update.json"), raw).map_err(|e| e.to_string())?;
-    download(&client, app, &r, &stage.path().join("download.bin")).await?;
+    download(sources, log, app, &r, &stage.path().join("download.bin")).await?;
     progress(app, "preparing", r.size, r.size);
     tauri::async_runtime::spawn_blocking(move || install::handoff(stage))
         .await
         .map_err(|e| e.to_string())??;
     progress(app, "restarting", r.size, r.size);
+    log.log("complete", "handoff", "worker_started", r.size);
     app.exit(0);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle, version: String) -> Result<()> {
+    let log = Distribution::new("toolbox_install");
     if INSTALLING.swap(true, Ordering::AcqRel) {
+        log.log("stop", "install", "busy", 0);
         return Err("正在安装更新".into());
     }
     let _maintenance = MAINTENANCE.lock().await;
-    let result = prepare(&app, &version).await;
+    let result = prepare(&app, &version, log).await;
     if result.is_err() {
+        log.finish(&result, "install");
         INSTALLING.store(false, Ordering::Release);
     }
     result

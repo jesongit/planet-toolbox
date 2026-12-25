@@ -25,7 +25,7 @@ pub(super) fn pin_root(dir: &Path) -> Result<fs::File> {
     Ok(handle)
 }
 
-fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
+pub(crate) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -48,7 +48,7 @@ fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("资料缓存路径无效")?)
         .map_err(|_| "无法创建资料暂存文件")?;
     file.write_all(bytes)
@@ -132,7 +132,8 @@ impl Stamp {
         suffix: &str,
         asset: &Asset,
         report: Reporter<'_>,
-        first_load: bool,
+        plan: Option<&Plan>,
+        log: Distribution,
     ) -> Result<Vec<u8>> {
         let path = self.path(dir, suffix);
         if let Ok(bytes) = read(&path, asset.size) {
@@ -142,15 +143,7 @@ impl Stamp {
                 return Ok(bytes);
             }
         }
-        let bytes = fetch_with_progress(
-            &asset.tag,
-            &asset.name,
-            asset.size,
-            &asset.sha256,
-            report,
-            first_load,
-        )
-        .await?;
+        let bytes = fetch_asset(plan.ok_or("缺少已验签的分发清单")?, asset, report, log).await?;
         replace(&path, &bytes)?;
         Ok(bytes)
     }
@@ -240,6 +233,30 @@ impl Session {
         }
         Ok(None)
     }
+    pub(super) async fn plan(
+        &self,
+        dir: &Path,
+        refresh: bool,
+        log: Distribution,
+    ) -> Result<Arc<Plan>> {
+        let mut slot = self.distribution.lock().await;
+        if let Some((at, result)) = &*slot {
+            let ttl = if refresh {
+                10
+            } else if result.is_ok() {
+                300
+            } else {
+                30
+            };
+            if (!refresh || result.is_ok()) && at.elapsed() < Duration::from_secs(ttl) {
+                return result.clone();
+            }
+        }
+        let result = Plan::latest(dir, "data", log).await;
+        *slot = Some((Instant::now(), result.clone()));
+        result
+    }
+
     pub(super) async fn refresh(
         &self,
         dir: &Path,
@@ -247,21 +264,33 @@ impl Session {
         report: Reporter<'_>,
         known_sequence: Option<u64>,
     ) -> Result<Snapshot> {
-        phase(report, "checking", 0);
-        let raw = download(
-            &format!("{RELEASES}/latest/download/planet-data.json"),
-            ENVELOPE_LIMIT,
-            None,
-            known_sequence.is_none(),
-        )
-        .await?;
-        let raw = if State::load(dir)?.current.is_none() {
-            initial_version(raw, key, known_sequence.is_none()).await?
-        } else {
-            raw
-        };
-        self.stage(dir, &raw, key, report, known_sequence).await
+        let log = Distribution::new("data_refresh");
+        let result = async {
+            phase(report, "checking", 0);
+            let plan = self.plan(dir, true, log).await?;
+            let raw = plan
+                .metadata("planet-data.json", ENVELOPE_LIMIT, log)
+                .await?;
+            let header: Header =
+                serde_json::from_slice(&authenticate(&raw, key)?).map_err(|_| "资料版本头无效")?;
+            if tag_number(plan.version()) != Some(header.sequence) {
+                return Err("资料版本与分发清单不匹配".into());
+            }
+            log.log("verified", "data_signature", "sequence", header.sequence);
+            let (plan, raw) = if State::load(dir)?.current.is_none() {
+                initial_version(dir, plan, raw, header, key, log).await?
+            } else {
+                (plan, raw)
+            };
+            self.stage_from(dir, &raw, key, report, known_sequence, Some(&plan), log)
+                .await
+        }
+        .await;
+        log.finish(&result, "stage");
+        result
     }
+
+    #[cfg(test)]
     pub(super) async fn stage(
         &self,
         dir: &Path,
@@ -269,6 +298,32 @@ impl Session {
         key: &str,
         report: Reporter<'_>,
         known_sequence: Option<u64>,
+    ) -> Result<Snapshot> {
+        let slot = self.distribution.lock().await;
+        let plan = slot
+            .as_ref()
+            .and_then(|(_, r)| r.as_ref().ok())
+            .map(Arc::as_ref);
+        self.stage_from(
+            dir,
+            raw,
+            key,
+            report,
+            known_sequence,
+            plan,
+            Distribution::new("test"),
+        )
+        .await
+    }
+    async fn stage_from(
+        &self,
+        dir: &Path,
+        raw: &[u8],
+        key: &str,
+        report: Reporter<'_>,
+        known_sequence: Option<u64>,
+        plan: Option<&Plan>,
+        log: Distribution,
     ) -> Result<Snapshot> {
         let (stamp, release) = verify(raw, key)?;
         let state = State::load(dir)?;
@@ -291,12 +346,12 @@ impl Session {
             });
         }
         phase(report, "indexing", 0);
-        let first_load = known_sequence.is_none();
         let index = stamp
-            .asset(dir, "index", &release.packages, None, first_load)
+            .asset(dir, "index", &release.packages, None, plan, log)
             .await?;
         let (packages, asset) = data_asset(&release, &index)?;
-        let bytes = stamp.asset(dir, "zip", &asset, report, first_load).await?;
+        log.log("verified", "data_index", "zip_bytes", asset.size);
+        let bytes = stamp.asset(dir, "zip", &asset, report, plan, log).await?;
         let data = tauri::async_runtime::spawn_blocking(move || archive::decode(&bytes, &release))
             .await
             .map_err(|_| "无法解析资料压缩包")??;

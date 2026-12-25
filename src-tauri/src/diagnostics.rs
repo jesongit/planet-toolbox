@@ -318,6 +318,7 @@ impl Default for Metrics {
             reel_events: Mutex::default(),
             alt_events: Mutex::default(),
             visit_events: Mutex::default(),
+            distribution: Mutex::default(),
             gather_events: Mutex::default(),
             ingredient_events: Mutex::default(),
             feed_presses: Mutex::default(),
@@ -333,6 +334,7 @@ struct Metrics {
     reel_events: Mutex<Vec<Value>>,
     alt_events: Mutex<Vec<AltEvent>>,
     visit_events: Mutex<Vec<Value>>,
+    distribution: Mutex<Vec<Value>>,
     gather_events: Mutex<Vec<Value>>,
     ingredient_events: Mutex<Vec<Value>>,
     feed_presses: Mutex<Vec<FeedPress>>,
@@ -496,6 +498,11 @@ impl Metrics {
             std::mem::take(&mut *self.gather_events.lock().unwrap_or_else(|e| e.into_inner()));
         if !gather.is_empty() {
             out["gather"]["events"] = Value::Array(gather);
+        }
+        let distribution =
+            std::mem::take(&mut *self.distribution.lock().unwrap_or_else(|e| e.into_inner()));
+        if !distribution.is_empty() {
+            out["distribution"]["events"] = Value::Array(distribution);
         }
         let ingredients = std::mem::take(&mut *self.ingredient_events.lock().unwrap());
         if !ingredients.is_empty() {
@@ -783,4 +790,76 @@ pub(crate) fn diagnostics_open() -> Result<(), &'static str> {
         .and_then(|s| s.lock().unwrap().root.clone())
         .ok_or(MISSING)?;
     storage::open(&root).map_err(|_| "无法打开本地日志目录")
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Distribution {
+    id: u64,
+    operation: &'static str,
+    start: Instant,
+}
+impl Distribution {
+    pub(crate) fn new(operation: &'static str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let run = Self {
+            id: NEXT.fetch_add(1, Relaxed),
+            operation,
+            start: Instant::now(),
+        };
+        run.log("start", "request", "started", 0);
+        run
+    }
+    pub(crate) fn log(
+        self,
+        event: &'static str,
+        stage: &'static str,
+        reason: &'static str,
+        value: u64,
+    ) {
+        self.record(metrics(), event, stage, reason, value);
+    }
+    fn record(
+        self,
+        m: &Metrics,
+        event: &'static str,
+        stage: &'static str,
+        reason: &'static str,
+        value: u64,
+    ) {
+        if m.active.load(Acquire) {
+            let row = json!({
+                "run_id": self.id, "operation": self.operation,
+                "event": event, "stage": stage, "reason": reason,
+                "value": value, "elapsed_ms": self.start.elapsed().as_millis()
+            });
+            m.record_step(&m.distribution, event, row);
+        }
+    }
+    pub(crate) fn finish<T>(self, result: &Result<T, String>, stage: &'static str) {
+        match result {
+            Ok(_) => self.log("complete", stage, "ok", 0),
+            Err(e) => self.log("stop", stage, Self::reason(e), 0),
+        }
+    }
+    pub(crate) fn reason(e: &str) -> &'static str {
+        match e {
+            "分发请求超时" => "timeout",
+            "分发节点限流" => "rate_limit",
+            "分发节点文件不可用" => "not_found",
+            "分发连接失败" | "分发节点响应异常" => "network",
+            "正在安装更新" => "busy",
+            _ if e.contains("签名") => "signature",
+            _ if e.contains("摘要")
+                || e.contains("SHA-256")
+                || e.contains("大小")
+                || e.contains("过大") =>
+            {
+                "integrity"
+            }
+            _ if e.contains("修订") => "revision",
+            _ if e.contains("版本") || e.contains("旧版") || e.contains("结构") => "version",
+            _ if e.contains("缓存") || e.contains("写入") => "storage",
+            _ => "unavailable",
+        }
+    }
 }

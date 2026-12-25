@@ -19,8 +19,14 @@ if (sign) {
 }
 pnpm('tauri', 'build', '--no-bundle', '--', '--locked')
 const image = readFileSync(exe)
-const productionKey = readFileSync('src-tauri/update.pub', 'ascii').trim()
-if (!image.includes(productionKey) || image.includes('PLANET_UPDATE_TEST_DIR') || !image.includes('<requestedExecutionLevel level="requireAdministrator" uiAccess="false"') || !image.includes('https://github.com/jesongit/planet-toolbox/releases/latest/download/update.json')) throw Error('请核查正式签名公钥、更新来源和运行权限')
+const keys = ['update', 'planet-data', 'distributor'].map(name =>
+  readFileSync(`src-tauri/${name}.pub`, 'ascii').trim())
+if (keys.some(key => !key || !image.includes(key)) ||
+    image.includes('PLANET_UPDATE_TEST_DIR') ||
+    !image.includes('<requestedExecutionLevel level="requireAdministrator" uiAccess="false"') ||
+    !image.includes('https://cdn.pid.im')) {
+  throw Error('请核查正式签名公钥、更新来源和运行权限')
+}
 const bytes = statSync(exe).size
 console.log(`v${v} · ${(bytes / 1048576).toFixed(2)} MiB`)
 if (bytes > 20 * 1048576) throw Error('超过 20 MiB，请核对资源及编译参数')

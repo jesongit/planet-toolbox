@@ -121,15 +121,29 @@ fn simultaneous_read_and_write_only_see_verified_data() {
 }
 
 #[test]
-#[ignore = "uses the public GitHub data-5 HD shard referenced by data-6"]
+#[ignore = "需要访问正式分发节点的高清分片"]
 fn signed_release_hd_shard_round_trip() {
-    let bytes = tauri::async_runtime::block_on(planet_data::fetch_asset(
-        "data-5",
-        "images-hd-0.zip",
-        3_309_156,
-        "81222eff0eaebe143d6f165c029f32e7e62642fd0e633c948029a498dcd388b3",
-    ))
-    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = tauri::async_runtime::block_on(async {
+        let log = crate::diagnostics::Distribution::new("test");
+        let plan = crate::distributor::Plan::latest(temp.path(), "data", log)
+            .await
+            .unwrap();
+        let single = "5ef24de7c9e1643bfed8571a86b1abc84568826e8691c4f4f0e6ce3ec9787fcd";
+        let data = plan
+            .image(&format!("0/{single}.webp"), single, cache::MAX as u64, log)
+            .await
+            .unwrap();
+        assert!(cache::valid_webp(single, &data));
+        let name = "images-hd-0.zip";
+        let hash = "81222eff0eaebe143d6f165c029f32e7e62642fd0e633c948029a498dcd388b3";
+        let urls = plan
+            .checked_sources(name, "data-5", 3_309_156, hash)
+            .unwrap();
+        crate::distributor::download(urls, 3_309_156, hash, log, || |_| {})
+            .await
+            .unwrap()
+    });
     let image = Arc::new(Image::new(
         '0',
         "5ef24de7c9e1643bfed8571a86b1abc84568826e8691c4f4f0e6ce3ec9787fcd",

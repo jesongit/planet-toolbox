@@ -538,3 +538,43 @@ fn visit_log_preserves_panel_entry_and_outcomes_without_clipboard_data() {
     assert_eq!(rows[8]["reason"], "timeout_visit_button");
     assert_eq!(rows[8]["step"], 5);
 }
+
+#[test]
+fn distribution_log_is_opt_in_bounded_and_retains_failure_reasons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut service = service(tmp.path());
+    let run = Distribution::new("data_refresh");
+    let record = |m: &Metrics, event, reason| run.record(m, event, "manifest", reason, 7);
+    record(&service.metrics, "stop", "disabled");
+    assert_eq!(service.metrics.drain(), json!({}));
+    assert!(service.set(true).enabled);
+    record(
+        &service.metrics,
+        "stop",
+        Distribution::reason("分发请求超时"),
+    );
+    for _ in 0..160 {
+        record(&service.metrics, "retry", "not_ready");
+    }
+    record(
+        &service.metrics,
+        "stop",
+        Distribution::reason("分发签名验证失败"),
+    );
+    record(&service.metrics, "complete", "ok");
+    assert!(!service.set(false).enabled);
+    let lines = read(&tmp.path().join("logs/toolbox-0.jsonl"));
+    let entries = lines.last().unwrap()["actions"]["distribution"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 128);
+    assert_eq!(entries[0]["reason"], "timeout");
+    assert_eq!(entries[126]["reason"], "signature");
+    assert_eq!(entries[127]["event"], "complete");
+    assert!(entries.iter().all(|e| e["run_id"] == run.id
+        && e["operation"] == "data_refresh"
+        && e["stage"] == "manifest"
+        && e.as_object().unwrap().len() == 8));
+    record(&service.metrics, "stop", "disabled");
+    assert_eq!(service.metrics.drain(), json!({}));
+}

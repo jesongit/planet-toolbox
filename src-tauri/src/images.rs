@@ -4,7 +4,7 @@ mod prune;
 #[cfg(test)]
 mod tests;
 
-use crate::planet_data;
+use crate::{diagnostics::Distribution, planet_data};
 use cache::{Cache, Image};
 use serde::Deserialize;
 use serde_json::Value;
@@ -45,7 +45,7 @@ struct Group {
 struct Snapshot {
     sequence: u64,
     cache: Arc<Cache>,
-    client: reqwest::Client,
+    plan: planet_data::ImagePlan,
     mirror_failure: RwLock<Option<Instant>>,
     images: HashMap<String, Arc<Image>>,
     groups: HashMap<char, Group>,
@@ -97,19 +97,12 @@ impl Snapshot {
             images.insert(id, entry.clone());
         }
         let cache = Arc::new(Cache::open(&planet_data::root()?).map_err(|_| "无法打开图片缓存")?);
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("planet-toolbox/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .connect_timeout(Duration::from_secs(4))
-            .build()
-            .map_err(|_| "无法初始化图片下载")?;
         Ok(Arc::new(Self {
             sequence,
             cache,
-            client,
             images,
             groups,
+            plan: Default::default(),
             mirror_failure: RwLock::new(None),
             retrying: AtomicBool::new(false),
             filling: AtomicBool::new(false),
@@ -143,21 +136,23 @@ impl Snapshot {
             return None;
         }
         *failed = Some(Instant::now());
-        let url = format!("https://xdata.pid.im/images/hd/{}", image.path());
-        let mut response = match self.client.get(url).send().await {
-            Ok(r) if r.status() == reqwest::StatusCode::OK => r,
-            _ => {
+        let log = Distribution::new("image");
+        let result = async {
+            self.plan
+                .get(self.sequence, log)
+                .await?
+                .image(&image.path(), &image.hash, cache::MAX as u64, log)
+                .await
+        }
+        .await;
+        log.finish(&result, "image_download");
+        let data = match result {
+            Ok(bytes) => bytes,
+            Err(_) => {
                 *self.mirror_failure.write().ok()? = Some(Instant::now());
                 return None;
             }
         };
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if data.len() + chunk.len() > cache::MAX {
-                return None;
-            }
-            data.extend_from_slice(&chunk);
-        }
         if !image.valid(&data) {
             return None;
         }
@@ -193,7 +188,13 @@ impl Snapshot {
         if pack.name != name {
             return None;
         }
-        let data = planet_data::fetch_asset(&pack.tag, &name, pack.size, &pack.sha256).await;
+        let log = Distribution::new("image_pack");
+        let data = async {
+            let plan = self.plan.get(seq, log).await?;
+            planet_data::image_pack(&plan, &pack.tag, &name, pack.size, &pack.sha256, log).await
+        }
+        .await;
+        log.finish(&data, "pack_download");
         *last = Some(Instant::now());
         let data = data.ok()?;
         let (cache, images) = (self.cache.clone(), group.images.clone());
@@ -210,7 +211,7 @@ impl Snapshot {
 
     async fn fill_group(self: &Arc<Self>, key: char, group: &Group) -> bool {
         let missing = group.images.iter().filter(|i| !i.ready()).count();
-        // Small deltas avoid a multi-MiB pack. Fall back to the mirror if GitHub is down.
+        // Small deltas avoid a multi-MiB pack. Try individual files if the pack is unavailable.
         if missing == 0 || (missing > 8 && self.pack(key).await.is_some()) {
             return true;
         }

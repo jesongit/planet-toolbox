@@ -101,62 +101,11 @@ fn cached_zip_reports_index_stage_then_verification_without_download() {
 }
 
 #[test]
-fn first_load_only_retries_direct_after_short_timeout_and_failed_proxy() {
-    use Attempt::*;
-    let run = |first_load, outcomes: Vec<Result<Attempt>>| {
-        let mut calls = Vec::new();
-        let mut outcomes = outcomes.into_iter();
-        let result =
-            tauri::async_runtime::block_on(via_data_sources(RELEASES, first_load, |url, short| {
-                calls.push((url, short));
-                std::future::ready(outcomes.next().expect("unexpected retry"))
-            }));
-        assert!(outcomes.next().is_none());
-        (calls, result)
-    };
-    let direct = (RELEASES.to_owned(), false);
-    let short = (RELEASES.to_owned(), true);
-    let proxy = (format!("https://gh.pid.im/{RELEASES}"), false);
-    let (calls, result) = run(
-        true,
-        vec![
-            Ok(HeaderTimeout),
-            Ok(TransportFailure),
-            Ok(Received(vec![1])),
-        ],
-    );
-    assert_eq!(calls, [short.clone(), proxy.clone(), direct.clone()]);
-    assert_eq!(result.unwrap(), [1]);
-    let (calls, result) = run(false, vec![Ok(TransportFailure), Ok(TransportFailure)]);
-    assert_eq!(calls, [direct, proxy.clone()]);
-    assert!(result.is_err());
-    let (calls, result) = run(true, vec![Ok(TransportFailure), Ok(TransportFailure)]);
-    assert_eq!(calls, [short.clone(), proxy.clone()]);
-    assert!(result.is_err());
-    let (calls, result) = run(
-        true,
-        vec![Ok(HeaderTimeout), Err("资料下载超出大小限制".into())],
-    );
-    assert_eq!(calls, [short.clone(), proxy.clone()]);
-    assert_eq!(result.unwrap_err(), "资料下载超出大小限制");
-    // 收到完整响应后才做签名、格式与摘要校验，校验失败不触发新请求。
-    let (calls, result) = run(
-        true,
-        vec![Ok(HeaderTimeout), Ok(Received(b"invalid".to_vec()))],
-    );
-    assert_eq!(calls, [short.clone(), proxy]);
-    assert!(verify(&result.unwrap(), KEY).is_err());
-    let (calls, result) = run(true, vec![Ok(Received(vec![2]))]);
-    assert_eq!(calls, [short]);
-    assert!(check(&result.unwrap(), 1, &sha(&[3])).is_err());
-}
-
-#[test]
 fn data_requests_share_one_client() {
     tauri::async_runtime::block_on(async {
         assert!(std::ptr::eq(
-            client().await.unwrap(),
-            client().await.unwrap()
+            distributor::http::client().await.unwrap(),
+            distributor::http::client().await.unwrap()
         ));
     });
 }
@@ -324,7 +273,7 @@ fn rollback_uses_only_last_accepted_snapshot_without_lowering_floor() {
 }
 
 #[test]
-#[ignore = "需要连接 GitHub 正式资料仓库，所有读写仅在隔离临时目录中"]
+#[ignore = "需要连接正式分发节点，所有读写仅在隔离临时目录中"]
 fn signed_release_offline_round_trip() {
     tauri::async_runtime::block_on(async {
         let tmp = tempfile::tempdir().unwrap();

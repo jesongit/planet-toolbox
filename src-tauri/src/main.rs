@@ -3,6 +3,7 @@
 mod codex;
 mod cooking;
 mod diagnostics;
+mod distributor;
 mod experience;
 mod game_focus;
 mod images;

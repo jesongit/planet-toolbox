@@ -24,33 +24,6 @@ fn signed(value: serde_json::Value) -> (Vec<u8>, String) {
     )
 }
 #[test]
-fn fallback_only_on_transport_failure() {
-    tauri::async_runtime::block_on(async {
-        for url in [LATEST, &format!("{RELEASES}v1.2.0/toolbox.exe")] {
-            let mut calls = Vec::new();
-            let data = via_sources(url, |target| {
-                calls.push(target.to_owned());
-                std::future::ready(Ok((calls.len() == 2).then_some("ok")))
-            })
-            .await;
-            assert_eq!(data.unwrap(), "ok");
-            assert_eq!(calls, [url.to_owned(), format!("https://gh.pid.im/{url}")]);
-            for result in [Ok(Some(1)), Err("校验失败".to_string())] {
-                let mut count = 0;
-                let actual = via_sources(url, |_| {
-                    count += 1;
-                    std::future::ready(result.clone())
-                })
-                .await;
-                assert_eq!(count, 1);
-                assert_eq!(actual, result.map(Option::unwrap));
-            }
-            assert!(via_sources(url, async |_| Ok(None::<()>)).await.is_err());
-        }
-    });
-}
-
-#[test]
 fn authentic_manifest_required() {
     let (raw, key) = signed(sample());
     assert!(verify(&raw, &key).is_ok());
@@ -107,4 +80,77 @@ fn size_and_digest_must_both_match() {
     assert!(check_hash(&release, 4, Sha256::new().chain_update(b"data")).is_ok());
     assert!(check_hash(&release, 3, Sha256::new().chain_update(b"data")).is_err());
     assert!(check_hash(&release, 4, Sha256::new().chain_update(b"fake")).is_err());
+}
+
+#[cfg(not(feature = "update-test"))]
+#[test]
+#[ignore = "真实分发软件包，只下载和校验，不执行"]
+fn signed_release_toolbox_round_trip() {
+    tauri::async_runtime::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Distribution::new("toolbox_test");
+        let plan = Plan::latest(dir.path(), "toolbox", log).await.unwrap();
+        let raw = plan
+            .metadata("update.json", MANIFEST_LIMIT as u64, log)
+            .await
+            .unwrap();
+        let mut release = verify(&raw, KEY).unwrap();
+        let urls = executable_sources(&plan, &release).unwrap();
+        assert!(!urls[0].starts_with("https://github.com/"));
+        let bytes =
+            crate::distributor::download(urls, release.size, &release.sha256, log, || |_| {})
+                .await
+                .unwrap();
+        check_hash(
+            &release,
+            bytes.len() as u64,
+            Sha256::new().chain_update(&bytes),
+        )
+        .unwrap();
+        println!(
+            "toolbox {} {} {}",
+            release.version,
+            bytes.len(),
+            release.sha256
+        );
+        release.size += 1;
+        assert!(executable_sources(&plan, &release).is_err());
+        release.version = Version::new(0, 0, 0);
+        assert!(executable_sources(&plan, &release).is_err());
+        let again = Plan::latest(dir.path(), "toolbox", log).await.unwrap();
+        assert_eq!(plan.version(), again.version());
+    });
+}
+
+#[cfg(not(feature = "update-test"))]
+#[test]
+#[ignore = "仅验证签名分发清单允许的 GitHub 原始附件回退"]
+fn github_origin_round_trip() {
+    tauri::async_runtime::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Distribution::new("origin_test");
+        let plan = Plan::latest(dir.path(), "toolbox", log).await.unwrap();
+        let raw = plan
+            .metadata("update.json", MANIFEST_LIMIT as u64, log)
+            .await
+            .unwrap();
+        let release = verify(&raw, KEY).unwrap();
+        let origin = executable_sources(&plan, &release)
+            .unwrap()
+            .into_iter()
+            .find(|s| *s == release.url)
+            .unwrap();
+        let bytes =
+            crate::distributor::download(vec![origin], release.size, &release.sha256, log, || {
+                |_| {}
+            })
+            .await
+            .unwrap();
+        check_hash(
+            &release,
+            bytes.len() as u64,
+            Sha256::new().chain_update(&bytes),
+        )
+        .unwrap();
+    });
 }
