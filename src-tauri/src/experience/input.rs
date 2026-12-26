@@ -1,6 +1,8 @@
 //! Only the capture worker sends input. A mouse-only listener catches short
 //! left clicks even during capture and the reel's brief release intervals.
-use super::reel::{Action, Camera, Frame, Reel};
+#[cfg(test)]
+use super::reel::Frame;
+use super::reel::{Action, Camera, Reel, Sample};
 use super::{
     Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, FEED_HOLD_MS, MAX_AGE,
 };
@@ -665,50 +667,78 @@ pub(super) fn reel(
     game: &Game,
     captured: Instant,
     listener: &ReelListener,
+    run: diag::ReelRun<'static>,
 ) -> Result<(), &'static str> {
     let mut button = Button {
         state: lease.0,
         send,
         down: false,
     };
-    if !game.valid() || !lease.valid() {
-        return Err(CANCEL);
+    let reject = |reason, error| {
+        run.log("rejected", reason, Duration::ZERO, captured.elapsed());
+        Err(error)
+    };
+    let window_reason = || {
+        if game.invalid_reason() == Reason::Focus {
+            "focus"
+        } else {
+            "blocked"
+        }
+    };
+    if !game.valid() {
+        return reject(window_reason(), CANCEL);
+    }
+    if !lease.valid() {
+        return reject("cancelled", CANCEL);
     }
     if !pointer_in_game(game) {
-        return Err(OUTSIDE);
+        return reject("pointer", OUTSIDE);
     }
-    if listener.interruption(false).is_some() {
-        return Err(CANCEL);
+    if let Some(reason) = listener.interruption(false) {
+        return reject(reason, CANCEL);
     }
     if !pointer_in_game(game) {
-        return Err(OUTSIDE);
+        return reject("pointer", OUTSIDE);
     }
-    if lease.1 & super::REEL_ACTIVE == 0
-        || captured.elapsed() > MAX_AGE
-        || !lease.valid()
-        || listener.interruption(false).is_some()
-    {
-        return Err(CANCEL);
+    if lease.1 & super::REEL_ACTIVE == 0 || !lease.valid() {
+        return reject("cancelled", CANCEL);
     }
-    button.press(true)?;
+    if captured.elapsed() > MAX_AGE {
+        return reject("stale_prompt", CANCEL);
+    }
+    if let Some(reason) = listener.interruption(false) {
+        return reject(reason, CANCEL);
+    }
+    if let Err(error) = button.press(true) {
+        return reject("press_failed", error);
+    }
     let start = Instant::now();
     diag::sent(Feature::Reel);
-    diag::reel_event("down", "lift", Duration::ZERO, captured.elapsed());
-    let mut camera = Camera::start(game, start)?;
+    run.log("down", "lift", Duration::ZERO, captured.elapsed());
+    let mut camera = Camera::start(game, start, run).inspect_err(|_| {
+        let released = button.release().is_ok();
+        run.log("end", "camera_start", start.elapsed(), start.elapsed());
+        if !released {
+            run.log("input_failed", "release", start.elapsed(), start.elapsed());
+        }
+    })?;
     use crate::codex::win::island::Task;
     let _status = Task::Reel.begin();
     Task::Reel.update("提竿控线".into(), "白黄按住 · 红线拉扯".into());
     control_reel(
         &mut button,
         start,
-        |now| camera.poll(now),
+        run,
+        |now, reel| camera.poll(now, reel),
         |down| {
             if !lease.valid() {
                 Some("cancelled")
             } else if let Some(reason) = listener.interruption(down) {
                 Some(reason)
-            } else if !game.valid() || !pointer_in_game(game) {
-                Some("window")
+            } else if !game.valid() {
+                Some(window_reason())
+            } else if !pointer_in_game(game) {
+                Some("pointer")
             } else if !down && !lease.valid() {
                 Some("cancelled")
             } else if !down {
@@ -743,7 +773,8 @@ fn reel_stage(reel: &Reel) -> &'static str {
 fn control_reel(
     button: &mut Button<'_, impl FnMut(&[u32]) -> u32>,
     start: Instant,
-    mut poll: impl FnMut(Instant) -> Result<Option<Frame>, &'static str>,
+    run: diag::ReelRun<'_>,
+    mut poll: impl FnMut(Instant, &Reel) -> Result<Option<Sample>, &'static str>,
     mut interrupt: impl FnMut(bool) -> Option<&'static str>,
     now: impl Fn() -> Instant,
     wait: impl Fn(Duration),
@@ -753,45 +784,93 @@ fn control_reel(
         if let Some(reason) = interrupt(button.down).or_else(|| reel.expired(now())) {
             break reason;
         }
-        let frame = match poll(now()) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => {
-                wait(REEL_POLL);
-                continue;
-            }
+        let previous = reel.signal;
+        let at = now();
+        let gap = at.duration_since(reel.latest);
+        // The input thread can itself wake late with a new frame already queued.
+        if !reel.waiting && reel.late(at) {
+            reel.waiting = true;
+            run.log("wait", "frame_gap", at.duration_since(reel.changed), gap);
+        }
+        let was_waiting = reel.waiting;
+        let sample = match poll(at, &reel) {
+            Ok(sample) => sample,
             Err(reason) => break reason,
         };
-        let previous = reel.signal;
-        let action = reel.observe(now(), button.down, frame);
+        let pending = sample.is_none();
+        let (action, delay) = match sample {
+            Some(Sample::Frame(frame)) => (reel.observe(now(), button.down, frame), "stale_frame"),
+            Some(Sample::Retry(reason)) => {
+                reel.waiting = true;
+                (Action::Keep, reason)
+            }
+            None => (Action::Keep, "frame_gap"),
+        };
+        if !was_waiting && reel.waiting {
+            run.log("wait", delay, at.duration_since(reel.changed), gap);
+        } else if was_waiting && !reel.waiting {
+            run.log(
+                "resume",
+                "fresh_frame",
+                at.duration_since(reel.changed),
+                gap,
+            );
+        }
         let label = reel.signal.label();
         if previous != reel.signal {
             #[cfg(not(test))]
             crate::codex::win::island::Task::Reel
                 .update(reel_stage(&reel).into(), "白黄按住 · 红线拉扯".into());
-            diag::reel_event(
+            run.log(
                 "signal",
                 label,
                 now().duration_since(reel.changed),
                 now().duration_since(reel.latest),
             );
         }
+        // Never prolong a red hold while waiting for another frame.
+        // Only a fresh observation can issue the corresponding DOWN.
+        let action = if action == Action::Keep && button.down && reel.release_due(at) {
+            Action::Up
+        } else {
+            action
+        };
         let event = match action {
             Action::End(reason) => break reason,
-            Action::Keep => continue,
+            Action::Keep => {
+                if pending {
+                    wait(REEL_POLL);
+                }
+                continue;
+            }
             Action::Up => {
-                button.release()?;
+                if button.release().is_err() {
+                    break "release_failed";
+                }
                 "up"
             }
             Action::Down => {
                 if let Some(reason) = interrupt(false).or_else(|| reel.expired(now())) {
                     break reason;
                 }
-                button.press(true)?;
+                if reel.late(now()) {
+                    reel.waiting = true;
+                    run.log(
+                        "wait",
+                        "stale_press",
+                        now().duration_since(reel.changed),
+                        now().duration_since(reel.latest),
+                    );
+                    continue;
+                }
+                if button.press(true).is_err() {
+                    break "press_failed";
+                }
                 "down"
             }
         };
         let changed = now();
-        diag::reel_event(
+        run.log(
             event,
             label,
             changed.duration_since(reel.changed),
@@ -799,14 +878,25 @@ fn control_reel(
         );
         reel.changed = changed;
     };
-    button.release()?;
-    diag::reel_event(
+    let released = button.release();
+    run.log(
         "end",
         reason,
         now().duration_since(reel.changed),
         now().duration_since(reel.latest),
     );
-    Ok(())
+    if released.is_err() {
+        run.log(
+            "input_failed",
+            "release",
+            now().duration_since(reel.changed),
+            now().duration_since(reel.latest),
+        );
+    }
+    if matches!(reason, "press_failed" | "release_failed") {
+        return Err(FAILED);
+    }
+    released
 }
 
 #[cfg(test)]

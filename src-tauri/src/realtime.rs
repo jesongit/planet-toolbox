@@ -17,6 +17,7 @@ const CHANGED: &str = "窗口位置或尺寸变化，已停止采集";
 const BAD: &str = "请使用至少 1280×720 的 16:9 游戏窗口";
 
 pub(crate) struct Capture<'a> {
+    pub(crate) reel_timing: Option<(Duration, Duration)>,
     pub(crate) bgra: &'a [u8],
     pub(crate) captured: Instant,
     pub(crate) seq: u64,
@@ -110,8 +111,10 @@ impl Source {
         let (rect, area) = capture_area(self.rect, self.scale.crop, extra)?;
         let logging = diag::is_enabled();
         let started = Instant::now();
-        // Only cooking consumes the scaled plane exclusively. Other users may need raw evidence.
-        let direct = matches!(self.usage, win::CaptureUse::Cooking) && extra.is_none();
+        // These consumers need only the scaled plane. Packed WGC rows can
+        // avoid a second full-frame copy. Padded rows still use the safe copy.
+        let direct = matches!(self.usage, win::CaptureUse::Cooking | win::CaptureUse::Reel)
+            && extra.is_none();
         let mut copied = None;
         let mut scaled = None;
         let mut render = |src: &[u8]| {
@@ -154,6 +157,13 @@ impl Source {
         }
         self.seq += 1;
         Ok(Some(Capture {
+            reel_timing: if matches!(self.usage, win::CaptureUse::Reel) {
+                copied
+                    .zip(scaled)
+                    .map(|(at, scale)| (at.duration_since(started), scale))
+            } else {
+                None
+            },
             bgra: &self.target,
             raw,
             rect,

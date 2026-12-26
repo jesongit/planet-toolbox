@@ -199,7 +199,7 @@ impl Use {
 }
 
 // A temporarily slow full-frame stream must not force the independent reel
-// camera into two consecutive slow 4K BitBlts inside its 180 ms watchdog.
+// camera into two consecutive slow 4K BitBlts inside its watchdog.
 type Retry = Option<(Policy, Instant)>;
 static RETRY_AT: [Mutex<Retry>; 6] = [const { Mutex::new(None) }; 6];
 fn skip_wgc(policy: Policy, now: Instant, retry: Retry) -> Option<Reason> {
@@ -280,14 +280,15 @@ impl WindowReader {
     }
 
     // Every continuous caller treats None as a break in consecutive evidence.
-    // One-shot readers cannot return None. Reel has its own 180 ms watchdog.
+    // Reel can request one fresh frame in the same session, without rebuilding.
     fn recover(&mut self, usage: Use, failure: Reason, now: Instant) -> bool {
         if !matches!(failure, Reason::Timeout | Reason::Stale) {
             return false;
         }
         let limit = match usage {
             Use::Cooking | Use::Shop | Use::Realtime => 2,
-            Use::Manual | Use::Unlock | Use::Reel => 0,
+            Use::Reel => 1,
+            Use::Manual | Use::Unlock => 0,
         };
         if self.misses >= limit {
             return false;
@@ -633,12 +634,19 @@ mod tests {
             ] {
                 assert!(!reader.recover(usage, error, t));
             }
-            if matches!(usage, Use::Reel | Use::Manual | Use::Unlock) {
+            if matches!(usage, Use::Manual | Use::Unlock) {
                 assert!(!reader.recover(usage, Reason::Timeout, t));
                 continue;
             }
             assert!(reader.recover(usage, Reason::Timeout, t));
             assert!(!reader.rebuild_pending);
+            if matches!(usage, Use::Reel) {
+                assert!(!reader.recover(usage, Reason::Stale, t));
+                assert!(!reader.rebuild_pending);
+                reader.misses = 0;
+                assert!(reader.recover(usage, Reason::Stale, t));
+                continue;
+            }
             assert!(reader.recover(usage, Reason::Stale, t));
             assert!(std::mem::take(&mut reader.rebuild_pending));
             assert!(!reader.recover(usage, Reason::Timeout, t));

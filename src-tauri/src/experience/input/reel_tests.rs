@@ -15,9 +15,18 @@ fn simulate(
 }
 
 fn simulate_input(
+    scene: impl FnMut(u64) -> Result<Option<Signal>, &'static str>,
+    stop: Option<&'static str>,
+    check: impl FnMut(u64, bool, &ReelInput) -> Option<&'static str>,
+) -> Vec<(u64, u32)> {
+    replay(scene, stop, check, diag::ReelRun::new())
+}
+
+fn replay(
     mut scene: impl FnMut(u64) -> Result<Option<Signal>, &'static str>,
     stop: Option<&'static str>,
     mut check: impl FnMut(u64, bool, &ReelInput) -> Option<&'static str>,
+    run: diag::ReelRun<'_>,
 ) -> Vec<(u64, u32)> {
     let state = Control::default();
     state.update(|_| REEL);
@@ -46,16 +55,21 @@ fn simulate_input(
         },
     };
     button.press(true).unwrap();
+    run.log("down", "lift", Duration::ZERO, Duration::ZERO);
     let mut seq = 0;
     let mut next = start;
     control_reel(
         &mut button,
         start,
-        |now| {
+        run,
+        |now, _| {
             if now < next {
                 return Ok(None);
             }
             next = now + FRAME;
+            if stop == Some("retry") && elapsed() == 120 {
+                return Ok(Some(Sample::Retry("wgc_miss")));
+            }
             let Some(signal) = scene(elapsed())? else {
                 return Ok(None);
             };
@@ -65,11 +79,11 @@ fn simulate_input(
             } else {
                 now
             };
-            Ok(Some(Frame {
+            Ok(Some(Sample::Frame(Frame {
                 seq,
                 captured,
                 signal,
-            }))
+            })))
         },
         |down| {
             assert_eq!(down, state.down.load(SeqCst));
@@ -112,6 +126,131 @@ fn one_release(t: u64) -> Result<Option<Signal>, &'static str> {
         1201..2000 => Yellow,
         _ => Caught,
     }))
+}
+
+#[test]
+fn short_stalls_during_lift_and_steady_colors_keep_the_button_down() {
+    for signal in [Lift, White, Yellow] {
+        let events = simulate(
+            |t| {
+                Ok(match t {
+                    0 => Some(signal),
+                    1..320 => None,
+                    320..600 => Some(White),
+                    _ => Some(Caught),
+                })
+            },
+            None,
+        );
+        assert_eq!(
+            events,
+            [(0, MOUSEEVENTF_LEFTDOWN), (640, MOUSEEVENTF_LEFTUP)]
+        );
+    }
+}
+
+#[test]
+fn red_releases_on_time_and_cannot_repress_during_a_stall() {
+    let events = simulate(
+        |t| {
+            Ok(match t {
+                0..1200 => Some(White),
+                1200..1320 => Some(Red),
+                1320..1600 => None,
+                1600..1800 => Some(Yellow),
+                _ => Some(Rod),
+            })
+        },
+        None,
+    );
+    assert_eq!(
+        events,
+        [
+            (0, MOUSEEVENTF_LEFTDOWN),
+            (1200, MOUSEEVENTF_LEFTUP),
+            (1280, MOUSEEVENTF_LEFTDOWN),
+            (1440, MOUSEEVENTF_LEFTUP),
+            (1600, MOUSEEVENTF_LEFTDOWN),
+            (1840, MOUSEEVENTF_LEFTUP),
+        ]
+    );
+}
+
+#[test]
+fn interrupted_landing_confirmation_must_restart() {
+    for signal in [Caught, Rod, Idle] {
+        for stop in [None, Some("retry")] {
+            let events = simulate(
+                |t| {
+                    Ok(match t {
+                        0..80 => Some(White),
+                        80 => Some(signal),
+                        81..320 if stop.is_none() => None,
+                        _ => Some(signal),
+                    })
+                },
+                stop,
+            );
+            assert_eq!(events[1].0, if stop.is_some() { 200 } else { 360 });
+        }
+    }
+}
+
+#[test]
+fn actual_reel_logs_trace_recovery_timeout_and_immediate_interrupts() {
+    for (outcome, released) in [
+        ("caught", 360),
+        ("frame_timeout", 368),
+        ("left_down", 216),
+        ("focus", 216),
+        ("pointer", 216),
+        ("capture", 240),
+        ("black", 240),
+    ] {
+        let log = diag::reel_log(|run| {
+            let events = replay(
+                |t| match (t, outcome) {
+                    (0, _) => Ok(Some(Lift)),
+                    (240, "capture" | "black") => Err(outcome),
+                    (320.., "caught") => Ok(Some(Caught)),
+                    _ => Ok(None),
+                },
+                Some("retry"),
+                |t, down, input| {
+                    if t < 216 {
+                        return None;
+                    }
+                    match outcome {
+                        "focus" | "pointer" => Some(outcome),
+                        "left_down" => {
+                            input.record(WM_LBUTTONDOWN, 0, 0);
+                            input.interruption(down, |_| false)
+                        }
+                        _ => None,
+                    }
+                },
+                run,
+            );
+            assert_eq!(
+                events,
+                [(0, MOUSEEVENTF_LEFTDOWN), (released, MOUSEEVENTF_LEFTUP)]
+            );
+        });
+        assert_eq!(log[0]["reason"], "lift");
+        assert!(log
+            .iter()
+            .all(|e| e["run_id"] == log[0]["run_id"] && e["unix_ms"].is_number()));
+        assert_eq!(log.iter().filter(|e| e["event"] == "wait").count(), 1);
+        assert_eq!(log[1]["reason"], "wgc_miss");
+        assert_eq!(
+            log.iter().any(|e| e["event"] == "resume"),
+            outcome == "caught"
+        );
+        let end = log.last().unwrap();
+        assert_eq!(end["event"], "end");
+        assert_eq!(end["reason"], outcome);
+        assert_eq!(end["since_input_ms"], released);
+    }
 }
 
 #[test]
@@ -391,7 +530,7 @@ fn never_repress_after_interruption_or_settlement() {
         );
     }
     let events = simulate(|t| Ok((t < 400).then_some(White)), None);
-    assert_eq!(events[1].0, 544);
+    assert_eq!(events[1].0, 728);
 }
 #[test]
 fn rejected_up_preserves_ownership_until_retry() {

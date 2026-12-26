@@ -146,6 +146,38 @@ fn white_is_held_across_brightness_changes_without_a_display_mode_branch() {
     }
 }
 #[test]
+fn delayed_lift_ignores_an_old_frame_and_accepts_the_next_fresh_one() {
+    let start = Instant::now();
+    let mut reel = Reel::new(start);
+    let at = |ms| start + Duration::from_millis(ms);
+    let frame = |seq, ms, signal| Frame {
+        seq,
+        captured: at(ms),
+        signal,
+    };
+    assert_eq!(
+        reel.observe(at(40), true, frame(1, 31, Signal::Lift)),
+        Action::Keep
+    );
+    // The observed 219 ms lift with a 188 ms gap must not end the cast.
+    assert_eq!(reel.expired(at(219)), None);
+    assert_eq!(
+        reel.observe(at(240), true, frame(2, 45, Signal::Red)),
+        Action::Keep
+    );
+    assert_eq!(reel.latest, at(31));
+    assert_eq!(reel.effective_signal(), Signal::Lift);
+    assert!(reel.waiting);
+    assert_eq!(
+        reel.observe(at(300), true, frame(3, 269, Signal::Lift)),
+        Action::Keep
+    );
+    assert!(!reel.waiting);
+    assert_eq!(reel.latest, at(269));
+    assert_eq!(reel.expired(at(630)), Some("frame_timeout"));
+}
+
+#[test]
 fn only_fresh_post_release_observations_authorize_down() {
     let start = Instant::now();
     let mut reel = Reel::new(start);
@@ -174,8 +206,14 @@ fn only_fresh_post_release_observations_authorize_down() {
         Action::End("invalid_frame")
     );
     assert_eq!(
-        reel.observe(now + STALE, false, frame(4, now)),
-        Action::End("stale")
+        reel.observe(now + STALE + Duration::from_millis(1), false, frame(4, now)),
+        Action::Keep
+    );
+    assert!(reel.waiting);
+    assert_eq!(reel.latest, reel.changed + RELEASE);
+    assert_eq!(
+        reel.observe(now + MAX_GAP, false, frame(5, now)),
+        Action::End("frame_timeout")
     );
 }
 
@@ -257,7 +295,9 @@ fn replay_two_anglers() {
         .unwrap_or_else(|_| "1920".into())
         .parse()
         .unwrap();
-    let height = width * 9 / 16;
+    let height: usize = std::env::var("REEL_HEIGHT")
+        .map(|value| value.parse().unwrap())
+        .unwrap_or(width * 9 / 16);
     let filters = format!(
         "trim=start_frame=210:end_frame=390,setpts=PTS-STARTPTS,scale={width}:{height}:flags=area"
     );

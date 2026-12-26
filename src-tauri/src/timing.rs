@@ -55,6 +55,9 @@ pub(crate) mod assist {
         use super::Duration;
         pub const FRAME: Duration = Duration::from_millis(40);
         pub const STALE: Duration = Duration::from_millis(180);
+        // A delayed sample cannot authorize input. Allow one more fresh read
+        // without advancing the watchdog until a valid observation arrives.
+        pub const MAX_GAP: Duration = Duration::from_millis(360);
         pub const BACKGROUND: std::ops::RangeInclusive<Duration> =
             Duration::from_millis(350)..=Duration::from_millis(950);
         pub const IDLE: Duration = Duration::from_millis(800);

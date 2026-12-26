@@ -56,6 +56,10 @@ pub(super) struct Frame {
     pub(super) captured: Instant,
     pub(super) signal: Signal,
 }
+pub(super) enum Sample {
+    Frame(Frame),
+    Retry(&'static str),
+}
 
 pub(super) struct Reel {
     start: Instant,
@@ -64,6 +68,7 @@ pub(super) struct Reel {
     pub(super) changed: Instant,
     last_color: Option<Signal>,
     pub(super) signal: Signal,
+    pub(super) waiting: bool,
 }
 impl Reel {
     pub(super) fn new(start: Instant) -> Self {
@@ -74,6 +79,7 @@ impl Reel {
             last_color: None,
             seq: 0,
             signal: Signal::Lift,
+            waiting: false,
         }
     }
     // Keep the detector's raw signal for diagnostics. Only the current cast's
@@ -88,11 +94,17 @@ impl Reel {
     pub(super) fn expired(&self, now: Instant) -> Option<&'static str> {
         if now.duration_since(self.start) >= LIMIT {
             Some("timeout")
-        } else if now.duration_since(self.latest) > STALE {
-            Some("stale")
+        } else if now.duration_since(self.latest) > MAX_GAP {
+            Some("frame_timeout")
         } else {
             None
         }
+    }
+    pub(super) fn late(&self, now: Instant) -> bool {
+        now.duration_since(self.latest) > STALE
+    }
+    pub(super) fn release_due(&self, now: Instant) -> bool {
+        self.effective_signal() == Signal::Red && now >= self.changed + HOLD
     }
     pub(super) fn observe(&mut self, now: Instant, down: bool, frame: Frame) -> Action {
         use Signal::*;
@@ -102,15 +114,26 @@ impl Reel {
         if frame.seq != self.seq + 1 || frame.captured < self.latest || frame.captured > now {
             return Action::End("invalid_frame");
         }
-        self.latest = frame.captured;
         self.seq = frame.seq;
+        if now.duration_since(frame.captured) > STALE {
+            self.waiting = true;
+            return match frame.signal {
+                Dialogue | Blocked => Action::End(frame.signal.label()),
+                _ => Action::Keep,
+            };
+        }
+        let continuous = !self.waiting && !self.late(now);
+        self.waiting = false;
+        self.latest = frame.captured;
         let previous = std::mem::replace(&mut self.signal, frame.signal);
         if matches!(frame.signal, White | Yellow | Red) {
             self.last_color = Some(frame.signal);
         }
         match self.effective_signal() {
             Dialogue | Blocked => Action::End(frame.signal.label()),
-            Rod | Idle | Caught if previous == frame.signal => Action::End(frame.signal.label()),
+            Rod | Idle | Caught if continuous && previous == frame.signal => {
+                Action::End(frame.signal.label())
+            }
             Rod | Idle | Caught | Lift => Action::Keep,
             White | Yellow | Red | Winding if !down && frame.captured >= self.changed + RELEASE => {
                 Action::Down
@@ -203,7 +226,8 @@ mod landing_tests {
         }
         let mut reel = held();
         assert_eq!(step(&mut reel, 2039, Unknown), Keep);
-        assert_eq!(step(&mut reel, 2220, Unknown), End("stale"));
+        assert_eq!(step(&mut reel, 2220, Unknown), Keep);
+        assert_eq!(step(&mut reel, 2581, Unknown), End("frame_timeout"));
     }
 
     #[test]
@@ -230,14 +254,18 @@ mod landing_tests {
 }
 
 pub(super) struct Camera {
-    request: SyncSender<()>,
-    results: Receiver<Frame>,
+    request: SyncSender<(Instant, bool)>,
+    results: Receiver<Result<Sample, &'static str>>,
     pending: bool,
     next: Instant,
 }
 impl Camera {
-    pub(super) fn start(game: &Game, start: Instant) -> Result<Self, &'static str> {
-        let (request, requests) = mpsc::sync_channel(1);
+    pub(super) fn start(
+        game: &Game,
+        start: Instant,
+        run: crate::diagnostics::ReelRun<'static>,
+    ) -> Result<Self, &'static str> {
+        let (request, requests) = mpsc::sync_channel::<(Instant, bool)>(1);
         let (results_tx, results) = mpsc::sync_channel(1);
         let (window, rect, pid, dpi) = (game.hwnd as usize, game.rect, game.pid, game.dpi);
         thread::Builder::new()
@@ -254,25 +282,53 @@ impl Camera {
                     return;
                 }
                 let Ok(mut source) = Source::reel(bound.hwnd, rect) else {
+                    let _ = results_tx.try_send(Err("capture_init"));
                     return;
                 };
                 let mut detector = Detector::default();
-                while requests.recv().is_ok() && bound.valid() {
-                    let Ok(Some(frame)) = source.next() else {
-                        break;
-                    };
-                    if frame.captured.elapsed() > STALE || black_frame(frame.bgra) {
-                        break;
-                    }
-                    let signal = detector.detect(frame.bgra, frame.captured.duration_since(start));
-                    if results_tx
-                        .try_send(Frame {
-                            seq: frame.seq,
+                let mut seq = 0;
+                while let Ok((latest, waiting)) = requests.recv() {
+                    let result = (|| {
+                        if !bound.valid() {
+                            return Err("window");
+                        }
+                        let Some(frame) = source.next().map_err(|_| "capture")? else {
+                            return Ok(Sample::Retry("wgc_miss"));
+                        };
+                        if black_frame(frame.bgra) {
+                            return Err("black");
+                        }
+                        let age = frame.captured.elapsed();
+                        if age > STALE {
+                            if let Some((read, scale)) = frame.reel_timing {
+                                run.slow_frame(age, read, scale, Duration::ZERO);
+                            }
+                            return Ok(Sample::Retry("stale_frame"));
+                        }
+                        // Do not combine wheel absence evidence across a missed read.
+                        if waiting || latest.elapsed() > STALE {
+                            detector.absent_frames = 0;
+                        }
+                        let before = frame.reel_timing.map(|_| Instant::now());
+                        let signal =
+                            detector.detect(frame.bgra, frame.captured.duration_since(start));
+                        if let (Some((read, scale)), Some(before)) = (frame.reel_timing, before) {
+                            let detect = before.elapsed();
+                            let age = frame.captured.elapsed();
+                            if age >= STALE / 2 || read + scale + detect >= STALE / 2 {
+                                run.slow_frame(age, read, scale, detect);
+                            }
+                        }
+                        // Sequence only delivered observations. Misses carry no pixels.
+                        seq += 1;
+                        Ok(Sample::Frame(Frame {
+                            seq,
                             captured: frame.captured,
                             signal,
-                        })
-                        .is_err()
-                    {
+                        }))
+                    })();
+                    let failed = result.is_err();
+                    if results_tx.try_send(result).is_err() || failed {
                         break;
                     }
                 }
@@ -285,16 +341,22 @@ impl Camera {
             next: start,
         })
     }
-    pub(super) fn poll(&mut self, now: Instant) -> Result<Option<Frame>, &'static str> {
+    pub(super) fn poll(
+        &mut self,
+        now: Instant,
+        reel: &Reel,
+    ) -> Result<Option<Sample>, &'static str> {
         if !self.pending && now >= self.next {
-            self.request.try_send(()).map_err(|_| "capture")?;
+            self.request
+                .try_send((reel.latest, reel.waiting))
+                .map_err(|_| "capture")?;
             self.pending = true;
             self.next = now + FRAME;
         }
         match self.results.try_recv() {
-            Ok(frame) => {
+            Ok(result) => {
                 self.pending = false;
-                Ok(Some(frame))
+                result.map(Some)
             }
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err("capture"),

@@ -189,10 +189,10 @@ impl Scaler {
     fn weighted(&self, src: &[u8], rect: Area, l: usize, y: usize, out: &mut [u8]) {
         let area = u64::from(self.x.sum) * u64::from(self.y.sum);
         let ys = self.y.at(y);
-        if area <= 1 << 24 && self.w < 2 * W && self.h < 2 * H {
-            // A sub-2x footprint touches at most three rows/columns. Pre-sum
-            // vertically once, then reuse the shared border samples horizontally.
-            let mut line = [[0u32; 3]; W * 2];
+        if area <= 1 << 24 && self.w <= 3 * W {
+            // Include clients a pixel above 2x. Pre-sum vertically once and
+            // reuse shared border samples without rounding the intermediate.
+            let mut line = [[0u32; 3]; W * 3];
             let start = l * self.w / W;
             let end = ((l + out.len() / 4) * self.w).div_ceil(W);
             let line = &mut line[..end - start];
@@ -207,6 +207,22 @@ impl Scaler {
             // sum <= 255.5 * area < 2^32. Rounding the reciprocal up
             // adds < 2^-24 <= 1/area to the quotient, preserving floor.
             let inv = (1u64 << 56).div_ceil(area);
+            if self.w == 2 * W + 1 {
+                // Pixel x spans columns 2x..=2x+2 with exact weights
+                // W-x, W and x+1, including when the requested area is cropped.
+                for (i, pixel) in out.chunks_exact_mut(4).enumerate() {
+                    let x = (l + i) as u32;
+                    let p = &line[2 * i..][..3];
+                    for c in 0..3 {
+                        let sum = (area / 2) as u32
+                            + p[0][c] * (W as u32 - x)
+                            + p[1][c] * W as u32
+                            + p[2][c] * (x + 1);
+                        pixel[c] = ((sum as u64 * inv) >> 56) as u8;
+                    }
+                }
+                return;
+            }
             for (x, pixel) in out.chunks_exact_mut(4).enumerate() {
                 let mut sum = [(area / 2) as u32; 3];
                 for &(i, dx) in self.x.at(l + x) {

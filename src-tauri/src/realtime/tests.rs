@@ -45,6 +45,8 @@ pub(crate) fn pattern(w: usize, h: usize) -> Vec<u8> {
 #[test]
 fn full_frame_parity() {
     for (w, h) in [
+        (2561, 1439),
+        (2559, 1441),
         (1280, 720),
         (1366, 768),
         (1920, 1080),
@@ -77,6 +79,7 @@ fn crop_bgrx(rgba: &[u8], w: usize, Area(l, t, r, b): Area) -> Vec<u8> {
 #[test]
 fn cropped_and_expanded_frames_match_reference_and_clear_previous_evidence() {
     for (w, h) in [
+        (2561, 1439),
         (1280, 720),
         (1366, 768),
         (1920, 1080),
@@ -131,6 +134,7 @@ fn cropped_and_expanded_frames_match_reference_and_clear_previous_evidence() {
 fn benchmark_normalization() {
     use std::hint::black_box;
     for (w, h) in [
+        (2561, 1439),
         (1280, 720),
         (1366, 768),
         (1920, 1080),

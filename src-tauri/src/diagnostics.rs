@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
+#[cfg(test)]
+pub(crate) use tests::reel_log;
 use windows_sys::Win32::{
     Foundation::FILETIME,
     System::{
@@ -266,14 +268,114 @@ impl Metrics {
     }
 }
 
-pub(crate) fn reel_event(event: &str, reason: &str, interval: Duration, age: Duration) {
-    if is_enabled() {
-        if let Ok(mut events) = metrics().reel_events.try_lock() {
-            if events.len() < 4096 {
-                events.push(json!({"event": event, "reason": reason,
-                    "since_input_ms": interval.as_millis(), "frame_age_ms": age.as_millis()}));
-            }
+#[derive(Clone, Copy)]
+pub(crate) struct ReelRun<'a> {
+    metrics: &'a Metrics,
+    id: u64,
+    start: Instant,
+}
+#[derive(Serialize)]
+struct ReelEvent {
+    run_id: u64,
+    unix_ms: u128,
+    elapsed_ms: u128,
+    event: &'static str,
+    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since_input_ms: Option<u128>,
+    frame_age_ms: u128,
+    #[serde(flatten)]
+    timing: Option<ReelTiming>,
+}
+#[derive(Serialize)]
+struct ReelTiming {
+    read_us: u128,
+    scale_us: u128,
+    detect_us: u128,
+}
+impl ReelRun<'static> {
+    pub(crate) fn new() -> Self {
+        Self::with_metrics(metrics())
+    }
+}
+impl<'a> ReelRun<'a> {
+    fn with_metrics(metrics: &'a Metrics) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            metrics,
+            id: NEXT.fetch_add(1, Relaxed),
+            start: Instant::now(),
         }
+    }
+    pub(crate) fn log(
+        self,
+        event: &'static str,
+        reason: &'static str,
+        interval: Duration,
+        age: Duration,
+    ) {
+        self.record(event, reason, Some(interval), age, None);
+    }
+    pub(crate) fn slow_frame(
+        self,
+        age: Duration,
+        read: Duration,
+        scale: Duration,
+        detect: Duration,
+    ) {
+        self.record(
+            "slow_frame",
+            "vision",
+            None,
+            age,
+            Some(ReelTiming {
+                read_us: read.as_micros(),
+                scale_us: scale.as_micros(),
+                detect_us: detect.as_micros(),
+            }),
+        );
+    }
+    fn record(
+        self,
+        event: &'static str,
+        reason: &'static str,
+        interval: Option<Duration>,
+        age: Duration,
+        timing: Option<ReelTiming>,
+    ) {
+        if !self.metrics.active.load(Acquire) {
+            return;
+        }
+        let Ok(mut events) = self.metrics.reel_events.try_lock() else {
+            return;
+        };
+        if !self.metrics.active.load(Acquire) {
+            return;
+        }
+        // Leave capacity for terminal causes even during noisy color changes.
+        if events.len() >= 512 {
+            if !matches!(event, "end" | "rejected") {
+                return;
+            }
+            let i = events
+                .iter()
+                .position(|v| !matches!(v.event, "end" | "rejected"))
+                .unwrap_or(0);
+            events.remove(i);
+        }
+        events.push(ReelEvent {
+            run_id: self.id,
+            unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            elapsed_ms: self.start.elapsed().as_millis(),
+            event,
+            reason,
+            since_input_ms: interval.map(|d| d.as_millis()),
+            frame_age_ms: age.as_millis(),
+            timing,
+        });
     }
 }
 
@@ -331,7 +433,7 @@ impl Default for Metrics {
 }
 struct Metrics {
     wgc_events: Mutex<Vec<(Feature, Value)>>,
-    reel_events: Mutex<Vec<Value>>,
+    reel_events: Mutex<Vec<ReelEvent>>,
     alt_events: Mutex<Vec<AltEvent>>,
     visit_events: Mutex<Vec<Value>>,
     distribution: Mutex<Vec<Value>>,
@@ -473,13 +575,13 @@ impl Metrics {
             let phases = |reason: &str| {
                 events
                     .iter()
-                    .filter(|e| e["event"] == "signal" && e["reason"] == reason)
+                    .filter(|e| e.event == "signal" && e.reason == reason)
                     .count()
             };
             out["reel"]["yellow_phases"] = json!(phases("yellow"));
             out["reel"]["red_phases"] = json!(phases("red"));
             out["reel"]["unknown_phases"] = json!(phases("unknown"));
-            out["reel"]["events"] = Value::Array(events);
+            out["reel"]["events"] = json!(events);
         }
         let alt = std::mem::take(&mut *self.alt_events.lock().unwrap_or_else(|e| e.into_inner()));
         let (routes, bag): (Vec<_>, Vec<_>) = alt.into_iter().partition(|e| e.stage == "route");

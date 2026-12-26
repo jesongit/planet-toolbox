@@ -1208,13 +1208,23 @@ fn monitor(
             prompt
         } {
             if prompt == Prompt::Reel {
+                let run = diag::ReelRun::new();
                 let Some(lease) = state.reserve_reel(token) else {
+                    run.log("rejected", "busy", Duration::ZERO, frame.captured.elapsed());
                     diag::blocked(Feature::Reel, Reason::Busy);
                     break;
                 };
                 let result = match reel_listener.as_ref() {
-                    Some(Ok(listener)) => input::reel(&lease, &game, frame.captured, listener),
-                    _ => Err(input::NO_LISTENER),
+                    Some(Ok(listener)) => input::reel(&lease, &game, frame.captured, listener, run),
+                    _ => {
+                        run.log(
+                            "rejected",
+                            "listener",
+                            Duration::ZERO,
+                            frame.captured.elapsed(),
+                        );
+                        Err(input::NO_LISTENER)
+                    }
                 };
                 drop(lease);
                 if let Err(error) = result {
@@ -1502,6 +1512,7 @@ mod tests {
         let captured = start + Duration::from_millis(10);
         let mut pixels = vec![0; 1280 * 720 * 4];
         let mut frame = crate::realtime::Capture {
+            reel_timing: None,
             seq: 2,
             captured,
             bgra: &pixels,

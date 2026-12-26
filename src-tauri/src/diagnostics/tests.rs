@@ -10,6 +10,48 @@ fn read(path: &Path) -> Vec<Value> {
         .map(|s| serde_json::from_str(s).unwrap())
         .collect()
 }
+
+pub(crate) fn reel_log(replay: impl FnOnce(ReelRun<'_>)) -> Vec<Value> {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = service(temp.path());
+    assert!(service.set(true).enabled);
+    replay(ReelRun::with_metrics(&service.metrics));
+    assert!(!service.set(false).enabled);
+    let mut events = Vec::new();
+    for record in read(&temp.path().join("logs/toolbox-0.jsonl")) {
+        if let Some(rows) = record["actions"]["reel"]["events"].as_array() {
+            events.extend_from_slice(rows);
+        }
+    }
+    events
+}
+
+#[test]
+fn reel_timings_are_opt_in_bounded_and_keep_the_stop_reason() {
+    let m = Metrics::default();
+    let run = ReelRun::with_metrics(&m);
+    let ms = Duration::from_millis;
+    let log = || run.slow_frame(ms(188), ms(69), ms(54), ms(3));
+    log();
+    assert_eq!(m.drain(), json!({}));
+    m.active.store(true, Release);
+    for _ in 0..600 {
+        log();
+    }
+    run.log("end", "frame_timeout", ms(400), ms(368));
+    let sample = m.drain();
+    let events = sample["reel"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 512);
+    assert_eq!(events[0]["read_us"], 69000);
+    assert_eq!(events[0]["scale_us"], 54000);
+    assert_eq!(events[0]["detect_us"], 3000);
+    assert_eq!(events[511]["reason"], "frame_timeout");
+    assert_eq!(events[511]["frame_age_ms"], 368);
+    assert_eq!(events[0]["run_id"], events[511]["run_id"]);
+    m.active.store(false, Release);
+    log();
+    assert_eq!(m.drain(), json!({}));
+}
 #[test]
 fn nvidia_checks_are_opt_in_and_aggregate_without_window_details() {
     let temp = tempfile::tempdir().unwrap();
