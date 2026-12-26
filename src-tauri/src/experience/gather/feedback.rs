@@ -17,6 +17,7 @@ impl Feedback {
     }
     pub(super) fn progress(&self, step: Step, row: usize, whitelist: bool) -> String {
         let info = match step {
+            Step::Summary | Step::SummaryClosed => return "Esc 停止".into(),
             Step::Confirm => format!("第 {row} 位访客"),
             _ if self.confirmed > 0 => format!("已点确认 {} 次", self.confirmed),
             _ if whitelist => "白名单已开".into(),
@@ -25,6 +26,9 @@ impl Feedback {
         format!("{info} · Esc 停止")
     }
     fn message(&self, step: Step, reason: Option<&str>) -> String {
+        if step == Step::SummaryClosed && reason.is_none() {
+            return "已关闭好友互动总结".into();
+        }
         let mut details = vec![];
         if self.confirmed > 0 {
             details.push(format!("已点确认 {} 次，需对方接受", self.confirmed));
@@ -54,6 +58,10 @@ impl Feedback {
                 "timeout_list" => "未确认访客列表",
                 "timeout_confirm_or_limit" => "未看到确认框或次数上限提示",
                 "timeout_close" => "未确认面板关闭",
+                "summary_uncertain" => "无法再次确认标题和关闭按钮",
+                "summary_visible" => "出现好友互动总结",
+                "timeout_summary" => "等待总结画面超时",
+                "timeout_summary_close" => "未确认好友互动总结关闭",
                 _ => "操作超时",
             };
             if matches!(
@@ -101,6 +109,21 @@ impl Run {
     pub(super) fn notify(&self, app: &AppHandle, reason: Option<&str>) {
         let text = self.feedback.message(self.step, reason);
         let _ = app.run_on_main_thread(move || Notice::Gather.notify(&text, gather::NOTICE_MS));
+    }
+}
+
+#[test]
+fn summary_feedback_requires_observed_return() {
+    let f = Feedback::default();
+    assert_eq!(f.progress(Step::Summary, 0, false), "Esc 停止");
+    assert_eq!(f.message(Step::SummaryClosed, None), "已关闭好友互动总结");
+    for (step, reason, expected) in [
+        (Step::Summary, "summary_uncertain", "无法再次确认"),
+        (Step::Summary, "manual_stop", "手动停止"),
+        (Step::SummaryClosed, "timeout_summary_close", "未确认"),
+    ] {
+        let text = f.message(step, Some(reason));
+        assert!(text.contains(expected) && !text.contains("已关闭"));
     }
 }
 

@@ -1,4 +1,4 @@
-//! One multiplayer session per arrival banner, using only fresh foreground frames.
+//! One pass per arrival banner or friend summary, using only fresh foreground frames.
 mod feedback;
 mod notice;
 mod templates;
@@ -15,36 +15,78 @@ use crate::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Request {
+    Visitors,
+    Summary,
+}
+
 #[derive(Default)]
-pub(super) struct Trigger {
+struct Latch {
     previous: bool,
     latched: bool,
     absent: Option<Instant>,
 }
+
+#[derive(Default)]
+pub(super) struct Trigger {
+    arrival: Latch,
+    summary: Latch,
+}
 impl Trigger {
     pub(super) fn interrupt(&mut self) {
-        self.previous = false;
-        self.absent = None;
+        self.arrival.interrupt();
+        self.summary.interrupt();
     }
-    pub(super) fn observe(&mut self, p: &[u8], at: Instant) -> bool {
+    pub(super) fn observe(&mut self, p: &[u8], at: Instant) -> Option<Request> {
         let started = diag::is_enabled().then(Instant::now);
-        let banner = vision::banner(p);
-        let fire = self.update(banner == vision::Banner::Arrival, at);
+        let result = self.detect(p, at);
         if let Some(start) = started {
             diag::timing(Feature::Gather, start.elapsed());
-            if !fire {
-                diag::blocked(
-                    Feature::Gather,
-                    match banner {
-                        vision::Banner::Absent => Reason::NoBanner,
-                        vision::Banner::Other => Reason::BannerText,
-                        vision::Banner::Arrival if self.latched => Reason::Suppressed,
-                        vision::Banner::Arrival => Reason::Confirm,
-                    },
-                );
+            if let Err(reason) = result {
+                diag::blocked(Feature::Gather, reason);
             }
         }
-        fire
+        result.ok()
+    }
+    fn detect(&mut self, p: &[u8], at: Instant) -> Result<Request, Reason> {
+        if vision::summary_title(p) {
+            self.arrival.interrupt();
+            if !vision::summary_button(p) {
+                self.summary.interrupt();
+                return Err(Reason::SummaryButton);
+            }
+            return if self.summary.update(true, at) {
+                Ok(Request::Summary)
+            } else if self.summary.latched {
+                Err(Reason::SummarySuppressed)
+            } else {
+                Err(Reason::SummaryConfirm)
+            };
+        }
+        // A covered title while the same close tab is still visible is
+        // insufficient evidence to rearm an already handled summary.
+        if self.summary.latched && vision::summary_button(p) {
+            self.summary.interrupt();
+        } else {
+            self.summary.update(false, at);
+        }
+        let banner = vision::banner(p);
+        if self.arrival.update(banner == vision::Banner::Arrival, at) {
+            return Ok(Request::Visitors);
+        }
+        Err(match banner {
+            vision::Banner::Absent => Reason::NoBanner,
+            vision::Banner::Other => Reason::BannerText,
+            vision::Banner::Arrival if self.arrival.latched => Reason::Suppressed,
+            vision::Banner::Arrival => Reason::Confirm,
+        })
+    }
+}
+impl Latch {
+    fn interrupt(&mut self) {
+        self.previous = false;
+        self.absent = None;
     }
     fn update(&mut self, visible: bool, at: Instant) -> bool {
         if !visible {
@@ -64,6 +106,8 @@ impl Trigger {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    Summary,
+    SummaryClosed,
     Icon,
     List,
     Confirm,
@@ -71,6 +115,7 @@ enum Step {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    CloseSummary,
     Open(i32, i32),
     Switch(usize, i32),
     Allow,
@@ -81,6 +126,12 @@ enum Action {
 impl Step {
     fn info(self) -> (&'static str, &'static str, &'static str) {
         match self {
+            Self::Summary => ("summary", "关闭好友互动总结", "timeout_summary"),
+            Self::SummaryClosed => (
+                "summary_closed",
+                "核对总结是否关闭",
+                "timeout_summary_close",
+            ),
             Self::Icon => ("icon", "打开访客列表", "timeout_icon"),
             Self::List => ("list", "核对采集开关", "timeout_list"),
             Self::Confirm => ("confirm", "确认允许采集", "timeout_confirm_or_limit"),
@@ -134,6 +185,16 @@ impl Review {
         templates: &Templates,
     ) -> Option<Self> {
         match step {
+            Step::Summary => {
+                return (vision::summary_title(p) && vision::summary_button(p))
+                    .then(|| Self::new(Action::CloseSummary))
+            }
+            Step::SummaryClosed => {
+                return (!vision::summary_title(p)
+                    && !vision::summary_button(p)
+                    && (visit::multiplayer_icon(p).is_some() || vision::owner(p)))
+                .then(|| Self::new(Action::Done))
+            }
             Step::Icon => {
                 return visit::multiplayer_icon(p).map(|(x, y)| Self::new(Action::Open(x, y)))
             }
@@ -361,7 +422,16 @@ impl Run {
                 }
                 let gap = f.captured - after;
                 after = f.captured;
+                if !matches!(self.step, Step::Summary | Step::SummaryClosed)
+                    && vision::summary_title(f.bgra)
+                {
+                    // Yield to the monitor for a separate double-checked close.
+                    return Err("summary_visible");
+                }
                 let found = Review::observe(self.step, f.bgra, list, &pass, &templates);
+                if self.step == Step::Summary && found.is_none() {
+                    return Err("summary_uncertain");
+                }
                 if let Some(review) = found {
                     if previous.as_ref() == Some(&review) && gap <= pace::GAP {
                         break (review, f.captured);
@@ -399,6 +469,10 @@ impl Run {
                 );
             }
             let (x, y, event, next) = match review.action {
+                Action::CloseSummary => {
+                    let (x, y) = vision::SUMMARY_CLOSE;
+                    (x, y, "close_summary", Step::SummaryClosed)
+                }
                 Action::Open(x, y) => (x, y, "open", Step::List),
                 Action::Switch(row, y) => {
                     self.row = row;
@@ -484,12 +558,15 @@ fn failure(error: &str) -> &'static str {
     }
 }
 
-pub(super) fn start(state: &Control, token: u64, app: &AppHandle, game: &Game) {
+pub(super) fn start(state: &Control, token: u64, app: &AppHandle, game: &Game, request: Request) {
     static ID: AtomicU64 = AtomicU64::new(1);
     let mut run = Run {
         id: ID.fetch_add(1, SeqCst),
         start: Instant::now(),
-        step: Step::Icon,
+        step: match request {
+            Request::Visitors => Step::Icon,
+            Request::Summary => Step::Summary,
+        },
         row: 0,
         feedback: feedback::Feedback::default(),
     };
@@ -500,24 +577,30 @@ pub(super) fn start(state: &Control, token: u64, app: &AppHandle, game: &Game) {
         run.notify(app, Some("busy"));
         return;
     };
-    let Some(list) = state.whitelist.lock().unwrap().clone() else {
-        run.log("stop", Some("settings_unavailable"));
-        run.notify(app, Some("settings_unavailable"));
-        return;
+    let list = match request {
+        Request::Summary => GatherWhitelist::default(),
+        Request::Visitors => {
+            let Some(list) = state.whitelist.lock().unwrap().clone() else {
+                run.log("stop", Some("settings_unavailable"));
+                run.notify(app, Some("settings_unavailable"));
+                return;
+            };
+            run.log(
+                if list.enabled {
+                    "whitelist_on"
+                } else {
+                    "whitelist_off"
+                },
+                None,
+            );
+            if list.enabled && list.names.is_empty() {
+                run.log("complete", Some("empty_list"));
+                run.notify(app, Some("empty_list"));
+                return;
+            }
+            list
+        }
     };
-    run.log(
-        if list.enabled {
-            "whitelist_on"
-        } else {
-            "whitelist_off"
-        },
-        None,
-    );
-    if list.enabled && list.names.is_empty() {
-        run.log("complete", Some("empty_list"));
-        run.notify(app, Some("empty_list"));
-        return;
-    }
     let control = app.state::<cooking::Control>();
     let result = run.execute(&lease, game, &control, &list);
     drop(lease);

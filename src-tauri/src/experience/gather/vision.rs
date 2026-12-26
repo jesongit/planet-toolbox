@@ -33,8 +33,7 @@ impl Frame<'_> {
                         g < 158
                     }
                 };
-                // Each character of the landing notification needs its own
-                // strokes, so a different first character cannot be masked by the rest.
+                // Bright captions need strokes in each character separately.
                 (if bright {
                     ink.chunks_exact(5)
                         .all(|glyph| glyph.iter().filter(|p| hit(p)).count() >= 4)
@@ -44,6 +43,81 @@ impl Frame<'_> {
             })
         })
     }
+}
+
+// Fixed 好友互动总结 title only. Five strokes per glyph plus the spaces
+// between strokes, relative to (220, 104) in the normalized client.
+#[rustfmt::skip]
+const SUMMARY_INK: &[(usize, usize)] = &[
+    (7, 3), (11, 12), (8, 18), (24, 6), (21, 23),
+    (34, 6), (38, 13), (52, 15), (46, 20), (54, 24),
+    (75, 4), (66, 8), (71, 18), (80, 21), (63, 24),
+    (95, 4), (93, 17), (99, 22), (106, 11), (112, 18),
+    (122, 9), (134, 6), (139, 12), (126, 21), (136, 24),
+    (151, 5), (154, 17), (165, 8), (159, 21), (170, 24),
+];
+#[rustfmt::skip]
+const SUMMARY_GAPS: &[(usize, usize)] = &[
+    (17, 8), (16, 20), (35, 11), (46, 15), (70, 14), (73, 21),
+    (95, 8), (109, 18), (130, 10), (130, 21), (161, 9), (165, 21),
+];
+
+pub(super) fn summary_title(p: &[u8]) -> bool {
+    let f = Frame(p);
+    // Dark blue header on both sides. Do not inspect the avatars or names.
+    [216, 400].into_iter().all(|x| {
+        let (r, g, b) = f.rgb(x, 116);
+        r.abs_diff(28) < 18 && g.abs_diff(54) < 20 && b.abs_diff(79) < 22 && r < g && g < b
+    }) && f.text(220, 104, SUMMARY_INK, SUMMARY_GAPS, true)
+}
+
+pub(super) const SUMMARY_CLOSE: (i32, i32) = (1062, 123);
+
+pub(super) fn summary_button(p: &[u8]) -> bool {
+    let f = Frame(p);
+    let (x, y) = SUMMARY_CLOSE;
+    let at = |dx, dy| f.rgb((x + dx) as usize, (y + dy) as usize);
+    // The white X, its dark circular backing and the teal tab. The
+    // neighboring help button has neither the X nor this tab.
+    [(0, 0), (-7, -7), (7, -7), (-7, 7), (7, 7)]
+        .into_iter()
+        .all(|(dx, dy)| {
+            let (r, g, b) = at(dx, dy);
+            r > 210 && g > 210 && b > 170
+        })
+        && [(0, -12), (0, 12), (-13, 0), (13, 0)]
+            .into_iter()
+            .all(|(dx, dy)| at(dx, dy).1 < 85)
+        && [-21, 21].into_iter().all(|dx| {
+            let (r, g, b) = at(dx, 0);
+            r.abs_diff(43) < 25 && g.abs_diff(108) < 25 && b.abs_diff(118) < 25
+        })
+}
+
+#[cfg(test)]
+pub(super) fn summary_fixture() -> Vec<u8> {
+    let mut p = [79, 54, 28, 255].repeat(1280 * 720);
+    let mut set = |x: usize, y: usize, color: [u8; 4]| {
+        let i = (y * 1280 + x) * 4;
+        p[i..i + 4].copy_from_slice(&color);
+    };
+    for &(dx, dy) in SUMMARY_INK {
+        set(220 + dx, 104 + dy, [216, 232, 237, 255]);
+    }
+    for x in 1038usize..1087 {
+        for y in 106usize..141 {
+            let (dx, dy) = (x.abs_diff(1062), y.abs_diff(123));
+            let color = if dx.abs_diff(dy) <= 3 && dx + dy <= 18 {
+                [216, 250, 255, 255]
+            } else if dx * dx + dy * dy <= 16 * 16 {
+                [42, 46, 53, 255]
+            } else {
+                [118, 108, 43, 255]
+            };
+            set(x, y, color);
+        }
+    }
+    p
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

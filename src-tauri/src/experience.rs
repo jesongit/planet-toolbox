@@ -694,7 +694,7 @@ enum Prompt {
 struct Edges {
     arrow: Arrow,
     skip: skip::Tracker,
-    arrival: gather::Trigger,
+    gather: gather::Trigger,
     reel_previous: bool,
     reel_latched: bool,
     reel_absent: Option<Instant>,
@@ -721,7 +721,7 @@ impl Edges {
     fn interrupt_prompts(&mut self) {
         self.arrow.interrupt();
         self.skip.interrupt();
-        self.arrival.interrupt();
+        self.gather.interrupt();
         self.reel_previous = false;
         self.reel_absent = None;
     }
@@ -1023,10 +1023,11 @@ fn monitor(
         }
         if token & GATHER != 0 {
             if feed_only {
+                edges.gather.interrupt();
                 diag::blocked(Feature::Gather, Reason::Obscured);
-            } else if edges.arrival.observe(frame.bgra, frame.captured) {
+            } else if let Some(request) = edges.gather.observe(frame.bgra, frame.captured) {
                 drop(source);
-                gather::start(state, token, app, &game);
+                gather::start(state, token, app, &game, request);
                 edges.interrupt();
                 break;
             }

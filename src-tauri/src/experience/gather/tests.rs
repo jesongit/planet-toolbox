@@ -5,7 +5,13 @@ fn retry_needs_an_unsent_icon_miss_and_an_idle_pointer() {
     let mut retry = IconRetry::default();
     let miss = cooking::desktop::POINTER_MOVED;
     assert_eq!(failure(miss), "pointer_moved");
-    for step in [Step::List, Step::Confirm, Step::Closed] {
+    for step in [
+        Step::List,
+        Step::Confirm,
+        Step::Closed,
+        Step::Summary,
+        Step::SummaryClosed,
+    ] {
         assert!(!retry.begin(step, miss));
     }
     for e in [
@@ -179,7 +185,7 @@ fn row_templates() {
 
 #[test]
 fn one_run_per_sustained_banner_even_through_capture_restarts() {
-    let mut trigger = Trigger::default();
+    let mut trigger = Latch::default();
     let t = Instant::now();
     assert!(!trigger.update(true, t));
     trigger.interrupt();
@@ -229,6 +235,78 @@ fn detect(step: Step, p: &[u8], previous: usize) -> Option<Action> {
         pass.attempted.push((previous - 1, None));
     }
     observe(step, p, &GatherWhitelist::default(), &pass).map(|r| r.action)
+}
+
+#[test]
+fn summary_needs_title_and_close_on_consecutive_frames_and_only_clicks_once() {
+    use crate::realtime::scaler::Scaler;
+    let p = vision::summary_fixture();
+    let mut plane = vec![0; p.len()];
+    let plan = Scaler::assists(1280, 720, false, false, false).gather(true);
+    plan.render(&p, Scaler::new(1280, 720).crop, &mut plane);
+    let cover = |x: usize, y: usize, w: usize, h: usize| {
+        let mut v = plane.clone();
+        for line in y..y + h {
+            let i = 4 * (line * 1280 + x);
+            v[i..i + 4 * w].fill(0);
+        }
+        v
+    };
+    for glyph in 0..6 {
+        assert_eq!(
+            detect(Step::Summary, &cover(220 + glyph * 29, 104, 29, 28), 0),
+            None
+        );
+    }
+    let no_x = cover(1065, 126, 8, 8);
+    let no_title = cover(220, 104, 174, 28);
+    let blank = vec![0; plane.len()];
+    for invalid in [&no_x, &no_title, &blank] {
+        assert_eq!(detect(Step::Summary, invalid, 0), None);
+        assert_eq!(detect(Step::SummaryClosed, invalid, 0), None);
+    }
+    assert_eq!(detect(Step::Summary, &plane, 0), Some(Action::CloseSummary));
+    assert_eq!(detect(Step::SummaryClosed, &plane, 0), None);
+    assert_eq!(detect(Step::List, &plane, 0), None);
+    let mut trigger = Trigger::default();
+    let t = Instant::now();
+    let at = |i| t + pace::SAMPLE * i;
+    assert_eq!(trigger.detect(&plane, t), Err(Reason::SummaryConfirm));
+    trigger.interrupt();
+    assert_eq!(trigger.observe(&plane, at(1)), None);
+    assert_eq!(trigger.detect(&no_x, at(2)), Err(Reason::SummaryButton));
+    assert_eq!(trigger.observe(&plane, at(3)), None);
+    assert_eq!(trigger.observe(&plane, at(4)), Some(Request::Summary));
+    trigger.interrupt();
+    for i in 5..10 {
+        assert_eq!(trigger.observe(&no_title, at(i)), None);
+    }
+    assert_eq!(
+        trigger.detect(&plane, at(10)),
+        Err(Reason::SummarySuppressed)
+    );
+    assert_eq!(trigger.observe(&blank, at(11)), None);
+    assert_eq!(
+        trigger.observe(&blank, at(11) + super::super::ABSENCE),
+        None
+    );
+    assert_eq!(trigger.observe(&plane, t + pace::STEP), None);
+    assert_eq!(
+        trigger.observe(&plane, t + pace::STEP + pace::SAMPLE),
+        Some(Request::Summary)
+    );
+}
+
+#[test]
+#[ignore = "本机 GATHER_SUMMARY_PNG 好友互动总结原图"]
+fn native_summary_frame() {
+    let p = panel_png("GATHER_SUMMARY_PNG");
+    assert_eq!(detect(Step::Summary, &p, 0), Some(Action::CloseSummary));
+    assert_eq!(detect(Step::SummaryClosed, &p, 0), None);
+    assert_eq!(vision::SUMMARY_CLOSE, (1062, 123));
+    for step in [Step::Icon, Step::List, Step::Confirm, Step::Closed] {
+        assert_eq!(detect(step, &p, 0), None);
+    }
 }
 
 #[test]
@@ -285,7 +363,7 @@ fn visitor_replay() {
         check_name(on, "GATHER_VIDEO_NAME");
         let mut p = vec![0; 1280 * 720 * 4];
         for enabled in [false, true] {
-            let plan = Scaler::assists(w, h, false, false, false).arrival(enabled);
+            let plan = Scaler::assists(w, h, false, false, false).gather(enabled);
             plan.render(&raw.stdout[..w * h * 4], Area(0, 0, w, h), &mut p);
             assert_eq!(
                 vision::banner(&p) == vision::Banner::Arrival,
@@ -384,6 +462,10 @@ fn native_gather_frames() {
     };
     let full = Scaler::new(2560, 1440);
     let mut raw = load("181702-047");
+    assert_eq!(
+        detect(Step::SummaryClosed, &full.normalize(&raw), 0),
+        Some(Action::Done)
+    );
     assert!(matches!(
         detect(Step::Icon, &full.normalize(&raw), 0),
         Some(Action::Open(..))
@@ -392,7 +474,7 @@ fn native_gather_frames() {
         px.swap(0, 2);
     }
     for other in [false, true] {
-        let plan = Scaler::assists(2560, 1440, other, other, other).arrival(true);
+        let plan = Scaler::assists(2560, 1440, other, other, other).gather(true);
         let Area(l, t, r, b) = plan.crop;
         let crop = (t..b)
             .flat_map(|y| raw[(y * 2560 + l) * 4..(y * 2560 + r) * 4].iter().copied())
@@ -401,9 +483,12 @@ fn native_gather_frames() {
         plan.render(&crop, plan.crop, &mut plane);
         let mut trigger = Trigger::default();
         let now = Instant::now();
-        assert!(!trigger.observe(&plane, now));
-        assert!(trigger.observe(&plane, now + pace::SAMPLE));
-        assert!(!trigger.observe(&plane, now + pace::SAMPLE * 2));
+        assert_eq!(trigger.observe(&plane, now), None);
+        assert_eq!(
+            trigger.observe(&plane, now + pace::SAMPLE),
+            Some(Request::Visitors)
+        );
+        assert_eq!(trigger.observe(&plane, now + pace::SAMPLE * 2), None);
         // Replay a stacked and horizontally displaced notice, without the avatar.
         let mut shifted = vec![0; plane.len()];
         for y in 165..240 {
@@ -418,6 +503,7 @@ fn native_gather_frames() {
         assert_eq!(vision::banner(&shifted), vision::Banner::Other);
     }
     let panel = full.normalize(&load("181708-957"));
+    assert_eq!(detect(Step::SummaryClosed, &panel, 0), Some(Action::Done));
     check_name(&panel, "GATHER_PNG_NAME");
     assert!(matches!(
         detect(Step::List, &panel, 0),

@@ -410,6 +410,73 @@ fn gather_whitelist_trace_is_local_and_contains_only_decisions() {
 }
 
 #[test]
+fn gather_summary_separates_click_from_return_and_omits_disabled_events() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = service(temp.path());
+    let record = |m: &Metrics, id, stage, event, reason| {
+        m.record_gather(id, stage, event, 0, Duration::from_millis(200), reason);
+    };
+    record(&s.metrics, 0, "summary", "start", None);
+    assert_eq!(s.metrics.drain(), json!({}));
+    assert!(s.set(true).enabled);
+    for reason in [
+        Reason::SummaryConfirm,
+        Reason::SummaryButton,
+        Reason::SummarySuppressed,
+    ] {
+        s.metrics.counts[Feature::Gather as usize].blocked[reason as usize].fetch_add(1, Relaxed);
+    }
+    for (id, reason) in [(1, None), (2, Some("timeout_summary_close"))] {
+        for event in ["start", "search", "close_summary", "clicked"] {
+            record(&s.metrics, id, "summary", event, None);
+        }
+        record(&s.metrics, id, "summary_closed", "search", None);
+        record(
+            &s.metrics,
+            id,
+            "summary_closed",
+            if reason.is_none() { "complete" } else { "stop" },
+            reason,
+        );
+    }
+    for (id, reason) in [
+        (3, "manual_stop"),
+        (4, "summary_uncertain"),
+        (5, "input_failed"),
+    ] {
+        record(&s.metrics, id, "summary", "stop", Some(reason));
+    }
+    assert!(!s.set(false).enabled);
+    let records = read(&temp.path().join("logs/toolbox-0.jsonl"));
+    let gather = &records.last().unwrap()["actions"]["gather"];
+    assert_eq!(
+        gather["blocked"],
+        json!({"summary_confirm":1,"summary_button_uncertain":1,"summary_suppressed":1})
+    );
+    let events = gather["events"].as_array().unwrap();
+    assert_eq!(events.len(), 15);
+    assert!(events
+        .iter()
+        .all(|e| e["row"] == 0 && e.as_object().unwrap().len() == 7));
+    for (i, group) in events[..12].chunks_exact(6).enumerate() {
+        assert!(group.iter().all(|e| e["run_id"] == i + 1));
+        assert_eq!(group[2]["event"], "close_summary");
+        assert_eq!(group[3]["event"], "clicked");
+        assert_eq!(group[5]["stage"], "summary_closed");
+    }
+    assert_eq!(events[5]["event"], "complete");
+    for (row, reason) in events[11..].iter().zip([
+        "timeout_summary_close",
+        "manual_stop",
+        "summary_uncertain",
+        "input_failed",
+    ]) {
+        assert_eq!(row["event"], "stop");
+        assert_eq!(row["reason"], reason);
+    }
+}
+
+#[test]
 fn gather_records_actions_and_first_stop_without_character_data() {
     let temp = tempfile::tempdir().unwrap();
     let mut s = service(temp.path());

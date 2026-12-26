@@ -69,7 +69,7 @@ impl Source {
             hwnd,
             rect,
             protected,
-            Scaler::assists(w, h, protected.is_some(), dialogue, skip).arrival(gather),
+            Scaler::assists(w, h, protected.is_some(), dialogue, skip).gather(gather),
         )
     }
     fn bind(

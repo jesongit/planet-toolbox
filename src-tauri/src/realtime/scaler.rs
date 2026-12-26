@@ -98,12 +98,14 @@ impl Scaler {
         }
         Self::plan(w, h, areas)
     }
-    pub(crate) fn arrival(mut self, enabled: bool) -> Self {
+    pub(crate) fn gather(mut self, enabled: bool) -> Self {
         if !enabled {
             return self;
         }
-        // Only the landing notification is needed until we open the panel.
-        self.areas.push(Area(920, 104, 1250, 552));
+        self.areas.extend([
+            Area(920, 104, 1250, 552), // arrival banner and summary close button
+            Area(214, 102, 402, 134),  // 好友互动总结 title
+        ]);
         Self::plan(self.w, self.h, self.areas)
     }
     fn plan(w: usize, h: usize, areas: Vec<Area>) -> Self {
