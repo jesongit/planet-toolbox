@@ -123,7 +123,7 @@ article:has(.offers) .row-head, .row-head:has(.birthday) { min-height: 54px; }
 
 article:has(.offers) { container-type: inline-size; }
 .market-line { display: flex; align-items: center; gap: 3px; padding: 5px 3px; }
-.market-line .item-icon { width: 24px; height: 24px; }
+.market-line .item-icon { width: 24px; height: 24px; align-self: center; }
 .market-line .pin-item { width: 22px; }
 @container (max-width: 350px) {
   .market-line:has(.channel):has(.next:enabled) .item-icon { display: none; }

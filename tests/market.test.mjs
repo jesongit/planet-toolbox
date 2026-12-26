@@ -245,6 +245,12 @@ test('三个市场星空码独立解析，缺失时不使用 UID', () => {
   }
 })
 
+test('市场商品小图标在共用的图鉴外框内垂直居中', () => {
+  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
+  const rule = css.match(/\.market-line\s+\.item-icon\s*\{([^}]*)\}/)?.[1]
+  assert.match(rule, /align-self:\s*center\b/)
+})
+
 // 在内存里运行实际组件，直接触发 Vue 节点上的点击处理器。
 function renderOffers(section, label, busy = false) {
   const source = readFileSync(new URL('../src/components/Offers.vue', import.meta.url), 'utf8')
