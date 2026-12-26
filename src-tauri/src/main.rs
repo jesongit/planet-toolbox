@@ -217,6 +217,7 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             update::check_update,
+            update::manual::download_update,
             update::install_update,
             update::update_ready,
             update::planet_tools_ready,

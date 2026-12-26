@@ -138,7 +138,7 @@ impl Catalog {
             .iter()
             .any(|n| n.kind == "github" && n.projects.iter().any(|p| p == id))
     }
-    pub(super) async fn ready(&self, target: &Reference, log: Distribution) -> Vec<String> {
+    pub(super) async fn ready(&self, target: &Reference, log: Distribution) -> Vec<Mirror> {
         let mut jobs = JoinSet::new();
         let mut roots = Vec::new();
         for node in self
@@ -147,11 +147,14 @@ impl Catalog {
             .filter(|n| n.kind != "github" && n.projects.contains(&target.project))
         {
             for root in node.endpoints() {
-                if roots.iter().any(|s| s == root) || roots.len() >= 24 {
+                if roots.iter().any(|s: &Mirror| s.root == root) || roots.len() >= 24 {
                     continue;
                 }
                 let index = roots.len();
-                roots.push(root.to_owned());
+                roots.push(Mirror {
+                    root: root.into(),
+                    id: node.id.clone(),
+                });
                 let (root, id, target) = (root.to_owned(), node.id.clone(), target.clone());
                 jobs.spawn(async move {
                     let status =

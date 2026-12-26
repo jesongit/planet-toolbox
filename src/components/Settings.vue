@@ -36,7 +36,7 @@ function persist(value: LocalProfile) {
 }
 import BackupPanel from '../BackupPanel.vue'
 import DiagnosticsSettings from './DiagnosticsSettings.vue'
-import { update, checkUpdate, installUpdate, mib, toggleAutomatic } from '../updates'
+import { update, updateBusy, checkUpdate, downloadNodes, downloadUpdate, installUpdate, mib, toggleAutomatic } from '../updates'
 import DownloadProgress from './DownloadProgress.vue'
 import PlanetSettings from './PlanetSettings.vue'
 import changelog from '../../CHANGELOG.md?raw'
@@ -116,14 +116,29 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
         <div class="pref update-header">
           <span>星笺工具箱 <button class="version" title="更新记录与第三方许可" :aria-label="`v${update.version} 更新记录与第三方许可`" :aria-expanded="showVersion" @click="showVersion = !showVersion">v{{ update.version }}</button></span>
           <div class="update-actions">
-            <button v-if="update.release?.available" class="refresh install" :disabled="update.checking || update.installing" @click="installUpdate">{{ update.installing ? '更新中…' : '更新并重启' }}</button>
-            <button class="refresh" :disabled="update.checking || update.installing" @click="checkUpdate()">{{ update.checking ? '检查中…' : '检查更新' }}</button>
+            <button v-if="update.release?.available" class="refresh install" :disabled="updateBusy" @click="installUpdate">{{ update.installing ? '更新中…' : '更新并重启' }}</button>
+            <button class="refresh" :disabled="updateBusy" @click="checkUpdate()">{{ update.checking ? '检查中…' : '检查更新' }}</button>
           </div>
         </div>
         <small v-if="update.installError" class="warning" role="alert" @vue:mounted="$event.el?.scrollIntoView({ block: 'nearest' })">更新未完成。{{ update.installError }}</small>
         <small v-if="update.recovery" class="warning" role="alert">{{ update.recovery }}</small>
         <small v-if="update.status" role="status">{{ update.status }}</small>
-        <DownloadProgress v-if="update.progress" label="更新下载进度" :downloaded="update.progress.downloaded" :total="update.progress.total" />
+        <DownloadProgress v-if="update.installing && update.progress" label="更新下载进度" :downloaded="update.progress.downloaded" :total="update.progress.total" />
+        <div v-if="update.release && downloadNodes.length" class="manual-download" role="group" aria-label="手动下载">
+          <div class="manual-heading">手动下载 v{{ update.release.version }}<small>仅保存，不安装</small></div>
+          <div class="nodes">
+            <button v-for="node in downloadNodes" :key="node.id" class="refresh"
+              :disabled="updateBusy" :aria-label="`从${node.name}下载`" @click="downloadUpdate(node.id)">
+              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 2v8m-3-3 3 3 3-3M2 10v2a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-2" />
+              </svg>
+              {{ node.name }}
+            </button>
+          </div>
+          <small v-if="update.downloadMessage" role="status">{{ update.downloadMessage }}</small>
+          <small v-if="update.downloadError" class="warning" role="alert">{{ update.downloadError }}</small>
+          <DownloadProgress v-if="update.downloading && update.progress" label="手动下载进度" :downloaded="update.progress.downloaded" :total="update.progress.total" />
+        </div>
         <div v-if="showVersion" class="version-info">
           <p class="capture-result" tabindex="0" aria-label="更新记录">{{ changelog }}</p>
           <small>烹饪模板 · MaaPetit v0.2.6-beta.3 · AGPL-3.0</small>
@@ -195,4 +210,9 @@ small, p { color: var(--ink-2); font-size: 12px; }
 .update-actions button { padding: 0 6px; }
 .updates .install { background: var(--yellow-soft); color: var(--ink); }
 .updates .warning { text-align: left; white-space: pre-wrap; }
+.manual-download { border-block: 1px solid var(--line-soft); padding: 8px 0 10px; }
+.manual-heading, .nodes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.manual-heading { font-size: 13px; justify-content: space-between; margin-bottom: 5px; }
+.nodes button { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; max-width: 100%; padding: 4px 9px; background: var(--paper-warm); white-space: normal; }
+.nodes svg { flex-shrink: 0; }
 </style>

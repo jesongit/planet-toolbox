@@ -1,6 +1,8 @@
 //! Release metadata and executable verification. No path or URL comes from IPC.
 mod install;
+pub mod manual;
 use crate::diagnostics::Distribution;
+use crate::distributor::DownloadNode;
 #[cfg(not(feature = "update-test"))]
 use crate::distributor::{http, Plan};
 pub use install::startup;
@@ -29,6 +31,7 @@ const KEY: &str = include_str!("../tests/update.pub");
 #[cfg(not(feature = "update-test"))]
 const KEY: &str = include_str!("../update.pub");
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+static TRANSFER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 // A background prune must never hold the OS update lock during worker handoff.
 static MAINTENANCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -62,6 +65,7 @@ pub struct Status {
     available: bool,
     notes: String,
     size: u64,
+    nodes: Vec<DownloadNode>,
 }
 #[derive(Serialize, Clone)]
 struct Progress {
@@ -127,7 +131,7 @@ fn fixture(name: &str) -> Result<File> {
     File::open(Path::new(&base).join(name)).map_err(|e| format!("测试文件读取失败 {e}"))
 }
 
-async fn manifest(log: Distribution) -> Result<(Vec<u8>, Release, Vec<String>)> {
+async fn manifest(log: Distribution) -> Result<(Vec<u8>, Release, Vec<DownloadNode>)> {
     #[cfg(feature = "update-test")]
     let raw = {
         let mut raw = Vec::new();
@@ -153,18 +157,22 @@ async fn manifest(log: Distribution) -> Result<(Vec<u8>, Release, Vec<String>)> 
     #[cfg(not(feature = "update-test"))]
     let sources = executable_sources(&plan, &release)?;
     #[cfg(feature = "update-test")]
-    let sources = vec![release.url.clone()];
+    let sources = vec![DownloadNode {
+        id: "fixture".into(),
+        github: false,
+        urls: vec![release.url.clone()],
+    }];
     Ok((raw, release, sources))
 }
 
 #[cfg(not(feature = "update-test"))]
-fn executable_sources(plan: &Plan, release: &Release) -> Result<Vec<String>> {
+fn executable_sources(plan: &Plan, release: &Release) -> Result<Vec<DownloadNode>> {
     if plan.version() != format!("v{}", release.version)
         || release.url != format!("{RELEASES}{}/toolbox.exe", plan.version())
     {
         return Err("程序版本与分发清单不匹配".into());
     }
-    plan.checked_sources("toolbox.exe", plan.version(), release.size, &release.sha256)
+    plan.checked_nodes("toolbox.exe", release.size, &release.sha256)
 }
 
 fn progress(app: &AppHandle, phase: &'static str, downloaded: u64, total: u64) {
@@ -183,19 +191,17 @@ async fn download(
     log: Distribution,
     app: &AppHandle,
     release: &Release,
-    to: &Path,
-) -> Result<()> {
+    dir: &Path,
+) -> Result<tempfile::NamedTempFile> {
     let mut last = "无可用更新来源".to_owned();
     for (index, url) in urls.into_iter().enumerate() {
-        match download_once(app, release, &url, to).await {
+        match download_once(app, release, &url, dir).await {
             Ok(file) => {
                 file.as_file()
                     .sync_all()
                     .map_err(|e| format!("更新文件写入失败 {e}"))?;
-                file.persist_noclobber(to)
-                    .map_err(|e| format!("无法保存更新文件 {e}"))?;
                 log.log("verified", "executable", "sha256", release.size);
-                return Ok(());
+                return Ok(file);
             }
             Err(DownloadError::Local(e)) => return Err(e),
             Err(DownloadError::Source(e)) => {
@@ -221,13 +227,12 @@ async fn download_once(
     app: &AppHandle,
     release: &Release,
     _url: &str,
-    to: &Path,
+    dir: &Path,
 ) -> std::result::Result<tempfile::NamedTempFile, DownloadError> {
     use DownloadError::{Local, Source};
     // 每个线路独立写入，失败时丢弃残缺文件，仅提交完整且校验成功的内容。
     let mut file =
-        tempfile::NamedTempFile::new_in(to.parent().ok_or_else(|| Local("无效的下载目录".into()))?)
-            .map_err(|e| Local(format!("无法创建临时文件 {e}")))?;
+        tempfile::NamedTempFile::new_in(dir).map_err(|e| Local(format!("无法创建临时文件 {e}")))?;
     let mut count = 0u64;
     let mut hash = Sha256::new();
     let mut last = Instant::now();
@@ -292,14 +297,20 @@ pub async fn check_update(app: AppHandle) -> Result<Status> {
     let log = Distribution::new("toolbox_check");
     let result = manifest(log).await;
     log.finish(&result, "check");
-    let (_, r, _) = result?;
+    let (_, r, nodes) = result?;
     let current = app.package_info().version.to_string();
+    let available = newer(&r.version, &current)?;
+    let downloadable = available
+        || r.version
+            .cmp_precedence(&app.package_info().version)
+            .is_eq();
     Ok(Status {
-        available: newer(&r.version, &current)?,
+        available,
         current,
         version: r.version.to_string(),
         notes: r.notes,
         size: r.size,
+        nodes: if downloadable { nodes } else { vec![] },
     })
 }
 
@@ -315,7 +326,11 @@ async fn prepare(app: &AppHandle, requested: &str, log: Distribution) -> Result<
         .tempdir()
         .map_err(|e| e.to_string())?;
     fs::write(stage.path().join("update.json"), raw).map_err(|e| e.to_string())?;
-    download(sources, log, app, &r, &stage.path().join("download.bin")).await?;
+    let urls = sources.into_iter().flat_map(|node| node.urls).collect();
+    download(urls, log, app, &r, stage.path())
+        .await?
+        .persist_noclobber(stage.path().join("download.bin"))
+        .map_err(|e| format!("无法保存更新文件 {e}"))?;
     progress(app, "preparing", r.size, r.size);
     tauri::async_runtime::spawn_blocking(move || install::handoff(stage))
         .await
@@ -329,6 +344,10 @@ async fn prepare(app: &AppHandle, requested: &str, log: Distribution) -> Result<
 #[tauri::command]
 pub async fn install_update(app: AppHandle, version: String) -> Result<()> {
     let log = Distribution::new("toolbox_install");
+    let Ok(_transfer) = TRANSFER.try_lock() else {
+        log.log("stop", "install", "busy", 0);
+        return Err("正在下载或安装更新".into());
+    };
     if INSTALLING.swap(true, Ordering::AcqRel) {
         log.log("stop", "install", "busy", 0);
         return Err("正在安装更新".into());

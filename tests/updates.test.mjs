@@ -173,6 +173,106 @@ async function mountUpdates(t, { visible = true, storage = new Map(), check }) {
 }
 const releaseOf = version => ({ current: '1.0.8', version, available: true, notes: '更新内容', size: 123 })
 
+test('仅手动下载将 Github 置顶，节点连续编号，缺少来源时不虚构按钮', async t => {
+  const ui = await import('../src/updates.ts?node-labels')
+  const a = { id: 'a', github: false }, b = { id: 'b', github: false }
+  const origin = { id: 'origin', github: true }
+  const release = { ...releaseOf('1.0.9'), nodes: [a, b, origin] }
+  const calls = []
+  globalThis.window = { __TAURI_INTERNALS__: { async invoke(cmd, args) {
+    if (cmd === 'check_update') return structuredClone(release)
+    assert.equal(cmd, 'download_update')
+    calls.push(args.node)
+    throw '分发连接失败'
+  } } }
+  t.after(() => { delete globalThis.window })
+  for (const [nodes, names, ids] of [
+    [[a, b, origin], ['Github', '节点1', '节点2'], ['origin', 'a', 'b']],
+    [[b, origin], ['Github', '节点1'], ['origin', 'b']],
+    [[a, b], ['节点1', '节点2'], ['a', 'b']],
+    [[origin], ['Github'], ['origin']],
+    [[], [], []],
+  ]) {
+    release.nodes = nodes
+    await ui.checkUpdate()
+    assert.deepEqual(ui.downloadNodes.value.map(n => n.name), names)
+    assert.deepEqual(ui.update.release.nodes.map(n => n.id), nodes.map(n => n.id))
+    for (const { id, name } of ui.downloadNodes.value) {
+      await ui.downloadUpdate(id)
+      assert.equal(ui.update.downloadError, `${name} 下载失败，分发连接失败`)
+    }
+    assert.deepEqual(calls.splice(0), ids)
+  }
+})
+
+test('手动下载只传所选节点和版本，允许同版，进度和重复操作与安装互斥', async t => {
+  const ui = await import('../src/updates.ts?manual')
+  const nodes = [{ id: 'a', github: false }, { id: 'b', github: true }]
+  const calls = [], handlers = []
+  const started = Promise.withResolvers(), result = Promise.withResolvers()
+  globalThis.window = {
+    __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    __TAURI_INTERNALS__: {
+      transformCallback: fn => handlers.push(fn),
+      async invoke(cmd, args) {
+        if (cmd === 'plugin:event|listen') return args.handler
+        if (cmd === 'plugin:event|unlisten') return
+        calls.push([cmd, args])
+        if (cmd === 'check_update') return { ...releaseOf('1.0.8'), available: false, nodes }
+        started.resolve()
+        return result.promise
+      },
+    },
+  }
+  t.after(() => { delete globalThis.window })
+  await ui.checkUpdate()
+  await ui.downloadUpdate('https://example.org')
+  const pending = ui.downloadUpdate('b')
+  await started.promise
+  assert.equal(ui.update.downloading, 'b')
+  assert.equal(ui.update.installing, false)
+  assert.equal(ui.updateBusy.value, true)
+  handlers[0]({ payload: { phase: 'downloading', downloaded: 9, total: 123 } })
+  assert.equal(ui.update.progress.downloaded, 9)
+  await ui.downloadUpdate('a')
+  await ui.checkUpdate(true, true)
+  await ui.installUpdate()
+  result.resolve('星笺工具箱-v1.0.8.exe')
+  await pending
+  handlers[0]({ payload: { phase: 'verifying' } })
+  assert.match(ui.update.downloadMessage, /已保存.*星笺工具箱-v1\.0\.8\.exe/)
+  assert.equal(ui.update.progress, null)
+  assert.equal(ui.updateBusy.value, false)
+  assert.deepEqual(calls.map(([cmd]) => cmd), ['check_update', 'download_update'])
+  assert.deepEqual(calls[1][1], { version: '1.0.8', node: 'b' })
+})
+
+test('手动下载失败不切换节点，允许用户改选或再次检查，不丢失新版安装入口', async t => {
+  const ui = await import('../src/updates.ts?manual-retry')
+  const nodes = [{ id: 'one', github: false }, { id: 'two', github: false }]
+  const seen = []
+  globalThis.window = { __TAURI_INTERNALS__: { async invoke(cmd, args) {
+    if (cmd === 'check_update') return { ...releaseOf('1.0.9'), nodes }
+    assert.equal(cmd, 'download_update')
+    seen.push(args.node)
+    if (args.node === 'one') throw '更新文件大小或 SHA-256 校验失败'
+    return '星笺工具箱-v1.0.9.exe'
+  } } }
+  t.after(() => { delete globalThis.window })
+  await ui.checkUpdate()
+  await ui.downloadUpdate('one')
+  assert.deepEqual(seen, ['one'])
+  assert.match(ui.update.downloadError, /节点1.*SHA-256/)
+  assert.equal(ui.update.downloadMessage, '')
+  assert.equal(ui.available.value, true)
+  await ui.downloadUpdate('two')
+  assert.deepEqual(seen, ['one', 'two'])
+  assert.equal(ui.update.downloadError, '')
+  assert.match(ui.update.downloadMessage, /已保存/)
+  await ui.checkUpdate()
+  assert.equal(ui.update.downloadMessage, '')
+})
+
 test('启动握手之后检查，收起时迟到的结果不弹，重新显示去重，关闭只暂缓且定时检查不弹', async t => {
   const first = Promise.withResolvers()
   let result = first.promise

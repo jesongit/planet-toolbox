@@ -44,7 +44,10 @@ fn plan() -> Plan {
             sha256: "a".repeat(64),
             path: "projects/data/special/r2.json".into(),
         },
-        roots: vec!["https://r2.pid.im/base".into()],
+        roots: vec![Mirror {
+            root: "https://r2.pid.im/base".into(),
+            id: "r2".into(),
+        }],
         github: true,
         files: HashMap::from([(
             "data.zip".to_string(),
@@ -62,6 +65,57 @@ fn plan() -> Plan {
         )]),
     }
 }
+#[test]
+fn node_buttons_group_ready_endpoints_and_bind_the_selection_to_the_file() {
+    let mut p = plan();
+    p.target.version = "data-5".into();
+    let digest = sha(b"data");
+    let first = p.checked_nodes("data.zip", 4, &digest).unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(!first[0].github);
+    assert!(first[1].github);
+    p.roots.insert(
+        0,
+        Mirror {
+            root: "https://cdn.pid.im".into(),
+            id: "main".into(),
+        },
+    );
+    p.roots.insert(
+        1,
+        Mirror {
+            root: "https://cdn4.pid.im".into(),
+            ..p.roots[0].clone()
+        },
+    );
+    let nodes = p.checked_nodes("data.zip", 4, &digest).unwrap();
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].urls.len(), 2);
+    assert_eq!(nodes[1].id, first[0].id);
+    assert_eq!(nodes[2].id, first[1].id);
+    assert_eq!(nodes[2].urls, first[1].urls);
+    assert_eq!(
+        nodes
+            .iter()
+            .flat_map(|n| n.urls.iter().cloned())
+            .collect::<Vec<_>>(),
+        p.checked_sources("data.zip", p.version(), 4, &digest)
+            .unwrap()
+    );
+    let ipc = serde_json::to_value(&nodes).unwrap();
+    for (i, node) in nodes.iter().enumerate() {
+        assert_eq!(ipc[i], json!({"id": node.id, "github": i == 2}));
+    }
+    p.files.get_mut("data.zip").unwrap().sources.clear();
+    assert_eq!(p.checked_nodes("data.zip", 4, &digest).unwrap().len(), 2);
+    p.files.get_mut("data.zip").unwrap().sha256 = sha(b"more");
+    assert!(p.checked_nodes("data.zip", 4, &digest).is_err());
+    assert_ne!(
+        p.checked_nodes("data.zip", 4, &sha(b"more")).unwrap()[0].id,
+        nodes[0].id
+    );
+}
+
 #[test]
 fn mirror_first_only_exact_bound_github_asset_can_follow() {
     let mut p = plan();

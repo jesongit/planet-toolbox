@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue'
-import { deferUpdate, installUpdate, mib, promptedRelease as release, skipUpdate, update } from '../updates'
+import { deferUpdate, installUpdate, mib, promptedRelease as release, skipUpdate, update, updateBusy } from '../updates'
 import DownloadProgress from './DownloadProgress.vue'
 
 const dialog = ref<HTMLDialogElement>()
@@ -40,7 +40,7 @@ onUnmounted(() => {
       </div>
       <div class="actions">
         <button :disabled="update.installing || update.checking" @click="skipUpdate">跳过此版本</button>
-        <button class="install" :disabled="update.installing || update.checking" @click="installUpdate">{{ update.installing ? '更新中…' : '更新并重启' }}</button>
+        <button class="install" :disabled="updateBusy" @click="installUpdate">{{ update.installing ? '更新中…' : '更新并重启' }}</button>
       </div>
     </template>
   </dialog>

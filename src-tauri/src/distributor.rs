@@ -162,9 +162,23 @@ fn validate_files(
     Ok(files)
 }
 
+#[derive(Clone)]
+struct Mirror {
+    root: String,
+    id: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct DownloadNode {
+    pub id: String,
+    pub github: bool,
+    #[serde(skip)]
+    pub urls: Vec<String>,
+}
+
 pub(crate) struct Plan {
     target: Reference,
-    roots: Vec<String>,
+    roots: Vec<Mirror>,
     github: bool,
     files: HashMap<String, File>,
 }
@@ -255,7 +269,7 @@ impl Plan {
         }
         let mirrors = roots
             .iter()
-            .map(|root| url(root, &format!("{}/manifest.json", target.dir())));
+            .map(|mirror| url(&mirror.root, &format!("{}/manifest.json", target.dir())));
         let centers = catalog
             .roots()
             .into_iter()
@@ -295,7 +309,7 @@ impl Plan {
         let mut sources = self
             .roots
             .iter()
-            .map(|root| url(root, &format!("{}/{name}", self.target.dir())))
+            .map(|mirror| url(&mirror.root, &format!("{}/{name}", self.target.dir())))
             .collect::<Result<Vec<_>>>()?;
         if self.github && file.archive.is_none() {
             let repo = match self.target.project.as_str() {
@@ -327,6 +341,38 @@ impl Plan {
             return Err("分发文件与项目签名摘要不匹配".into());
         }
         self.sources(name, file, tag)
+    }
+
+    // The checked list has one URL per ready endpoint, followed only by
+    // the original asset if both the catalog and the manifest allow it.
+    #[cfg_attr(feature = "update-test", allow(dead_code))] // Drill builds read a local executable.
+    pub(crate) fn checked_nodes(
+        &self,
+        name: &str,
+        size: u64,
+        hash: &str,
+    ) -> Result<Vec<DownloadNode>> {
+        let sources = self.checked_sources(name, self.version(), size, hash)?;
+        let mut nodes: Vec<DownloadNode> = Vec::new();
+        for (i, source) in sources.into_iter().enumerate() {
+            let (key, github) = match self.roots.get(i) {
+                Some(m) => (format!("mirror:{}", m.id), false),
+                None => ("github".to_owned(), true),
+            };
+            // A new check may reorder the nodes. Bind the choice to the
+            // signed file and node identity, never to a position or IPC URL.
+            let id = sha(format!("{hash}:{key}").as_bytes());
+            if let Some(node) = nodes.iter_mut().find(|n| n.id == id) {
+                node.urls.push(source);
+            } else {
+                nodes.push(DownloadNode {
+                    id,
+                    github,
+                    urls: vec![source],
+                });
+            }
+        }
+        Ok(nodes)
     }
 
     pub(crate) async fn metadata(

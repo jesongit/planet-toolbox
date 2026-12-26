@@ -847,7 +847,9 @@ impl Distribution {
             "分发节点限流" => "rate_limit",
             "分发节点文件不可用" => "not_found",
             "分发连接失败" | "分发节点响应异常" => "network",
-            "正在安装更新" => "busy",
+            "正在安装更新" | "正在下载或安装更新" => "busy",
+            "所选下载节点或文件已变化，请重新检查更新" => "node_changed",
+            _ if e.starts_with("无法创建临时文件") => "storage",
             _ if e.contains("签名") => "signature",
             _ if e.contains("摘要")
                 || e.contains("SHA-256")

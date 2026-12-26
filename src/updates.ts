@@ -3,7 +3,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import pkg from '../package.json' with { type: 'json' }
 
-interface Release { current: string; version: string; available: boolean; notes: string; size: number }
+interface DownloadNode { id: string; github: boolean }
+interface Release { current: string; version: string; available: boolean; notes: string; size: number; nodes: DownloadNode[] }
 const phases = {
   downloading: '正在下载更新包',
   verifying: '正在校验更新包…',
@@ -29,10 +30,21 @@ const skipKey = 'xingjian.toolbox.update.skipped'
 const state = reactive({
   visible: false, skipped: '', promptVersion: '', skipError: '',
   version: pkg.version, checking: false, installing: false, automatic: true,
+  downloading: '', downloadMessage: '', downloadError: '',
   release: null as Release | null, progress: null as Progress | null,
   status: '', installError: '', recovery: '', checked: '', startupFinished: false,
 })
 export const update = state
+// Only reorder the buttons. Automatic updates keep the signed catalog's priority.
+export const downloadNodes = computed(() => {
+  const nodes = state.release?.nodes ?? []
+  const mirrors = nodes.filter(node => !node.github)
+    .map(({ id }, i) => ({ id, name: `节点${i + 1}` }))
+  const github = nodes.find(node => node.github)
+  if (github) mirrors.unshift({ id: github.id, name: 'Github' })
+  return mirrors
+})
+export const updateBusy = computed(() => state.checking || state.installing || !!state.downloading)
 export const available = computed(() => state.release?.available && !state.installing)
 
 // Signed manifests use stable three-part versions. Compare numerically (1.0.10 > 1.0.9).
@@ -76,13 +88,14 @@ export function toggleAutomatic() {
 
 let promptRequested = false
 export async function checkUpdate(background = false, prompt = false) {
-  if (state.installing) return
+  if (state.installing || state.downloading) return
   if (background && prompt) promptRequested = true
   if (state.checking) return
   state.checking = true
   if (!background) {
     state.status = ''
     state.installError = ''
+    state.downloadMessage = state.downloadError = ''
   }
   try {
     const release = await invoke<Release>('check_update')
@@ -100,23 +113,60 @@ export async function checkUpdate(background = false, prompt = false) {
   } finally { promptRequested = false; state.checking = false }
 }
 
+// Ignore late events from a finished transfer, even if unlisten fails.
+async function progressListener() {
+  let active = true
+  const stop = await listen<Progress>('update-progress', ({ payload }) => {
+    if (!active) return
+    state.progress = payload
+    if (state.downloading) state.downloadMessage = phases[payload.phase]
+    else state.status = phases[payload.phase]
+  }).catch(() => undefined)
+  if (!stop) return
+  return async () => {
+    active = false
+    await Promise.resolve().then(stop).catch(() => {})
+  }
+}
+
+export async function downloadUpdate(id: string) {
+  const release = state.release
+  const node = downloadNodes.value.find(n => n.id === id)
+  if (updateBusy.value || !release || !node) return
+  state.downloading = id
+  state.downloadError = ''
+  state.downloadMessage = '正在核对版本和下载节点…'
+  state.progress = null
+  let stop
+  try {
+    stop = await progressListener()
+    if (!stop) state.downloadMessage = '正在下载，暂时无法显示进度…'
+    const file = await invoke<string>('download_update', { version: release.version, node: id })
+    state.downloadMessage = `已保存到「下载」文件夹 · ${file}`
+  } catch (error) {
+    state.downloadMessage = ''
+    const reason = typeof error === 'string' ? error : error instanceof Error ? error.message : '请稍后重试'
+    state.downloadError = `${node.name} 下载失败，${reason}`
+  } finally {
+    await stop?.()
+    state.progress = null
+    state.downloading = ''
+  }
+}
+
 export async function installUpdate() {
-  if (state.checking || state.installing || !state.release?.available) return
+  if (updateBusy.value || !state.release?.available) return
   const { version } = state.release
   state.installing = true
   state.installError = ''
+  state.downloadMessage = state.downloadError = ''
   state.status = '正在等待本机记录保存…'
   state.progress = null
-  // 每次安装独立监听，失败后晚到的进度不能覆盖错误或下一次尝试。
-  let active = true, stop: (() => void) | undefined
+  let stop
   try {
     const { flushRecords } = await import('./records.ts')
     await flushRecords()
-    stop = await listen<Progress>('update-progress', ({ payload }) => {
-      if (!active) return
-      state.progress = payload
-      state.status = phases[payload.phase]
-    }).catch(() => undefined)
+    stop = await progressListener()
     state.status = stop ? '正在核对版本…' : '正在更新，暂时无法显示进度…'
     await invoke('install_update', { version })
     // 原生端确认助手就绪后负责退出，前端不重复退出或解锁安装按钮。
@@ -128,8 +178,7 @@ export async function installUpdate() {
     state.progress = null
     state.installing = false
   } finally {
-    active = false
-    if (stop) await Promise.resolve(stop()).catch(() => {})
+    await stop?.()
   }
 }
 

@@ -95,24 +95,30 @@ fn signed_release_toolbox_round_trip() {
             .await
             .unwrap();
         let mut release = verify(&raw, KEY).unwrap();
-        let urls = executable_sources(&plan, &release).unwrap();
-        assert!(!urls[0].starts_with("https://github.com/"));
-        let bytes =
-            crate::distributor::download(urls, release.size, &release.sha256, log, || |_| {})
+        let nodes = executable_sources(&plan, &release).unwrap();
+        assert!(!nodes[0].urls[0].starts_with("https://github.com/"));
+        for (index, node) in nodes.into_iter().enumerate() {
+            assert_eq!(node.github, node.urls[0] == release.url);
+            let bytes =
+                crate::distributor::download(node.urls, release.size, &release.sha256, log, || {
+                    |_| {}
+                })
                 .await
                 .unwrap();
-        check_hash(
-            &release,
-            bytes.len() as u64,
-            Sha256::new().chain_update(&bytes),
-        )
-        .unwrap();
-        println!(
-            "toolbox {} {} {}",
-            release.version,
-            bytes.len(),
-            release.sha256
-        );
+            check_hash(
+                &release,
+                bytes.len() as u64,
+                Sha256::new().chain_update(&bytes),
+            )
+            .unwrap();
+            println!(
+                "source {index} github={} toolbox {} {} {}",
+                node.github,
+                release.version,
+                bytes.len(),
+                release.sha256
+            );
+        }
         release.size += 1;
         assert!(executable_sources(&plan, &release).is_err());
         release.version = Version::new(0, 0, 0);
@@ -138,6 +144,7 @@ fn github_origin_round_trip() {
         let origin = executable_sources(&plan, &release)
             .unwrap()
             .into_iter()
+            .flat_map(|node| node.urls)
             .find(|s| *s == release.url)
             .unwrap();
         let bytes =

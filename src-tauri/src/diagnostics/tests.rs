@@ -607,6 +607,59 @@ fn visit_log_preserves_panel_entry_and_outcomes_without_clipboard_data() {
 }
 
 #[test]
+fn manual_download_log_keeps_the_node_index_and_outcome_without_location_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut service = service(tmp.path());
+    let run = Distribution::new("toolbox_download");
+    run.record(&service.metrics, "selected", "node", "node_index", 1);
+    assert_eq!(service.metrics.drain(), json!({}));
+    assert!(service.set(true).enabled);
+    let record =
+        |event, stage, reason, value| run.record(&service.metrics, event, stage, reason, value);
+    record("selected", "node", "node_index", 1);
+    record("verified", "executable", "sha256", 1234);
+    record("complete", "save", "ok", 0);
+    let errors = [
+        ("request", "正在下载或安装更新", "busy"),
+        (
+            "node",
+            "所选下载节点或文件已变化，请重新检查更新",
+            "node_changed",
+        ),
+        ("executable", "分发请求超时", "timeout"),
+        ("executable", "更新文件大小或 SHA-256 校验失败", "integrity"),
+        ("save", "无法写入下载文件夹", "storage"),
+    ];
+    for (stage, error, _) in errors {
+        let failed = Distribution::new("toolbox_download");
+        failed.record(
+            &service.metrics,
+            "stop",
+            stage,
+            Distribution::reason(error),
+            0,
+        );
+    }
+    assert!(!service.set(false).enabled);
+    let lines = read(&tmp.path().join("logs/toolbox-0.jsonl"));
+    let events = lines.last().unwrap()["actions"]["distribution"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events.len(), 3 + errors.len());
+    assert_eq!(events[0]["value"], 1);
+    assert_eq!(events[2]["event"], "complete");
+    assert!(events[..3].iter().all(|e| e["run_id"] == run.id));
+    assert!(events
+        .iter()
+        .all(|e| e["operation"] == "toolbox_download" && e.as_object().unwrap().len() == 8));
+    for (event, (stage, _, reason)) in events[3..].iter().zip(errors) {
+        assert_eq!(event["stage"], stage);
+        assert_eq!(event["reason"], reason);
+        assert_eq!(event["event"], "stop");
+    }
+}
+
+#[test]
 fn distribution_log_is_opt_in_bounded_and_retains_failure_reasons() {
     let tmp = tempfile::tempdir().unwrap();
     let mut service = service(tmp.path());
