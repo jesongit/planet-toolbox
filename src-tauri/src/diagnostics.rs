@@ -19,7 +19,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 #[cfg(test)]
-pub(crate) use tests::reel_log;
+pub(crate) use tests::{reel_log, shop_log};
 use windows_sys::Win32::{
     Foundation::FILETIME,
     System::{
@@ -43,7 +43,7 @@ macro_rules! labels {
         impl $name { const LABELS:&'static [&'static str]=&[$($label),+]; }
     }
 }
-labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",Visit=>"visit",Gather=>"gather",FeedConfirmed=>"feed_confirmed",NvidiaOverlay=>"nvidia_overlay",ToolboxSite=>"toolbox_site",XingjianSite=>"xingjian_site",QqGroup=>"qq_group");
+labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",ShopItem=>"shop_item",Visit=>"visit",Gather=>"gather",FeedConfirmed=>"feed_confirmed",NvidiaOverlay=>"nvidia_overlay",ToolboxSite=>"toolbox_site",XingjianSite=>"xingjian_site",QqGroup=>"qq_group");
 const _: () = assert!(Feature::LABELS.len() <= u64::BITS as usize);
 labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed",Init=>"init",Readback=>"readback",RetryLater=>"retry_later",Forced=>"forced",Ingredients=>"ingredients_changed",RewardMissing=>"reward_missing",ClickFailed=>"click_failed",PointCovered=>"point_covered",WindowMoved=>"window_moved",Offscreen=>"offscreen",Obscured=>"obscured",CaptureFailed=>"capture_failed",Incomplete=>"incomplete_frame",NoBanner=>"no_banner",BannerText=>"banner_text",SummaryButton=>"summary_button_uncertain",SummaryConfirm=>"summary_confirm",SummarySuppressed=>"summary_suppressed",ZHeld=>"z_held",FeedWait=>"feed_wait",Consuming=>"consuming",OverlayStyle=>"overlay_style",OverlayBounds=>"overlay_bounds",OverlayAffinity=>"overlay_affinity");
 
@@ -268,6 +268,127 @@ impl Metrics {
     }
 }
 
+pub(crate) fn capture_event(
+    run_id: u32,
+    round: u32,
+    elapsed: Duration,
+    event: &'static str,
+    reason: &'static str,
+) {
+    metrics().record_capture(run_id, round, elapsed, event, reason)
+}
+impl Metrics {
+    fn record_capture(
+        &self,
+        run_id: u32,
+        round: u32,
+        elapsed: Duration,
+        event: &'static str,
+        reason: &'static str,
+    ) {
+        if self.active.load(Acquire) {
+            self.record_step(
+                &self.capture_events,
+                event,
+                json!({
+                    "run_id": run_id, "round": round, "elapsed_ms": elapsed.as_millis(),
+                    "event": event, "reason": reason,
+                }),
+            );
+        }
+    }
+}
+
+// WebView events carry only fixed action codes, never journal data or profile fields.
+#[tauri::command]
+pub(crate) fn journal_event(run_id: u64, action: &str, elapsed_ms: u64) {
+    metrics().record_journal(run_id, action, elapsed_ms);
+}
+impl Metrics {
+    fn record_journal(&self, run_id: u64, action: &str, elapsed_ms: u64) {
+        if !self.active.load(Acquire) {
+            return;
+        }
+        let (stage, event) = match action {
+            "radiant_filter" | "hybrids_open" | "hybrids_filter" | "hybrids_all" => {
+                ("browse", "complete")
+            }
+            "hybrids_empty" => ("browse", "stop"),
+            "preview" => ("reset", "start"),
+            "atlas" | "all" => ("reset", "confirmed"),
+            "daily" | "reminder" | "schedule" | "journal" => ("reset", "applied"),
+            "cancelled" | "unreadable" | "changed" | "busy" => ("reset", "stop"),
+            "daily_failed" | "reminder_failed" | "schedule_failed" | "journal_failed" => {
+                ("reset", "stop")
+            }
+            "rollback_failed" | "restored" => ("rollback", "stop"),
+            "saved" => ("reset", "complete"),
+            _ => return,
+        };
+        self.record_step(
+            &self.journal_events,
+            event,
+            json!({
+                "run_id":run_id,"stage":stage,"event":event,"reason":action,"elapsed_ms":elapsed_ms
+            }),
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShopRun<'a> {
+    metrics: &'a Metrics,
+    id: u64,
+    start: Instant,
+}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ShopStep {
+    pub stage: &'static str,
+    pub item: Option<usize>,
+    pub batch: u32,
+    pub expected: u32,
+    pub done: u32,
+}
+impl ShopRun<'static> {
+    pub(crate) fn new() -> Self {
+        Self::with_metrics(metrics())
+    }
+}
+impl<'a> ShopRun<'a> {
+    fn with_metrics(metrics: &'a Metrics) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            metrics,
+            id: NEXT.fetch_add(1, Relaxed),
+            start: Instant::now(),
+        }
+    }
+    pub(crate) fn reject(self, reason: &'static str) {
+        self.log(
+            ShopStep {
+                stage: "start",
+                ..Default::default()
+            },
+            "stop",
+            reason,
+        );
+    }
+    pub(crate) fn log(self, step: ShopStep, event: &'static str, reason: &'static str) {
+        if !self.metrics.active.load(Acquire) {
+            return;
+        }
+        self.metrics.record_step(
+            &self.metrics.shop_events,
+            event,
+            json!({
+                "run_id": self.id, "elapsed_ms": self.start.elapsed().as_millis(),
+                "stage": step.stage, "item": step.item, "batch": step.batch,
+                "expected": step.expected, "done": step.done, "event": event, "reason": reason,
+            }),
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ReelRun<'a> {
     metrics: &'a Metrics,
@@ -420,6 +541,9 @@ impl Default for Metrics {
             reel_events: Mutex::default(),
             alt_events: Mutex::default(),
             visit_events: Mutex::default(),
+            shop_events: Mutex::default(),
+            capture_events: Mutex::default(),
+            journal_events: Mutex::default(),
             distribution: Mutex::default(),
             gather_events: Mutex::default(),
             ingredient_events: Mutex::default(),
@@ -436,6 +560,9 @@ struct Metrics {
     reel_events: Mutex<Vec<ReelEvent>>,
     alt_events: Mutex<Vec<AltEvent>>,
     visit_events: Mutex<Vec<Value>>,
+    shop_events: Mutex<Vec<Value>>,
+    capture_events: Mutex<Vec<Value>>,
+    journal_events: Mutex<Vec<Value>>,
     distribution: Mutex<Vec<Value>>,
     gather_events: Mutex<Vec<Value>>,
     ingredient_events: Mutex<Vec<Value>>,
@@ -612,6 +739,28 @@ impl Metrics {
             std::mem::take(&mut *self.visit_events.lock().unwrap_or_else(|e| e.into_inner()));
         if !visits.is_empty() {
             out["visit"]["events"] = Value::Array(visits);
+        }
+        let shop = std::mem::take(&mut *self.shop_events.lock().unwrap_or_else(|e| e.into_inner()));
+        if !shop.is_empty() {
+            out["shop_buy"]["events"] = Value::Array(shop);
+        }
+        let capture = std::mem::take(
+            &mut *self
+                .capture_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if !capture.is_empty() {
+            out["alt_w"]["events"] = Value::Array(capture);
+        }
+        let journal = std::mem::take(
+            &mut *self
+                .journal_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if !journal.is_empty() {
+            out["journal"]["events"] = Value::Array(journal);
         }
         let gather =
             std::mem::take(&mut *self.gather_events.lock().unwrap_or_else(|e| e.into_inner()));

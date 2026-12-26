@@ -38,7 +38,7 @@ enum ShortcutAction {
     Cook(usize, u32),
     Backpack(usize, u32),
     Buy(usize, u32),
-    Capture,
+    Capture(usize, u32),
 }
 
 fn route_shortcut(
@@ -54,7 +54,7 @@ fn route_shortcut(
         (Code::KeyC, Some((id, pid))) if id == foreground => ShortcutAction::Cook(id, pid),
         (Code::KeyB, Some((id, pid))) if id == foreground => ShortcutAction::Buy(id, pid),
         (Code::KeyF, Some((id, pid))) if id == foreground => ShortcutAction::Backpack(id, pid),
-        (Code::KeyW, Some((id, _))) if id == foreground => ShortcutAction::Capture,
+        (Code::KeyW, Some((id, pid))) if id == foreground => ShortcutAction::Capture(id, pid),
         _ => ShortcutAction::Ignore,
     }
 }
@@ -261,6 +261,7 @@ fn main() {
             screenshot::screenshot_hotkey_ready,
             codex::capture_codex,
             codex::codex_notice,
+            codex::codex_valid,
             codex::win::toolbox_notice,
             codex::win::island::island_set,
             codex::win::island::island_creatures,
@@ -272,6 +273,7 @@ fn main() {
             diagnostics::diagnostics_status,
             diagnostics::diagnostics_set,
             diagnostics::diagnostics_open,
+            diagnostics::journal_event,
             experience::experience_status,
             experience::experience_configure,
             experience::gather_whitelist_configure,
@@ -296,7 +298,7 @@ fn main() {
                 .global_shortcut()
                 .on_shortcut(shortcut, |app, _, event| {
                     // MOD_NOREPEAT suppresses held keys. Ignore asynchronous releases.
-                    if event.state() == ShortcutState::Pressed {
+                    if event.state() == ShortcutState::Pressed && !codex::blocks(app, "alt_q") {
                         toggle_panel(app);
                     }
                 });
@@ -308,7 +310,10 @@ fn main() {
             let registered = app.global_shortcut().on_shortcut(cook, |app, _, event| {
                 // Windows global-hotkey registers MOD_NOREPEAT. Its asynchronous
                 // release poll can arrive after a second, intentional keystroke.
-                if event.state() != ShortcutState::Pressed || cooking::stop_running(app) {
+                if event.state() != ShortcutState::Pressed
+                    || codex::blocks(app, "alt_c")
+                    || cooking::stop_running(app)
+                {
                     return;
                 }
                 if let Some(window) = app.get_webview_window("main") {
@@ -326,32 +331,45 @@ fn main() {
             experience::register(app.handle());
             let buy = Shortcut::new(Some(Modifiers::ALT), Code::KeyB);
             let registered = app.global_shortcut().on_shortcut(buy, |app, _, event| {
-                if event.state() != ShortcutState::Pressed || shop_buy::stop_running(app) {
+                if event.state() != ShortcutState::Pressed
+                    || codex::blocks(app, "alt_b")
+                    || shop_buy::stop_running(app)
+                {
                     return;
                 }
                 if let Some(window) = app.get_webview_window("main") {
                     if let ShortcutAction::Buy(id, pid) = foreground_action(&window, Code::KeyB) {
                         shop_buy::request_start(app, id, pid);
+                        return;
                     }
                 }
+                diagnostics::ShopRun::new().reject("not_foreground_game");
             });
             if registered.is_err() {
                 codex::win::notice("Alt+B 被占用，自动购买不可用", 5000);
             }
             app.manage(shop_buy::Control::new(registered.is_ok()));
             let backpack = Shortcut::new(Some(Modifiers::ALT), Code::KeyF);
-            if let Err(error) = app.global_shortcut().on_shortcut(backpack, |app, _, event| {
-                if event.state() != ShortcutState::Pressed || experience::stop_backpack(app) {
-                    return;
-                }
-                if let Some(window) = app.get_webview_window("main") {
-                    if let ShortcutAction::Backpack(id, pid) = foreground_action(&window, Code::KeyF) {
-                        experience::start_backpack(app, id, pid);
+            if let Err(error) = app
+                .global_shortcut()
+                .on_shortcut(backpack, |app, _, event| {
+                    if event.state() != ShortcutState::Pressed
+                        || codex::blocks(app, "alt_f")
+                        || experience::stop_backpack(app)
+                    {
                         return;
                     }
-                }
-                diagnostics::AltF::new().route("rejected", "game_not_foreground");
-            }) {
+                    if let Some(window) = app.get_webview_window("main") {
+                        if let ShortcutAction::Backpack(id, pid) =
+                            foreground_action(&window, Code::KeyF)
+                        {
+                            experience::start_backpack(app, id, pid);
+                            return;
+                        }
+                    }
+                    diagnostics::AltF::new().route("rejected", "game_not_foreground");
+                })
+            {
                 eprintln!("无法注册 Alt+F: {error}");
                 codex::win::notice("Alt+F 被占用，一键丢东西不可用", 5000);
             }
@@ -451,6 +469,7 @@ fn shutdown(app: &AppHandle) {
     shop_buy::interrupt();
     cooking::interrupt();
     experience::shutdown(app);
+    codex::stop(app, "shutdown", "");
     shop_buy::join();
     cooking::join();
     codex::win::island::shutdown();
@@ -499,7 +518,7 @@ mod tests {
         assert_eq!(route_shortcut(Code::KeyE, 10, 20, game), Ignore);
         assert_eq!(route_shortcut(Code::KeyR, 10, 20, game), Ignore);
         assert_eq!(route_shortcut(Code::KeyC, 10, 20, game), Cook(10, 42));
-        assert_eq!(route_shortcut(Code::KeyW, 10, 20, game), Capture);
+        assert_eq!(route_shortcut(Code::KeyW, 10, 20, game), Capture(10, 42));
         assert_eq!(route_shortcut(Code::KeyQ, 10, 20, game), Ignore);
         assert_eq!(route_shortcut(Code::KeyF, 10, 20, game), Backpack(10, 42));
         assert_eq!(route_shortcut(Code::KeyB, 10, 20, game), Buy(10, 42));

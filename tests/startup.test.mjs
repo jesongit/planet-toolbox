@@ -39,3 +39,9 @@ test('首次打开显示快捷键，同版和回退不弹窗，升级按数字�
     assert.equal(startupNotice('0.9.9', next), 'updated')
   }
 })
+
+test('双按录入与单按共用 Alt+W，提示退出方式、互斥和公开上架', () => {
+  const [, title, detail] = backgroundKeys.find(([key]) => key === 'Alt + W + W')
+  assert.match(title, /持续录入.*Alt\+W 退出/)
+  assert.match(detail, /暂停其他快捷键和自动操作.*公开上架.*只发一次/)
+})

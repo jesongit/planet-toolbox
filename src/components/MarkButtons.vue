@@ -56,10 +56,9 @@ function downgrade() {
 </template>
 
 <style scoped>
-.radiant button:nth-child(1) svg { color: #ee5483; }
-.radiant button:nth-child(2) svg { color: #9969e6; }
-.radiant button:nth-child(3) svg { color: #0cabb2; }
-.radiant svg { stroke: color-mix(in srgb, currentColor 75%, var(--ink)); stroke-width: 1.2; }
+.radiant button:nth-child(1) img { filter: hue-rotate(-97deg) brightness(.85); }
+.radiant button:nth-child(2) img { filter: hue-rotate(-145deg) brightness(.78); }
+.radiant button:nth-child(3) img { filter: hue-rotate(125deg) brightness(.82); }
 dialog { padding: 0; width: min(300px, 90%); max-height: 90%; color: var(--ink); background: var(--paper-card); border: 1px solid var(--line-strong); border-radius: 16px; }
 dialog > div { padding: 14px; overflow-wrap: anywhere; }
 dialog::backdrop { background: #16253570; }

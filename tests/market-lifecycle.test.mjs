@@ -162,7 +162,7 @@ test('全局搜索、市场页及市场固定项按需刷新，隐藏的最近�
 })
 
 
-test('Tab 循环主页面，Shift+Tab 仅在图鉴循环子页，星屿页也可全局搜索', async t => {
+test('Tab 循环主页面，Shift+Tab 在「更多」内循环子页，杂交和星屿页也可全局搜索', async t => {
   const { useBrowse, pages, books } = await import('../src/components/useBrowse.ts')
   const fixed = ref([]), recent = ref([])
   const s = mount(t, null, visible => useBrowse({ fixed, recent }, () => 0, { showRecent: true, minutes: 5 }, visible))
@@ -175,11 +175,20 @@ test('Tab 循环主页面，Shift+Tab 仅在图鉴循环子页，星屿页也可
     assert.equal(b.tab.value, page)
   }
   b.navigate('atlas')
+  assert.equal(pages.atlas, '更多')
+  assert.equal(books.other, '其他')
+  assert.equal(books.hybrids, '杂交')
   for (const book of [...Object.keys(books).slice(1), 'creatures']) {
     b.cycleBook()
     assert.equal(b.tab.value, 'atlas')
     assert.equal(b.book.value, book)
   }
+  b.navigate('atlas', 'hybrids')
+  assert.equal(b.hybridView.value, true)
+  assert.deepEqual(b.rows.value, [])
+  b.query.value = '百子莲'
+  assert.equal(b.tab.value, 'quick')
+  assert.equal(b.hybridView.value, false)
   b.navigate('atlas', 'islands')
   b.query.value = '鱼'
   assert.equal(b.tab.value, 'quick')
@@ -207,7 +216,11 @@ test('已满星只在生物图鉴出现，包含三星与焕彩，切换分类�
   assert.equal(browse.filters.value.full, '已满星')
   browse.filter.value = 'full'
   assert.deepEqual(browse.rows.value.map(item => item.key), keys.slice(3))
+  assert.equal(browse.filters.value.radiant, '焕彩')
+  browse.filter.value = 'radiant'
+  assert.deepEqual(browse.rows.value.map(item => item.key), [keys[4]])
   browse.navigate('atlas', 'cooking')
   assert.equal(browse.filter.value, 'all')
   assert.equal(browse.filters.value.full, undefined)
+  assert.equal(browse.filters.value.radiant, undefined)
 })

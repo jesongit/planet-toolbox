@@ -743,40 +743,72 @@ export function recognize(buffer: ArrayBuffer, templates: Templates, items: Entr
   return scan
 }
 
+// Only the newly saved group is emphasized. Proficiency levels share the same separator.
+export function captureParts(line: string) {
+  const parts = /^(已录入.*?　)(新增 .*?)(　·　升星 .*)?$/.exec(line)
+  return parts ? [parts[1], parts[2], parts[3] ?? ''] : [line, '', '']
+}
+
+const proficiencyLabels = ['', '入门', '掌握', '熟练', '完美']
+function scanNames(hits: Hit[], kind: Kind, proficiency: boolean, current: Record<string, number>) {
+  const quality = (value: number) => kind === 'creatures' && value === 4 ? '焕彩' : `${value}星`
+  const kept = ({ key, value }: Hit) => current[key] > value ? `（保留${quality(current[key])}）` : ''
+  if (proficiency) {
+    return [4, 3, 2, 1].flatMap(level => {
+      const names = hits.filter(hit => hit.value === level).map(hit => hit.name + kept(hit))
+      return names.length ? [`${proficiencyLabels[level]} ${level}星　${names.join('、')}`] : []
+    }).join('　·　')
+  }
+  return hits.map(hit => kind === 'creatures'
+    ? `${hit.name} ${quality(hit.value)}${kept(hit)}` : hit.name).join('、')
+}
+
 export function mergeScan({ kind, hits, proficiency, locked = [], notched = [], unrated = [] }: Scan, current: Record<string, number>) {
-  const marks = { ...current }, changes: string[] = [], existing: string[] = []
+  const marks = { ...current }
+  const added: Hit[] = [], upgraded: Hit[] = [], existing: Hit[] = []
   const removed = new Map<string, string>()
   const confirmed = proficiency ? [] : locked.filter(entry => !hits.some(hit => hit.key === entry.key))
   // An inset or missing rating alone never authorizes deleting existing journal data.
   const special = [...notched, ...unrated].filter(e => !hits.some(h => h.key === e.key) && !confirmed.some(c => c.key === e.key))
-  const lockedCount = confirmed.length + special.length
   for (const { key, name } of confirmed) {
     if (!marks[key]) continue
     delete marks[key]
     removed.set(key, name)
   }
-  let added = 0, upgraded = 0
-  for (const { name, key, value } of hits) {
-    const previous = marks[key] ?? 0
-    const label = kind === 'creatures' ? `${name} ${value === 4 ? '焕彩' : `${value}星`}` : name
-    if (value <= previous) { existing.push(label); continue }
-    if (previous) upgraded++
-    else added++
-    changes.push(label); marks[key] = value
+  for (const hit of hits) {
+    const previous = marks[hit.key] ?? 0
+    if (hit.value <= previous) { existing.push(hit); continue }
+    if (previous) upgraded.push(hit)
+    else added.push(hit)
+    marks[hit.key] = hit.value
   }
   const unit = proficiency ? '道' : '个'
   const title = proficiency ? '菜肴熟练度' : categories[kind]
-  const summary = `识别到${title} ${hits.length + lockedCount} ${unit}，新增 ${added} ${unit}` +
-    (upgraded ? `，升星 ${upgraded} ${unit}` : '') +
-    (lockedCount ? `，未解锁 ${lockedCount} 个，清除 ${removed.size} 个` : '')
-  const body = proficiency
-    ? [4, 3, 2, 1].flatMap(level => {
-        const names = hits.filter(hit => hit.value === level).map(hit => hit.name)
-        return names.length ? [`${['', '入门', '掌握', '熟练', '完美'][level]} ${level}星　${names.join('、')}`] : []
-      }).join('　·　') || '请让菜肴图标和下方熟练度标识完整显示'
-    : [removed.size ? `未解锁，已清除　${[...removed.values()].join('、')}` : '',
-        special.length ? `未解锁，保留原记录　${special.map(e => e.name).join('、')}` : '',
-        hits.length ? (lockedCount ? '已解锁　' : '') + [...changes, ...existing].join('、') : '',
-      ].filter(Boolean).join('　·　') || (confirmed.length ? '未解锁条目均未标记，无需清除' : '请确保名称和物品底板完整可见')
-  return { marks, removed: [...removed.keys()], changed: changes.length > 0 || removed.size > 0, message: `${summary}\n${body}` }
+  const names = (list: Hit[]) => scanNames(list, kind, !!proficiency, current)
+  const recorded = added.length + upgraded.length
+  const skipped = existing.length + confirmed.length + special.length
+  const first = [
+    added.length && `新增 ${names(added)}`,
+    upgraded.length && `升星 ${names(upgraded)}`,
+  ].filter(Boolean).join('　·　')
+  const unmarked = confirmed.filter(entry => !removed.has(entry.key))
+  const second = [
+    existing.length && `已有 ${names(existing)}`,
+    removed.size && `未解锁，已清除 ${removed.size} 个　${[...removed.values()].join('、')}`,
+    unmarked.length && `未解锁 ${unmarked.map(e => e.name).join('、')}`,
+    special.length && `未解锁，保留原记录　${special.map(e => e.name).join('、')}`,
+  ].filter(Boolean).join('　·　')
+  let message = `已录入${title} ${recorded} ${unit}`
+  if (first) message += `　${first}`
+  if (second) message += `\n未录入 ${skipped} ${unit}　${second}`
+  if (!recorded && !skipped) message += proficiency
+    ? '\n请让菜肴图标和下方熟练度标识完整显示'
+    : '\n请确保名称和物品底板完整可见'
+  const entries = [...added, ...upgraded].map(({ key, name, value }) => {
+    let detail: string = title
+    if (kind === 'creatures') detail += value === 4 ? ' · 焕彩' : ` · ${value}星`
+    if (proficiency) detail = `菜肴 · ${proficiencyLabels[value]} ${value}星`
+    return { key, name, value, detail }
+  })
+  return { marks, removed: [...removed.keys()], entries, skipped, changed: recorded > 0 || removed.size > 0, message }
 }

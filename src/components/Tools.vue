@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { digits, duration, readReminder, startReminder, type Reminder } from '../fertilizer'
-import { reminderRecord } from '../records'
+import { flushRecords, reminderRecord } from '../records'
 import TimeWheel from './TimeWheel.vue'
 import AutoCooking from './AutoCooking.vue'
 import ShopTools from './ShopTools.vue'
@@ -13,7 +13,7 @@ import { features, useExperience } from '../experience'
 import { update } from '../updates'
 import { useCookingStatus } from '../cooking-status'
 
-const props = defineProps<{ visible: boolean }>()
+const props = defineProps<{ visible: boolean; resetting: boolean }>()
 const emit = defineEmits<{ notify: [text: string] }>()
 const experience = useExperience(invoke)
 const cooking = useCookingStatus(invoke)
@@ -67,6 +67,13 @@ async function save(next: Reminder) {
 async function schedule(deadline: number | null) {
   if (isTauri()) await invoke('fertilizer_set', { deadline })
 }
+async function syncReminder() {
+  state.value = reminderRecord.read()
+  select(state.value.recent[0] ?? 30)
+  await schedule(state.value.deadline)
+  warning.value = ''
+}
+defineExpose({ busy, syncReminder })
 let stop: (() => void) | undefined
 onMounted(async () => {
   try {
@@ -79,6 +86,7 @@ onMounted(async () => {
   }
   try {
     if (isTauri()) stop = await listen<number>('fertilizer-confirmed', async e => {
+      if (props.resetting) await flushRecords()
       if (e.payload !== state.value.deadline) return
       busy.value = true
       try { await save({ ...state.value, deadline: null }) }
@@ -95,7 +103,7 @@ onMounted(async () => {
 })
 onUnmounted(() => stop?.())
 async function change(n: number | null) {
-  if (busy.value) return
+  if (props.resetting || busy.value) return
   busy.value = true
   try {
     const next = n === null ? { ...state.value, deadline: null } : startReminder(state.value.recent, n)

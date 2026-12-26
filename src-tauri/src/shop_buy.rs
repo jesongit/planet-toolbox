@@ -3,11 +3,13 @@ mod masks;
 mod session;
 #[cfg(test)]
 mod tests;
+mod trace;
 mod vision;
 
 use crate::{
     codex::win::{self, island::Task},
     cooking::{self, desktop::Game},
+    diagnostics::{Feature, ShopRun},
     experience,
     timing::{self, buy},
 };
@@ -22,6 +24,7 @@ use std::{
     time::Instant,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+use trace::Trace;
 use windows_sys::Win32::{
     Foundation::HWND, Graphics::Dwm::DwmFlush, UI::WindowsAndMessaging::GetForegroundWindow,
 };
@@ -129,35 +132,52 @@ pub fn join() {
 }
 pub fn request_start(app: &AppHandle, id: usize, pid: u32) {
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || start(handle, id, pid));
+    let log = ShopRun::new();
+    if app
+        .run_on_main_thread(move || start(handle, id, pid, log))
+        .is_err()
+    {
+        log.reject("dispatch_failed");
+    }
 }
-fn start(app: AppHandle, id: usize, pid: u32) {
-    if EXITING.get() || unsafe { win::foreground_game() } != Some((id as HWND, pid)) {
+fn start(app: AppHandle, id: usize, pid: u32, log: ShopRun<'static>) {
+    if EXITING.get() {
+        return log.reject("exiting");
+    }
+    if unsafe { win::foreground_game() } != Some((id as HWND, pid)) {
+        log.reject("focus_lost");
         return;
     }
     let state = app.state::<Control>();
     let status = {
         let mut job = state.0.lock().unwrap();
-        if job.status.running
-            || !job.status.ready
-            || job
-                .finished
-                .is_some_and(|t| t.elapsed() < timing::START_DEBOUNCE)
+        if job.status.running {
+            return log.reject("already_running");
+        }
+        if !job.status.ready {
+            return log.reject("shortcut_unavailable");
+        }
+        if job
+            .finished
+            .is_some_and(|t| t.elapsed() < timing::START_DEBOUNCE)
         {
-            return;
+            return log.reject("debounce");
         }
         if !job.configured {
             drop(job);
+            log.reject("not_configured");
             win::island::Notice::Shop.notify("请先在工具页设置自动购买", buy::START_NOTICE_MS);
             return;
         }
         if app.state::<cooking::Control>().input_fault() {
             drop(job);
+            log.reject("input_disabled");
             win::island::Notice::Shop.notify("自动输入已停用，请重启工具箱", buy::START_NOTICE_MS);
             return;
         }
         if !experience::pause_for_cooking(&app) {
             drop(job);
+            log.reject("busy");
             win::island::Notice::Shop
                 .notify("其他自动操作正在运行，请稍后重试", buy::START_NOTICE_MS);
             return;
@@ -175,12 +195,14 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         .name("shop-buy".into())
         .spawn(move || {
             let mut session = Session::new(status.config.selected(), status.config.count);
+            let mut trace = Trace::new(log);
             let result = {
                 let _status = Task::Shop.begin();
                 let (step, detail) = session.progress();
                 Task::Shop.update(step, detail);
-                run(&handle, id, pid, &mut session)
+                run(&handle, id, pid, &mut session, &mut trace)
             };
+            trace.finish(result);
             let [meat, egg, milk] = session.done;
             let message = format!(
                 "{}\n已核对  肉 {meat}  蛋 {egg}  奶 {milk}",
@@ -197,7 +219,10 @@ fn start(app: AppHandle, id: usize, pid: u32) {
         Ok(task) => {
             WORKER.replace(Some(task));
         }
-        Err(_) => finish(&app, anchor, hidden, "无法启动购买任务".into()),
+        Err(_) => {
+            log.reject("spawn_failed");
+            finish(&app, anchor, hidden, "无法启动购买任务".into())
+        }
     }
 }
 fn finish(app: &AppHandle, anchor: win::NoticeAnchor, hidden: bool, message: String) {
@@ -221,7 +246,13 @@ fn finish(app: &AppHandle, anchor: win::NoticeAnchor, hidden: bool, message: Str
     let _ = app.emit("shop-buy-status", &status);
     win::island::Notice::Shop.show(anchor, &status.message, buy::FINISH_NOTICE_MS);
 }
-fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<(), &'static str> {
+fn run(
+    app: &AppHandle,
+    id: usize,
+    pid: u32,
+    session: &mut Session,
+    trace: &mut Trace<'_>,
+) -> Result<(), &'static str> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_B, VK_MENU};
     let started = Instant::now();
     while [VK_MENU, VK_B]
@@ -237,6 +268,7 @@ fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<()
         }
         thread::sleep(timing::SHORTCUT_POLL);
     }
+    trace.begin(session);
     if unsafe { DwmFlush() } < 0 {
         return Err("无法确认游戏画面");
     }
@@ -253,10 +285,11 @@ fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<()
             return Err("游戏已失焦");
         }
         if Instant::now() >= deadline {
-            return Err(session.message());
+            return Err(session.timeout());
         }
         game.check()?;
         let Some(frame) = source.next()? else {
+            trace.wait("no_frame");
             session.reset();
             thread::sleep(buy::RETRY_INTERVAL);
             continue;
@@ -268,6 +301,7 @@ fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<()
             || frame.captured > now
             || now.duration_since(frame.captured) > buy::MAX_FRAME_AGE
         {
+            trace.wait("stale_frame");
             session.reset();
             thread::sleep(buy::RETRY_INTERVAL);
             continue;
@@ -277,19 +311,26 @@ fn run(app: &AppHandle, id: usize, pid: u32, session: &mut Session) -> Result<()
         }
         seq = frame.seq;
         after = frame.captured;
-        let view = vision::detect(frame.bgra);
-        match session.step(view)? {
+        match trace.observe_frame(session, frame.bgra, frame.captured)? {
             Action::Wait => (),
             Action::Complete => return Ok(()),
-            Action::Click(x, y) => {
-                if !game.click(&control, x, y, frame.captured, deadline, None, || {
-                    check().is_ok()
-                })? {
-                    return Err("点击已取消，请松开按键并保持光标稳定");
-                }
+            Action::ClearHover(x, y) => {
+                let moved = game.clear_shop_hover(x, y, frame.captured, deadline)?;
+                trace.hover_result(moved);
                 session.reset();
                 after = Instant::now();
-                deadline = after + buy::STEP_TIMEOUT;
+            }
+            Action::Click(x, y) => {
+                let feature = session.opening_dialog().then_some(Feature::ShopItem);
+                if !game.click(&control, x, y, frame.captured, deadline, feature, || {
+                    check().is_ok()
+                })? {
+                    check()?;
+                    return Err("点击已取消，请松开按键并保持光标稳定");
+                }
+                after = Instant::now();
+                session.click_sent((x, y), after, &mut deadline);
+                trace.accepted(session);
                 let status = {
                     let state = app.state::<Control>();
                     let mut job = state.0.lock().unwrap();

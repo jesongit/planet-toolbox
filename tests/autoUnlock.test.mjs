@@ -41,7 +41,7 @@ test('植物解锁只接收连续两帧同一条目，保留手账且不授星�
   await f.receive(++token)
   assert.deepEqual(f.marks, { ...before, [rice.key]: 1 })
   assert.equal(f.saves, 1)
-  assert.deepEqual(f.messages, ['识别到植物 1 个，新增 1 个\n瘦小水稻'])
+  assert.deepEqual(f.messages, ['已录入植物 1 个　新增 瘦小水稻'])
 })
 
 test('连续家具解锁按条目独立双帧确认，切换、单帧和重复解锁不额外写入', async () => {
@@ -62,9 +62,8 @@ test('连续家具解锁按条目独立双帧确认，切换、单帧和重复�
     assert.equal(f.events.filter(e => e.outcome === 'saved').length, count)
   }
   assert.deepEqual(f.marks, { ...before, [chair.key]: 1, [projector.key]: 1, [lamp.key]: 1 })
-  assert.deepEqual(f.messages.slice(0,3).map(s => s.split('\n')[1]), [chair.name, projector.name, lamp.name])
-  assert.equal(f.messages[3], '手账已有记录，未修改\n菇木小圆凳')
-  assert.ok(f.messages.slice(0,3).every(s => s.startsWith('识别到家具 1 个，新增 1 个\n')))
+  assert.deepEqual(f.messages.slice(0,3), [chair, projector, lamp].map(item => '已录入家具 1 个　新增 ' + item.name))
+  assert.equal(f.messages[3], '已录入家具 0 个\n未录入 1 个　已有 菇木小圆凳')
 })
 
 const beetle = { name: '波纹扁角叶甲', key: 'creatures:44139', value: 3 }
@@ -105,13 +104,13 @@ test('破纪录按实际星数覆盖低星，切换标题或生物需重新确�
   assert.equal(f.saves, 0)
   await f.receive(3)
   assert.equal(f.saves, 1)
-  assert.match(f.messages[0], /升星 1 个\n波纹扁角叶甲 3星/)
+  assert.match(f.messages[0], /已录入生物 1 个　升星 波纹扁角叶甲 3星/)
   f.scan = record(minnow)
   await f.receive(4)
   assert.equal(f.saves, 1)
   await f.receive(5)
   await f.receive(6)
-  assert.match(f.messages[1], /升星 1 个\n马口鱼 3星/)
+  assert.match(f.messages[1], /已录入生物 1 个　升星 马口鱼 3星/)
   f.scan = record({ ...minnow, value: 2 })
   await f.receive(7)
   await f.receive(8)
@@ -158,11 +157,11 @@ test('两条连续独立证据仅在新增或升星时保存，保留其它手�
   for (const id of [2, 3, 4]) await f.receive(id)
   assert.equal(f.saves, 1)
   assert.equal(f.messages.length, 1)
-  assert.match(f.messages[0], /新增 1 个\n美丽月蝶鱼 1星/)
+  assert.match(f.messages[0], /已录入生物 1 个　新增 美丽月蝶鱼 1星/)
   f.scan = fish(3)
   await f.receive(5)
   await f.receive(6)
-  assert.match(f.messages[1], /升星 1 个\n美丽月蝶鱼 3星/)
+  assert.match(f.messages[1], /已录入生物 1 个　升星 美丽月蝶鱼 3星/)
   f.scan = fish(2)
   await f.receive(7)
   await f.receive(8)
@@ -327,7 +326,8 @@ test('已有进度只提示一次，明确保留当前星级，离场后重新�
     const f = fixture()
     f.marks = { 'creatures:1': level }
     for (const id of [1,2,3,4]) await f.receive(id)
-    assert.deepEqual(f.messages, [`手账已有记录，未修改\n美丽月蝶鱼，保留${label}`])
+    const kept = level === 1 ? '' : `（保留${label}）`
+    assert.deepEqual(f.messages, [`已录入生物 0 个\n未录入 1 个　已有 美丽月蝶鱼 1星${kept}`])
     assert.deepEqual(f.events.map(e => e.outcome), ['candidate','existing','consumed','consumed'])
     f.scan = undefined
     await f.receive(5)

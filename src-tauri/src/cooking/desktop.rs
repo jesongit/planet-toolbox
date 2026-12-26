@@ -271,6 +271,43 @@ impl Game {
         }
         Ok((!occupied(held) && unsafe { WindowFromPoint(p) } == self.hwnd).then_some((p.x, p.y)))
     }
+    fn client_point(&self, x: i32, y: i32) -> Outcome<POINT> {
+        if !(0..1280).contains(&x) || !(0..720).contains(&y) {
+            return Err("按钮位置无效");
+        }
+        Ok(POINT {
+            x: self.rect.left + (x * self.w as i32 + 640) / 1280,
+            y: self.rect.top + (y * self.h as i32 + 360) / 720,
+        })
+    }
+    // Only move our own idle cursor off a shop tile. No button input here.
+    pub(crate) fn clear_shop_hover(
+        &self,
+        x: i32,
+        y: i32,
+        captured: Instant,
+        deadline: Instant,
+    ) -> Outcome<bool> {
+        let tile = self.client_point(x, y)?;
+        let away = self.client_point(480, 100)?;
+        if self.idle_pointer()? != Some((tile.x, tile.y)) {
+            return Ok(false);
+        }
+        unsafe {
+            if WindowFromPoint(away) != self.hwnd {
+                return Err(POINT_BLOCKED);
+            }
+            if GetForegroundWindow() != self.hwnd {
+                return Err(LOST);
+            }
+            fresh(Instant::now(), captured, deadline)?;
+            (self.check_cancel)()?;
+            if SetCursorPos(away.x, away.y) == 0 {
+                return Err("无法移动鼠标");
+            }
+        }
+        Ok(true)
+    }
     pub(crate) fn multiplayer_icon(
         &self,
         control: &Control,
@@ -339,13 +376,7 @@ impl Game {
             }
             Ok(false)
         };
-        if !(0..1280).contains(&x) || !(0..720).contains(&y) {
-            return Err("按钮位置无效");
-        }
-        let point = POINT {
-            x: self.rect.left + (x * self.w as i32 + 640) / 1280,
-            y: self.rect.top + (y * self.h as i32 + 360) / 720,
-        };
+        let point = self.client_point(x, y)?;
         let guard = || {
             self.check()?;
             if unsafe { WindowFromPoint(point) } != self.hwnd {
@@ -379,8 +410,10 @@ impl Game {
             }
             // Let the game process the pointer move before sending the pair.
             // Never reposition over a manual movement or repeat a sent click.
-            if matches!(feature, Some(Feature::Visit | Feature::Gather)) {
-                thread::sleep(timing::visit::HOVER);
+            match feature {
+                Some(Feature::Visit | Feature::Gather) => thread::sleep(timing::visit::HOVER),
+                Some(Feature::ShopItem) => thread::sleep(timing::buy::ITEM_HOVER),
+                _ => {}
             }
             if !guard()? {
                 return defer(Reason::Input);

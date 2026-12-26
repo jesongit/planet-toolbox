@@ -52,23 +52,27 @@ test.beforeEach(t => {
   t.mock.method(Date, 'now', () => now)
 })
 
-test('旧手账不反推今日数据，手动、Alt+W 和自动双帧保存合并同名最高星，重开恢复', async t => {
+test('今日只统计右侧自动录入，手动、长按、Alt+W 和同步均不计入，重开恢复', async t => {
   const state = open(t)
   assert.ok(await state.ready)
   assert.deepEqual(updates, [{ day, entries: [] }])
   assert.deepEqual(JSON.parse(raw), old)
   assert.ok(await state.record(fish, 2))
   assert.ok(await state.restore({ [key]: 3, [other]: 1 }, true, undefined, 'manual-capture'))
-  assert.deepEqual(updates.at(-1), { day, entries: [rainbow(1), grass(3)] })
+  assert.deepEqual(updates, [{ day, entries: [] }])
+  assert.ok(await state.record(fish, 4))
+  assert.equal(JSON.parse(raw).todayCreatures, undefined)
   const count = updates.length
   assert.ok(await state.record(fish, 1))
   assert.ok(await state.record(fish, 0))
   assert.ok(await state.restore({ [other]: 1, 'cooking:2110024': 4 }, true, undefined, 'manual-capture'))
   assert.equal(updates.length, count)
-  assert.ok(await state.restore({ [key]: 1, [other]: 1 }, true, () => true))
-  assert.deepEqual(updates.at(-1), { day, entries: [grass(3), rainbow(1)] })
+  assert.ok(await state.restore({ [key]: 1, [other]: 1 }, true, () => true, 'auto-unlock'))
+  assert.deepEqual(updates.at(-1), { day, entries: [grass(1)] })
   assert.ok(await state.restore({ [key]: 1, [other]: 4 }, true, () => true, { radiantKey: other }))
-  const expected = { day, entries: [rainbow(4), grass(3)] }
+  const expected = { day, entries: [rainbow(4), grass(1)] }
+  assert.ok(await state.restore({ [key]: 3, [other]: 4 }, true, undefined, 'manual-capture'))
+  assert.ok(await state.record(fish, 4))
   assert.deepEqual(updates.at(-1), expected)
   assert.ok(await state.restore({ [key]: 4 }, true, undefined, 'uid-sync'))
   assert.ok(await state.restore({}, true, undefined, 'manual-capture', [key, other]))
@@ -83,9 +87,10 @@ test('同名生物跨图鉴编号只占一行，保留最高星并允许后续�
   const state = open(t)
   await state.ready
   const marks = { 'creatures:43017': 3, 'creatures:48003': 1 }
-  assert.ok(await state.restore(marks, true, undefined, 'manual-capture'))
+  assert.ok(await state.restore({ 'creatures:43017': 3 }, true, () => true, 'auto-unlock'))
+  assert.ok(await state.restore(marks, true, () => true, 'auto-unlock'))
   assert.deepEqual(updates.at(-1), { day, entries: [{ name: '正直爱洁蟹', stars: 3 }] })
-  assert.ok(await state.restore({ ...marks, 'creatures:48003': 4 }, true, undefined, 'manual-capture'))
+  assert.ok(await state.restore({ ...marks, 'creatures:48003': 4 }, true, () => true, { radiantKey: 'creatures:48003' }))
   assert.deepEqual(updates.at(-1), { day, entries: [{ name: '正直爱洁蟹', stars: 4 }] })
 })
 
@@ -95,24 +100,24 @@ test('同一事务提交，取消、冲突和写入失败不推送，浮窗故�
   const gate = Promise.withResolvers()
   const started = Promise.withResolvers()
   write = next => { started.resolve(next); return gate.promise }
-  const manual = state.record(fish, 3)
-  const stale = state.restore({ [other]: 2 }, true, () => true)
+  const popup = state.restore({ [key]: 3 }, true, () => true, 'auto-unlock')
+  const stale = state.restore({ [other]: 2 }, true, () => true, 'auto-unlock')
   const pending = await started.promise
   assert.equal(pending.marks[key], 3)
   assert.deepEqual(pending.todayCreatures, { day, entries: [grass(3)] })
   assert.deepEqual(updates, [{ day, entries: [] }])
   assert.deepEqual(JSON.parse(raw), old)
   gate.resolve()
-  assert.ok(await manual)
+  assert.ok(await popup)
   assert.equal(await stale, false)
-  assert.equal(await state.restore({ [key]: 3, [other]: 2 }, true, () => false), false)
+  assert.equal(await state.restore({ [key]: 3, [other]: 2 }, true, () => false, 'auto-unlock'), false)
   write = () => { throw Error('full') }
-  assert.equal(await state.record(trout, 3), false)
+  assert.equal(await state.restore({ [key]: 3, [other]: 3 }, true, () => true, 'auto-unlock'), false)
   assert.deepEqual(updates, [{ day, entries: [] }, { day, entries: [grass(3)] }])
   assert.deepEqual(JSON.parse(raw), pending)
   write = undefined
   failIsland = true
-  assert.ok(await state.record(fish, 4))
+  assert.ok(await state.restore({ [key]: 4 }, true, () => true, { radiantKey: key }))
   await settle()
   assert.deepEqual(JSON.parse(raw).todayCreatures, { day, entries: [grass(4)] })
   assert.equal(state.warning.value, '')
@@ -126,7 +131,7 @@ test('北京时间零点仍是上一游戏日，06:00 定时清空，休眠后�
   now = reset - 6 * 3600000
   const state = open(t)
   await state.ready
-  assert.ok(await state.record(fish, 3))
+  assert.ok(await state.restore({ [key]: 3 }, true, () => true, 'auto-unlock'))
   assert.deepEqual(updates.at(-1), { day: day - 1, entries: [grass(3)] })
   assert.equal(timer.delay, 6 * 3600000)
   now = reset - 1
@@ -137,7 +142,7 @@ test('北京时间零点仍是上一游戏日，06:00 定时清空，休眠后�
   await settle()
   assert.deepEqual(updates.at(-1), { day, entries: [] })
   assert.equal(readJournal(raw).todayCreatures, undefined)
-  assert.ok(await state.record(trout, 1))
+  assert.ok(await state.restore({ [key]: 3, [other]: 1 }, true, () => true, 'auto-unlock'))
   assert.deepEqual(JSON.parse(raw).todayCreatures, { day, entries: [rainbow(1)] })
   now += 2 * 86400000
   document.dispatchEvent(new Event('visibilitychange'))
@@ -155,4 +160,15 @@ test('损坏的统计拒绝写回，UID 同步与重复点星不计入今日统�
   assert.ok(await state.record(fish, 3))
   assert.deepEqual(updates, [{ day, entries: [] }])
   assert.equal(JSON.parse(raw).todayCreatures, undefined)
+})
+
+test('旧版当天统计保留，手动录入不能修改或重排已有名单', async t => {
+  const existing = { day, entries: [rainbow(2), grass(1)] }
+  raw = JSON.stringify({ ...old, todayCreatures: existing })
+  const state = open(t)
+  await state.ready
+  assert.ok(await state.record(fish, 2))
+  assert.ok(await state.restore({ [key]: 4, [other]: 3 }, true, () => true, 'manual-capture'))
+  assert.deepEqual(updates, [existing])
+  assert.deepEqual(JSON.parse(raw).todayCreatures, existing)
 })

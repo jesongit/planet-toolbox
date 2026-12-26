@@ -15,7 +15,7 @@ export async function flushRecords() {
   while (pending.size) await Promise.allSettled([...pending])
 }
 
-function track<T>(task: Promise<T>) {
+export function trackRecordTask<T>(task: Promise<T>) {
   pending.add(task)
   const remove = () => { pending.delete(task) }
   task.then(remove, remove)
@@ -26,9 +26,10 @@ function track<T>(task: Promise<T>) {
 export function createRecord<T>(key: string, parse: (raw: string | null) => T,
   native?: Backend, legacy: () => Pick<Storage, 'getItem' | 'setItem'> = () => localStorage) {
   let raw: string | null = null
+  let revision = 0
   let loaded = false
   const marker = key + '.migrated'
-  const ready = track((async () => {
+  const ready = trackRecordTask((async () => {
     try {
       raw = native ? await native.read() : legacy().getItem(key)
       if (native && raw === null) {
@@ -68,12 +69,13 @@ export function createRecord<T>(key: string, parse: (raw: string | null) => T,
         legacy().setItem(key, data)
       }
       raw = data
+      revision++
       return verified
     })
     queue = task.catch(() => {})
-    return track(task)
+    return trackRecordTask(task)
   }
-  return { ready, read, update, settled: () => queue }
+  return { ready, read, update, settled: () => queue, revision: () => revision }
 }
 
 export function openRecord<T>(name: RecordName, key: string, parse: (raw: string | null) => T) {

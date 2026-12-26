@@ -24,7 +24,8 @@ pub(crate) fn stop_backpack(app: &AppHandle) -> bool {
     true
 }
 
-const BACKPACK_BLOCKED: u64 = COOKING | CLOSED | FAULT | UNAVAILABLE | BACKPACK | REEL_ACTIVE;
+const BACKPACK_BLOCKED: u64 =
+    COOKING | CLOSED | FAULT | UNAVAILABLE | BACKPACK | REEL_ACTIVE | CONTINUOUS;
 fn request_backpack(state: &Control) -> u64 {
     state.update_unless(BACKPACK_BLOCKED, |v| v | BACKPACK)
 }
@@ -178,6 +179,36 @@ pub(super) fn run(state: &Control, token: u64, app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuous_capture_excludes_actions_and_preserves_the_previous_switches() {
+        let c = Control::default();
+        c.update(|_| ENABLED);
+        let initial = c.gate.load(SeqCst);
+        let lease = c.reserve_action(initial, false).unwrap();
+        assert!(!c.begin_capture());
+        assert!(lease.valid());
+        drop(lease);
+        assert!(c.begin_capture());
+        let paused = c.gate.load(SeqCst);
+        assert_eq!(paused & ENABLED, ENABLED);
+        assert!(!c.pause());
+        assert!(c.cooking_skip().is_none());
+        assert!(c.reserve_action(paused, false).is_none());
+        assert!(c.reserve_reel(paused).is_none());
+        assert_ne!(request_backpack(&c) & BACKPACK_BLOCKED, 0);
+        assert_eq!(c.gate.load(SeqCst), paused);
+        c.end_capture();
+        let fresh = c.gate.load(SeqCst);
+        assert_eq!(fresh & (EPOCH - 1), ENABLED);
+        assert!(c.reserve(initial).is_none());
+        assert!(c.reserve(fresh).is_some());
+        for flag in [BACKPACK, COOKING, CLOSED, FAULT] {
+            c.update(|_| flag | ENABLED);
+            let before = c.gate.load(SeqCst);
+            assert!(!c.begin_capture());
+            assert_eq!(before, c.gate.load(SeqCst));
+        }
+    }
     #[test]
     fn backpack_shortcut_does_not_interrupt_a_reel_even_while_released() {
         let state = Control::default();

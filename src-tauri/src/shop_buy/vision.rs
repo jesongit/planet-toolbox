@@ -177,7 +177,24 @@ impl Image<'_> {
             _ => None,
         }
     }
-    fn store(&self) -> Option<Screen> {
+    fn store_name(&self, rect: Rect, item: usize) -> bool {
+        if self.label(rect, dark, [&MEAT, &EGG, &MILK][item]) {
+            return true;
+        }
+        if item != 1 {
+            return false;
+        }
+        let Some(bounds @ (_, _, 12, 12)) = self.bounds(rect, dark) else {
+            return false;
+        };
+        self.glyph(bounds, dark, 32)
+            .iter()
+            .zip(STORE_EGG_SMALL)
+            .map(|(a, b)| (a ^ b).count_ones())
+            .sum::<u32>()
+            <= 64
+    }
+    fn store(&self, checks: &mut [&'static str; 3]) -> Option<Screen> {
         if self.count((762, 116, 145, 7), white) < 960
             || !self.label((60, 26, 91, 27), white, &SHOP)
             || !self.label((796, 84, 80, 24), white, &TAB)
@@ -191,10 +208,16 @@ impl Image<'_> {
                 let Some(item) = self.icon(x, y) else {
                     continue;
                 };
-                if !self.label((x - 8, y + 59, 16, 19), dark, [&MEAT, &EGG, &MILK][item])
-                    || self.count((x - 21, y + 90, 13, 11), gold) < 110
-                    || self.number((x - 4, y + 86, 31, 19), white, 13) != Some(10)
-                {
+                if !self.store_name((x - 8, y + 59, 16, 19), item) {
+                    checks[item] = "name_uncertain";
+                    continue;
+                }
+                if self.count((x - 21, y + 90, 13, 11), gold) < 110 {
+                    checks[item] = "coin_uncertain";
+                    continue;
+                }
+                if self.number((x - 4, y + 86, 31, 19), white, 13) != Some(10) {
+                    checks[item] = "price_uncertain";
                     continue;
                 }
                 if slots[item].replace((x as i32, y as i32)).is_some() {
@@ -247,12 +270,16 @@ impl Image<'_> {
         Some(Screen::Reward(self.icon(638, 342)?))
     }
 }
+#[cfg(test)]
 pub(super) fn detect(frame: &[u8]) -> Option<Screen> {
+    inspect(frame, &mut ["icon_uncertain"; 3])
+}
+pub(super) fn inspect(frame: &[u8], checks: &mut [&'static str; 3]) -> Option<Screen> {
     if frame.len() != 1280 * 720 * 4 {
         return None;
     }
     let im = Image(frame);
-    match (im.store(), im.dialog(), im.reward()) {
+    match (im.store(checks), im.dialog(), im.reward()) {
         (Some(s), None, None) | (None, Some(s), None) | (None, None, Some(s)) => Some(s),
         _ => None,
     }
@@ -261,6 +288,34 @@ pub(super) fn detect(frame: &[u8]) -> Option<Screen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_egg_label_requires_the_full_store_glyph() {
+        let mut frame = vec![255; 1280 * 720 * 4];
+        let rect = (1140, 260, 16, 19);
+        // Native 16 × 19 binary name field before glyph resampling.
+        let rows = [
+            0x3ff8, 0x018c, 0x1980, 0x1980, 0x1f80, 0x31b8, 0x1ff0, 0x1998, 0x1998, 0x1ff8, 0x0198,
+            0x3ff8,
+        ];
+        for (j, bits) in rows.into_iter().enumerate() {
+            for i in 0..16 {
+                if bits & (1 << (15 - i)) != 0 {
+                    let k = ((264 + j) * 1280 + 1140 + i) * 4;
+                    frame[k..k + 3].fill(0);
+                }
+            }
+        }
+        let image = Image(&frame);
+        assert!(!image.label(rect, dark, &EGG));
+        assert!(image.store_name(rect, 1));
+        assert!(!image.store_name(rect, 0));
+        assert!(!image.store_name(rect, 2));
+        for j in 267..273 {
+            frame[(j * 1280 + 1140) * 4..(j * 1280 + 1156) * 4].fill(255);
+        }
+        assert!(!Image(&frame).store_name(rect, 1));
+    }
 
     #[test]
     fn read_whole_numbers_and_reject_occluded_digits() {

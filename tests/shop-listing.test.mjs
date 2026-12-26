@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { publishListing } from '../src/shop-publish.ts'
+import { createManualCapture, publishOnce } from '../src/manual-capture.ts'
 import { scanProfile } from '../src/profile-scan.ts'
 import { recognizeShopListing } from '../src/shop-listing.ts'
 import templates from '../src/shop-listing-templates.json' with { type: 'json' }
@@ -62,6 +63,25 @@ for (const [file,tab,ids] of fixtures) test(file, { skip: !process.env.SHOP_SHOT
     const scan = recognizeShopListing(frame(file, width, quality))
     assert.deepEqual(scan, expected, `${file} ${width} Q${quality}`)
   }
+})
+
+test('持续录入园艺两页，缩放、压缩、滚动重叠和翻回时只上架新商品', { skip: !process.env.SHOP_SHOTS }, async () => {
+  const submitted = []
+  const profile = { nick: '测试', starCode: 'ABCD1234', uid: '0001' }
+  const pages = [[2, 0, 0], [2, 1280, 85], [3, 1024, 80], [2, 1600, 0], [3, 0, 0]]
+  const capture = createManualCapture({
+    available: () => true,
+    run: async (token, current, task) => {
+      const [index, width, quality] = pages[token - 1]
+      const scan = recognizeShopListing(frame(fixtures[index][0], width, quality))
+      assert.ok(current() && scan)
+      return publishOnce(task, scan, profile, async (_, ids) => submitted.push(ids))
+    },
+    report: text => assert.match(text, /^已上架/),
+    finish: async () => {},
+  })
+  for (let i = 1; i <= pages.length; i++) await capture.receive(i, 1)
+  assert.deepEqual(submitted, [fixtures[2][2], fixtures[3][2].filter(id => !fixtures[2][2].includes(id))])
 })
 
 test('同宽同价的肉和蛋按各自卡片取样，下一帧重新识别', { skip: !process.env.SHOP_SHOTS }, () => {

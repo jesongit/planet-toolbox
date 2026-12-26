@@ -41,6 +41,8 @@ const SPARE: [Glyph;2] = [
     [0x0600,0x0ffc,0x1ffe,0x7c1c,0x7e38,0x0ff0,0x1ffc,0xff7f,0x7fff,0x3ffe,0x31ce,0x3ffe,0x3ffe,0x318e,0x3ffe,0x3ffc],
     [0,0x7ffe,0x7ffe,0x719e,0x618e,0x7ffe,0x7ffe,0x718e,0x618e,0x7ffe,0x7ffe,0x718e,0x618e,0xe1be,0xe1be,0x401c],
 ];
+// Legacy synthetic fixture, independent of the production label masks.
+#[cfg(test)]
 #[rustfmt::skip]
 const DROP: [Glyph;4] = [
     // 丢 在 地 上
@@ -151,31 +153,77 @@ fn highlighted([r, g, b]: [u8; 3]) -> bool {
     r >= 244 && g >= 230 && (147..=220).contains(&b)
 }
 
-fn button(a: &[u8], y: usize, xs: [usize; 4], size: usize) -> bool {
-    // Account for the short scale animation. Require all four glyphs
-    // together on the same baseline at one of the two known button rows.
-    (y - 4..=y + 4).step_by(2).any(|cy| {
-        let dark_ink = if face(a, cy, dark) {
-            false
-        } else if face(a, cy, highlighted) {
-            true
-        } else {
-            return false;
-        };
-        [-4, -2, 0, 2, 4].into_iter().any(|dx| {
-            DROP.iter().zip(xs).all(|(glyph, x)| {
-                matches(
-                    a,
-                    glyph,
-                    x.saturating_add_signed(dx),
-                    cy - size / 2,
-                    size,
-                    dark_ink,
-                    50,
-                )
-            })
+#[path = "labels.rs"]
+mod labels;
+
+struct Label {
+    width: usize,
+    rows: &'static [u128],
+}
+
+impl Label {
+    fn fits(&self, strip: &[u128], left: usize) -> bool {
+        let width = self.width;
+        let mask = (1u128 << width) - 1;
+        let mut errors = 0;
+        let limit = (width * self.rows.len() * 15 / 100) as u32;
+        for (&row, &expected) in strip.iter().zip(self.rows) {
+            errors += (((row >> left) & mask) ^ expected).count_ones();
+            if errors > limit {
+                return false;
+            }
+        }
+        // A low whole-line error must not hide a missing or covered part.
+        // All four regions use the same offset, scale and polarity.
+        (0..4).all(|i| {
+            let start = width * i / 4;
+            let len = width * (i + 1) / 4 - start;
+            let part = ((1u128 << len) - 1) << start;
+            let (mut ink, mut target, mut diff) = (0u32, 0u32, 0u32);
+            for (&row, &expected) in strip.iter().zip(self.rows) {
+                let actual = (row >> left) & part;
+                ink += actual.count_ones();
+                target += (expected & part).count_ones();
+                diff += ((actual ^ expected) & part).count_ones();
+            }
+            diff * 256 <= (len * self.rows.len() * 50) as u32 && ink.abs_diff(target) * 3 <= target
         })
-    })
+    }
+}
+
+fn button(a: &[u8], x: usize, y: usize, labels: &[Label]) -> bool {
+    // Pack the 100 × 29 search region once per visible polarity. The centre
+    // can move a single normalized pixel when the focus ring animates.
+    for (color, inverse) in [(dark as fn([u8; 3]) -> bool, false), (highlighted, true)] {
+        let centers: [bool; 9] = std::array::from_fn(|dy| face(a, y - 4 + dy, color));
+        if !centers.contains(&true) {
+            continue;
+        }
+        let rows: [u128; 29] = std::array::from_fn(|j| {
+            let mut bits = 0;
+            for i in 0..100 {
+                let g = rgb(a, x - 50 + i, y - 14 + j)[1];
+                let ink = if inverse { g < 145 } else { g > 150 };
+                if ink {
+                    bits |= 1u128 << i;
+                }
+            }
+            bits
+        });
+        for (dy, valid) in centers.into_iter().enumerate() {
+            if !valid {
+                continue;
+            }
+            for label in labels {
+                let top = 10 + dy - label.rows.len() / 2;
+                let strip = &rows[top..top + label.rows.len()];
+                if (45..=55).any(|cx| label.fits(strip, cx - label.width / 2)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn detail(a: &[u8]) -> bool {
@@ -214,14 +262,16 @@ fn covered_button(a: &[u8], y: usize) -> bool {
 }
 
 pub(super) fn menu(a: &[u8]) -> Menu {
-    if button(a, 553, [710, 731, 752, 773], 19) {
-        Menu::Quantity
-    } else if button(a, 475, [730, 748, 765, 782], 16) {
-        Menu::Drop
-    } else if covered_button(a, 475) || covered_button(a, 553) {
-        Menu::Other
-    } else {
-        Menu::Closed
+    match (
+        button(a, 764, 475, labels::DETAIL),
+        button(a, 752, 553, labels::QUANTITY),
+    ) {
+        (true, true) => Menu::Conflict,
+        (true, false) => Menu::Drop,
+        (false, true) => Menu::Quantity,
+        (false, false) if covered_button(a, 553) => Menu::QuantityUnclear,
+        (false, false) if covered_button(a, 475) => Menu::DropUnclear,
+        _ => Menu::Closed,
     }
 }
 
@@ -281,6 +331,76 @@ mod tests {
         assert_eq!(next_item(&a, 0), Action::Click(Click::Item(2)));
         assert_eq!(next_item(&a, 3), Action::Click(Click::Item(4)));
         assert_eq!(next_item(&a, 5), Action::Done);
+    }
+
+    #[test]
+    fn focused_quantity_label_requires_one_complete_unambiguous_line() {
+        // Independent reference from the production scaler on the lossless
+        // 2561 x 1439 screenshot. Normalized crop (709,543), size 87 x 21.
+        #[rustfmt::skip]
+        const FOCUSED: [u128; 21] = [
+            0x001c000701c00040000000, 0x001c000701c001e007ffe0, 0x001c000731c3fff007fffc,
+            0x001c000731c3ffff87fffc, 0x001c00ff31c3ffff800e00, 0x001c00fff3e01fff800e00,
+            0x1ffc00fffff0003c07fffc, 0x1ffc00e7fff01c3c07fffc, 0x1ffc00e77fe01c1e07fffc,
+            0x003c006739c03c0f000e00, 0x001c007731c3ffef800e00, 0x001c007f31c3ffefdfffff,
+            0x001c007731c03fcf9fffff, 0x001c006731c01c0e9ffffe, 0x001c004733c01c0e01e3e0,
+            0x001c00e23fe01c0e03e1f0, 0x003c00e077f3fe0e07e0f8, 0x7ffffcfff3f3ffee0ffffc,
+            0x7ffffcfff023ffee0ffffc, 0x7ffffcffe0007fce0603f8, 0x000000000000000e000000,
+        ];
+        for (face, ink) in [
+            ([42, 44, 51], [215, 249, 255]),
+            ([204, 253, 255], [42, 44, 51]),
+        ] {
+            let mut a = inventory_chrome();
+            title(&mut a, 935, 0);
+            title(&mut a, 953, 1);
+            for shift in [0, 1, 3] {
+                for missing in 0..=4 {
+                    for row in 528..580 {
+                        for x in 635..838 {
+                            paint(&mut a, x, row, face);
+                        }
+                    }
+                    for (j, row) in FOCUSED.iter().enumerate() {
+                        for i in 0..87 {
+                            if i * 4 / 87 != missing && row & (1 << i) != 0 {
+                                paint(&mut a, 709 + shift + i, 543 + j, ink);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        menu(&a),
+                        if missing == 4 {
+                            Menu::Quantity
+                        } else {
+                            Menu::QuantityUnclear
+                        }
+                    );
+                }
+            }
+            // A second plausible control may not win by evaluation order.
+            for row in 451..500 {
+                for x in 635..838 {
+                    paint(&mut a, x, row, face);
+                }
+            }
+            for (index, glyph) in DROP.iter().enumerate() {
+                for j in 0..16 {
+                    for i in 0..16 {
+                        if glyph[j] & (0x8000 >> i) != 0 {
+                            paint(&mut a, [730, 748, 765, 782][index] + i, 467 + j, ink);
+                        }
+                    }
+                }
+            }
+            assert_eq!(menu(&a), Menu::Conflict);
+            for row in 528..580 {
+                for x in 635..838 {
+                    paint(&mut a, x, row, [203, 224, 228]);
+                }
+            }
+            assert_eq!(menu(&a), Menu::Drop);
+        }
     }
 
     #[test]

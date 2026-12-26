@@ -12,18 +12,124 @@ fn read(path: &Path) -> Vec<Value> {
 }
 
 pub(crate) fn reel_log(replay: impl FnOnce(ReelRun<'_>)) -> Vec<Value> {
+    event_log("reel", |m| replay(ReelRun::with_metrics(m)))
+}
+
+pub(crate) fn shop_log(replay: impl FnOnce(ShopRun<'_>)) -> Vec<Value> {
+    event_log("shop_buy", |m| replay(ShopRun::with_metrics(m)))
+}
+
+fn event_log(feature: &str, replay: impl FnOnce(&Metrics)) -> Vec<Value> {
     let temp = tempfile::tempdir().unwrap();
     let mut service = service(temp.path());
     assert!(service.set(true).enabled);
-    replay(ReelRun::with_metrics(&service.metrics));
+    replay(&service.metrics);
     assert!(!service.set(false).enabled);
     let mut events = Vec::new();
     for record in read(&temp.path().join("logs/toolbox-0.jsonl")) {
-        if let Some(rows) = record["actions"]["reel"]["events"].as_array() {
+        if let Some(rows) = record["actions"][feature]["events"].as_array() {
             events.extend_from_slice(rows);
         }
     }
     events
+}
+
+#[test]
+fn alt_w_log_keeps_outcomes_and_stop_reasons_without_recognized_text() {
+    let disabled = Metrics::default();
+    disabled.record_capture(1, 1, Duration::ZERO, "start", "double_press");
+    assert_eq!(disabled.drain(), json!({}));
+    let events = event_log("alt_w", |m| {
+        let mut step = 0;
+        let mut record = |id, event, reason| {
+            step += 1;
+            m.record_capture(
+                id,
+                step,
+                Duration::from_millis(step as u64 * 100),
+                event,
+                reason,
+            )
+        };
+        record(1, "route", "single_press");
+        record(1, "start", "double_press");
+        record(1, "result", crate::codex::outcome_code("saved"));
+        record(1, "blocked", "alt_s");
+        record(1, "result", crate::codex::outcome_code("private-field"));
+        record(1, "stop", "manual_stop");
+        record(2, "rejected", "automation_busy");
+        record(3, "stop", "focus_lost");
+        record(4, "stop", "result_timeout");
+        for outcome in ["mixed", "cleared", "proficiency_mixed"] {
+            record(5, "result", crate::codex::outcome_code(outcome));
+        }
+    });
+    assert_eq!(events.len(), 12);
+    assert_eq!(events[2]["reason"], "saved");
+    assert_eq!(events[4]["reason"], "unknown");
+    assert_eq!(events[5]["run_id"], events[0]["run_id"]);
+    assert_eq!(events[5]["elapsed_ms"], 600);
+    assert_eq!(events[5]["reason"], "manual_stop");
+    assert_eq!(events[6]["reason"], "automation_busy");
+    assert_eq!(events[7]["reason"], "focus_lost");
+    assert_eq!(events[8]["reason"], "result_timeout");
+    assert_eq!(events[9]["reason"], "mixed");
+    assert_eq!(events[10]["reason"], "cleared");
+    assert_eq!(events[11]["reason"], "proficiency_mixed");
+    assert!(!json!(events).to_string().contains("private-field"));
+}
+
+#[test]
+fn journal_logs_only_known_actions_when_enabled() {
+    let events = event_log("journal", |m| {
+        m.record_journal(1, "radiant_filter", 0);
+        for action in [
+            "preview", "all", "daily", "reminder", "schedule", "journal", "saved",
+        ] {
+            m.record_journal(2, action, 17);
+        }
+        m.record_journal(3, "cancelled", 1);
+        m.record_journal(4, "journal_failed", 23);
+        m.record_journal(4, "restored", 35);
+        m.record_journal(5, "unknown-private-field", 0);
+        m.record_journal(6, "hybrids_open", 0);
+        m.record_journal(6, "hybrids_filter", 10);
+        m.record_journal(7, "hybrids_empty", 0);
+    });
+    assert_eq!(events.len(), 14);
+    assert_eq!(events[11]["reason"], "hybrids_open");
+    assert_eq!(events[12]["reason"], "hybrids_filter");
+    assert_eq!(events[13]["event"], "stop");
+    assert_eq!(events[0]["stage"], "browse");
+    assert_eq!(events[7]["event"], "complete");
+    assert_eq!(events[8]["reason"], "cancelled");
+    assert_eq!(events[9]["reason"], "journal_failed");
+    assert_eq!(events[10]["stage"], "rollback");
+    assert_eq!(events[10]["elapsed_ms"], 35);
+    assert_eq!(events[9]["run_id"], events[10]["run_id"]);
+    let m = Metrics::default();
+    m.record_journal(1, "saved", 1);
+    assert_eq!(m.drain(), json!({}));
+}
+
+#[test]
+fn shop_logging_is_opt_in_and_preserves_stop_events() {
+    let metrics = Metrics::default();
+    let run = ShopRun::with_metrics(&metrics);
+    run.reject("disabled");
+    assert_eq!(metrics.drain(), json!({}));
+    metrics.active.store(true, Release);
+    run.reject("not_configured");
+    for _ in 0..200 {
+        run.log(ShopStep::default(), "wait", "store");
+    }
+    let sample = metrics.drain();
+    let events = sample["shop_buy"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 128);
+    assert_eq!(events[0]["reason"], "not_configured");
+    metrics.active.store(false, Release);
+    run.reject("disabled");
+    assert_eq!(metrics.drain(), json!({}));
 }
 
 #[test]
@@ -149,6 +255,27 @@ fn repeated_item_clicks_and_dialog_timeouts_retain_slot_and_run() {
     assert_eq!(events[5]["reason"], "timeout_drop_missing");
     assert_eq!(events[8]["reason"], "cancelled");
     assert_eq!(events[11]["reason"], "visible_rows_complete");
+}
+
+#[test]
+fn backpack_label_failures_preserve_stage_and_timeout() {
+    let run = AltF::new();
+    let events = event_log("backpack", |m| {
+        m.record_alt_f(run, 3, "item", "menu", "drop_1_label_unclear");
+        m.record_alt_f(run, 3, "drop_1", "menu", "drop_2");
+        m.record_alt_f(run, 3, "drop_2", "menu", "drop_2_label_unclear");
+        m.record_alt_f(run, 3, "drop_2", "menu", "drop_label_conflict");
+        m.record_alt_f(run, 3, "drop_2", "stop", "timeout_button_unclear");
+    });
+    assert_eq!(events.len(), 5);
+    assert!(events
+        .iter()
+        .all(|e| e["slot"] == 3 && e["run_id"] == events[0]["run_id"]));
+    assert_eq!(events[0]["reason"], "drop_1_label_unclear");
+    assert_eq!(events[2]["stage"], "drop_2");
+    assert_eq!(events[2]["reason"], "drop_2_label_unclear");
+    assert_eq!(events[3]["reason"], "drop_label_conflict");
+    assert_eq!(events[4]["reason"], "timeout_button_unclear");
 }
 
 #[test]

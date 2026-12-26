@@ -435,6 +435,10 @@ pub(crate) fn restore_after_cooking(app: &tauri::AppHandle) {
 }
 
 pub fn capture(window: &WebviewWindow) -> Result<Vec<u8>, String> {
+    capture_frame(window).map_err(|reason| explain(reason).into_owned())
+}
+
+pub(super) fn capture_frame(window: &WebviewWindow) -> Result<Vec<u8>, &'static str> {
     // Synchronous Tauri commands run on the window thread, as do the notice timers.
     unsafe {
         let (game, pid) = foreground_game().ok_or(FOREGROUND)?;
@@ -456,7 +460,7 @@ pub fn capture(window: &WebviewWindow) -> Result<Vec<u8>, String> {
         if let Some(w) = hidden {
             ShowWindow(w.0, SW_SHOWNA);
         }
-        result.map_err(|reason| explain(reason).into_owned())
+        result
     }
 }
 

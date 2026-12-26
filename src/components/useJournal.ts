@@ -1,7 +1,10 @@
 import { ref, shallowRef } from 'vue'
 import { addCreatures, creatureIsland, creatureNames, readToday, type TodayCreatures } from '../today-creatures.ts'
 import { displayKey, journalKey, journalMax, normalizeFurnitureMarks, type Item } from '../catalog-core.ts'
-import { dailyRecord, openRecord, RecordCancelled, reminderRecord } from '../records.ts'
+import { dailyRecord, openRecord, RecordCancelled, reminderRecord, trackRecordTask } from '../records.ts'
+import { readDaily } from '../daily.ts'
+import { readReminder } from '../fertilizer.ts'
+import { journalTrace, type ResetRequest } from '../journal-actions.ts'
 
 export type Marks = Record<string, number>
 const storageKey = 'xingjian.toolbox.journal.v1'
@@ -37,6 +40,7 @@ export function useJournal(notify: (message: string) => void) {
   const marks = shallowRef<Marks>({})
   const fixed = shallowRef<string[]>([])
   const recent = shallowRef<string[]>([])
+  const resetting = ref(false)
   const store = openRecord('journal', storageKey, readJournal)
   const publish = creatureIsland()
   let loaded = false
@@ -57,6 +61,7 @@ export function useJournal(notify: (message: string) => void) {
   const ready = Promise.all([initialized, dailyRecord.ready, reminderRecord.ready]).then(results => results.every(Boolean))
 
   async function persist(change: (current: Journal) => Partial<Journal>, canCommit?: () => boolean | Promise<boolean>) {
+    if (resetting.value) return false
     let changes: Partial<Journal> = {}
     try {
       const next = await store.update(current => {
@@ -98,13 +103,12 @@ export function useJournal(notify: (message: string) => void) {
 
   async function record(item: Item, value: number) {
     const previous = marks.value[item.key]
-    if (!await persist(({ marks, recent, todayCreatures }) => {
+    if (!await persist(({ marks, recent }) => {
       // A click made before the long press finished saving never confirmed a downgrade.
       if (item.kind === 'creatures' && marks[item.key] === 4 && previous !== 4 && value !== 4) throw new RecordCancelled()
-      const gains = item.kind === 'creatures' ? addCreatures(todayCreatures, marks, { [item.key]: value }, new Map([[item.key, item.name]])) : {}
       if (value) marks[item.key] = value
       else delete marks[item.key]
-      return { marks, recent: withRecent(item, recent), ...gains }
+      return { marks, recent: withRecent(item, recent) }
     })) return false
     if (!item.targets) {
       const label = item.kind === 'creatures' && value === 4 ? '焕彩' : `${value} 星`
@@ -113,7 +117,7 @@ export function useJournal(notify: (message: string) => void) {
     return true
   }
 
-  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'uid-sync' | { radiantKey: string }, cleared: readonly string[] = []): Promise<boolean> {
+  async function restore(next: Marks, silent = false, canCommit?: () => boolean | Promise<boolean>, source?: 'manual-capture' | 'uid-sync' | 'auto-unlock' | { radiantKey: string }, cleared: readonly string[] = []): Promise<boolean> {
     if (!loaded) return false
     const base = marks.value
     const snapshot = { ...next }
@@ -126,8 +130,9 @@ export function useJournal(notify: (message: string) => void) {
     }
     if (source !== 'manual-capture' && source !== 'uid-sync' && Object.entries(snapshot).some(([key, value]) =>
       value === 4 && key.startsWith('creatures:') && base[key] !== 4 && key !== radiantKey)) return false
-    // Recognition already loads this chunk. Keep it out of startup and uid-sync imports.
-    const names = source !== 'uid-sync' && Object.keys(snapshot).some(key => key.startsWith('creatures:') && snapshot[key] > (base[key] ?? 0))
+    // Only a confirmed right-side popup contributes to the daily count.
+    const popup = source === 'auto-unlock' || radiantKey !== undefined
+    const names = popup && Object.keys(snapshot).some(key => key.startsWith('creatures:') && snapshot[key] > (base[key] ?? 0))
       ? await creatureNames() : undefined
     if (!await persist(({ marks: current, todayCreatures }) => {
       // A manual edit may have completed between recognition/preview and this queued write.
@@ -139,5 +144,83 @@ export function useJournal(notify: (message: string) => void) {
     return true
   }
 
-  return { ready, journalReady: initialized, marks, fixed, recent, warning, remember, toggleFixed, record, restore }
+  function prepareReset(available: (all: boolean) => boolean, syncReminder: () => Promise<void>): ResetRequest {
+    const log = journalTrace()
+    log('preview')
+    const previewMarks = marks.value
+    const journalRev = store.revision(), dailyRev = dailyRecord.revision(), reminderRev = reminderRecord.revision()
+    let closed = false
+    async function commit(all: boolean) {
+      if (closed || resetting.value || !available(all)) {
+        log('busy')
+        throw Error('正在处理其他操作，请稍后重试。')
+      }
+      closed = true
+      resetting.value = true
+      log(all ? 'all' : 'atlas')
+      const undo: (() => Promise<void>)[] = []
+      let stage: 'daily' | 'reminder' | 'schedule' | 'journal' = 'journal'
+      try {
+        if (!await (all ? ready : initialized)) {
+          log('unreadable')
+          throw Error('本机记录读取失败，已保留原数据。')
+        }
+        await Promise.all([store.settled(), ...(all ? [dailyRecord.settled(), reminderRecord.settled()] : [])])
+        if (!available(all) || marks.value !== previewMarks || store.revision() !== journalRev ||
+            (all && (dailyRecord.revision() !== dailyRev || reminderRecord.revision() !== reminderRev))) {
+          log('changed')
+          throw Error('记录或窗口状态已变化，请重新核对。')
+        }
+        try {
+          // Commit the journal last. Undo earlier writes only if still at our revision.
+          if (all) {
+            const daily = dailyRecord.read(), reminder = reminderRecord.read()
+            stage = 'daily'
+            await dailyRecord.update(() => readDaily(null), () => dailyRecord.revision() === dailyRev)
+            undo.push(async () => {
+              await dailyRecord.update(() => daily, () => dailyRecord.revision() === dailyRev + 1)
+            })
+            log(stage)
+            stage = 'reminder'
+            await reminderRecord.update(() => readReminder(null), () => reminderRecord.revision() === reminderRev)
+            undo.push(async () => {
+              await reminderRecord.update(() => reminder, () => reminderRecord.revision() === reminderRev + 1)
+              await syncReminder()
+            })
+            log(stage)
+            stage = 'schedule'
+            await syncReminder()
+            log(stage)
+          }
+          stage = 'journal'
+          const next = await store.update(current => ({
+            marks: {}, fixed: all ? [] : current.fixed, recent: all ? [] : current.recent,
+          }), () => store.revision() === journalRev)
+          marks.value = next.marks
+          fixed.value = next.fixed
+          recent.value = next.recent
+          publish()
+          warning.value = ''
+          log(stage)
+          log('saved')
+        } catch {
+          log(`${stage}_failed`)
+          const rollback = await Promise.allSettled(undo.reverse().map(revert => revert()))
+          if (rollback.some(result => result.status === 'rejected')) {
+            log('rollback_failed')
+            throw Error('重置未完成，部分记录未能恢复。请重启后核对每日任务和肥料提醒。')
+          }
+          if (undo.length) log('restored')
+          throw Error('重置失败，已保留原记录。请检查存储空间和权限后重试。')
+        }
+      } finally { resetting.value = false }
+    }
+    return {
+      count: Object.values(previewMarks).filter(value => value > 0).length,
+      cancel() { if (!closed) { closed = true; log('cancelled') } },
+      confirm: all => trackRecordTask(commit(all)),
+    }
+  }
+
+  return { ready, journalReady: initialized, marks, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset }
 }

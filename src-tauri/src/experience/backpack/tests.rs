@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn focused_quantity_png_retries_only_after_two_new_frames() {
+    use crate::realtime::scaler::Scaler;
+    let Some(path) = std::env::var_os("SPARE_QUANTITY_PNG") else {
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap();
+    let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut rgba).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    let pixels = Scaler::new(info.width as usize, info.height as usize).normalize(&rgba);
+    let mut s = Sequence {
+        last: Some(Click::Quantity),
+        next: 3,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    s.sent(Click::Quantity, start);
+    let view = s.read(&pixels).unwrap();
+    assert_eq!(s.menu, Some(Menu::Quantity));
+    assert_eq!(s.observe(view, start + pace::RETRY), Action::Wait);
+    let view = s.read(&pixels).unwrap();
+    assert_eq!(
+        s.observe(view, start + pace::RETRY + pace::SAMPLE),
+        Action::Click(Click::Quantity)
+    );
+    assert_eq!((s.next, s.count), (3, 0));
+}
+
+#[test]
 fn diagnoses_the_exact_wait_and_route_refusal() {
     assert_eq!(reason(TIMEOUT), "timeout_spare");
     assert_eq!(reason(CANCELLED), "cancelled");
@@ -23,7 +55,7 @@ fn diagnoses_the_exact_wait_and_route_refusal() {
         ),
         (
             Some(Click::Drop),
-            Menu::Other,
+            Menu::DropUnclear,
             "drop_1",
             "timeout_button_unclear",
         ),
@@ -70,7 +102,9 @@ fn button_disappearance_advances_once_with_or_without_quantity() {
     assert_eq!(pair(Quantity, None), Wait);
     assert_eq!(pair(Drop, None), Send(Click::Drop));
     assert_eq!(pair(Drop, None), Wait);
-    assert_eq!(pair(Other, None), Wait);
+    assert_eq!(pair(DropUnclear, None), Wait);
+    assert_eq!(pair(QuantityUnclear, None), Wait);
+    assert_eq!(pair(Conflict, None), Wait);
     assert_eq!(pair(Quantity, None), Send(Click::Quantity));
     assert_eq!(pair(Quantity, None), Wait);
     assert_eq!(pair(Drop, None), Wait);
@@ -162,7 +196,9 @@ fn unclear_or_changing_button_cannot_reuse_a_previous_confirmation() {
     };
     assert_eq!(frame(Menu::Drop, pace::SAMPLE), Action::Wait);
     assert_eq!(frame(Menu::Drop, pace::SAMPLE * 2), Action::Wait);
-    assert_eq!(frame(Menu::Other, pace::RETRY), Action::Wait);
+    assert_eq!(frame(Menu::DropUnclear, pace::RETRY), Action::Wait);
+    assert_eq!(frame(Menu::Conflict, pace::RETRY), Action::Wait);
+    assert_eq!(frame(Menu::QuantityUnclear, pace::RETRY), Action::Wait);
     assert_eq!(
         frame(Menu::Quantity, pace::RETRY + pace::SAMPLE),
         Action::Wait

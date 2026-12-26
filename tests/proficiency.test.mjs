@@ -37,7 +37,11 @@ test('模拟烹饪列表仅接受完整标识，跳过同图配方与缺失的�
   const scan = cookingScan(gray, gold, templates, items)
   assert.deepEqual(scan.hits.map(x => [x.name, x.value]), [['炒蟹贝', 3], ['蒸海鲜', 4]])
   const result = mergeScan(scan, { [scan.hits[0].key]: 4, [scan.hits[1].key]: 1 })
-  assert.match(result.message, /新增 0 道，升星 1 道/)
+  assert.deepEqual(result.message.split('\n'), [
+    '已录入菜肴熟练度 1 道　升星 完美 4星　蒸海鲜',
+    '未录入 1 道　已有 熟练 3星　炒蟹贝（保留4星）',
+  ])
+  assert.deepEqual(result.entries.map(entry => entry.detail), ['菜肴 · 完美 4星'])
   assert.match(result.message, /完美 4星　蒸海鲜/)
   assert.equal(result.marks[scan.hits[0].key], 4)
   assert.equal(mergeScan(scan, result.marks).changed, false)

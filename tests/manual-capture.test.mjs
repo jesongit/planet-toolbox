@@ -67,3 +67,59 @@ test('取帧或手账失败也只结束一次，清理 IPC 异常回退本地提
   assert.deepEqual(s.fallbacks, s.reports)
   assert.equal(s.busy(), false)
 })
+
+test('持续录入首帧、停留、翻页、翻回及新一轮按实际提交去重', async () => {
+  const { publishOnce } = await import('../src/manual-capture.ts')
+  const profile = { nick: '测试', uid: '0001', starCode: 'ABC12345' }
+  const sent = [], reports = [], outcomes = []
+  let items
+  const capture = createManualCapture({
+    available: () => true,
+    run: async (_, current, task) => publishOnce(task, { tab: '缤纷园艺', items }, profile,
+      async (_, ids) => {
+        assert.ok(current())
+        sent.push(ids)
+        if (ids.includes(4)) throw Error('未收到回执')
+      }),
+    report: message => reports.push(message),
+    finish: async (_, __, outcome) => { outcomes.push(outcome) },
+  })
+  const scan = (token, runId, ...ids) => {
+    items = ids.map(itemId => ({ itemId, name: '商品' + itemId, price: 1 }))
+    return capture.receive(token, runId)
+  }
+  await scan(1, 1, 1, 2, 2)
+  await scan(2, 1, 2, 1)
+  await scan(3, 1, 2)
+  await scan(4, 1, 2, 3)
+  await scan(5, 1, 1, 2, 2)
+  await scan(6, 1, 4)
+  await scan(7, 1, 4)
+  await scan(8, 8, 4)
+  assert.deepEqual(sent, [[1, 2], [3], [4], [4]])
+  assert.deepEqual(outcomes, ['published', 'duplicate', 'duplicate', 'published', 'duplicate', 'publish_failed', 'duplicate', 'publish_failed'])
+  assert.equal(reports.length, 4)
+  assert.match(reports[0], /商品2（2格）/)
+  assert.match(reports[2], /未确认/)
+})
+
+test('停止时只取消对应帧，上一轮迟到的取消事件不能中断新一轮', async () => {
+  const s = setup()
+  const old = Promise.withResolvers(), fresh = Promise.withResolvers()
+  s.run = async (token, current) => {
+    await (token === 2 ? old : fresh).promise
+    assert.equal(current(), token === 3)
+    return '完成'
+  }
+  const pending = s.receive(2, 1)
+  s.cancel(2)
+  const next = s.receive(3, 3)
+  s.cancel(2)
+  old.resolve()
+  await pending
+  assert.ok(s.busy())
+  fresh.resolve()
+  await next
+  assert.deepEqual(s.releases, [[2, ''], [3, '完成']])
+  assert.deepEqual(s.reports, ['完成'])
+})

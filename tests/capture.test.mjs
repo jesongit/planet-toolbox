@@ -1,4 +1,4 @@
-import { inspectUnlock } from '../src/capture.ts'
+import { captureParts, inspectUnlock } from '../src/capture.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
@@ -41,7 +41,12 @@ test('截图导入只增加进度，重复截图不计新增，不降低星级',
   ] }
   const before = { 'creatures:1': 3, 'creatures:2': 1, 'cooking:4': 4 }
   const result = mergeScan(scan, before)
-  assert.match(result.message, /识别到生物 3 个，新增 1 个，升星 1 个/)
+  assert.deepEqual(result.message.split('\n'), [
+    '已录入生物 2 个　新增 雪丽旗鳉 3星　·　升星 淡红墨头鱼 2星',
+    '未录入 1 个　已有 银鱼 1星（保留3星）',
+  ])
+  assert.deepEqual(result.entries.map(entry => entry.key), ['creatures:3', 'creatures:2'])
+  assert.deepEqual(mergeScan(scan, result.marks).entries, [])
   assert.match(result.message, /雪丽旗鳉 3星/)
   assert.deepEqual(result.marks, { ...before, 'creatures:2': 2, 'creatures:3': 3 })
   assert.equal(before['creatures:2'], 1)
@@ -49,12 +54,12 @@ test('截图导入只增加进度，重复截图不计新增，不降低星级',
   assert.equal(mergeScan({ kind: 'cooking', hits: [{ name: '炒鲜蔬', key: 'cooking:4', value: 1 }] }, before).changed, false)
 })
 
-test('录入提示标题和正文各一行，完整结果保留长名单、分组和空结果提示', () => {
+test('全部录入只显示一行，完整保留长名单、分组和空结果提示', () => {
   const hits = Array.from({ length: 80 }, (_, i) => ({ name: `图鉴测试物品${i}`, key: `other:${i}`, value: 1 }))
   const regular = mergeScan({ kind: 'other', hits }, {})
-  assert.deepEqual(regular.message.split('\n').slice(1), [hits.map(h => h.name).join('、')])
+  assert.equal(regular.message, '已录入杂物 80 个　新增 ' + hits.map(h => h.name).join('、'))
   const cooking = mergeScan({ kind: 'cooking', proficiency: true, hits: hits.map((h, i) => ({ ...h, value: i % 4 + 1 })) }, {})
-  assert.equal(cooking.message.split('\n').length, 2)
+  assert.equal(cooking.message.split('\n').length, 1)
   assert.match(cooking.message, /完美 4星　图鉴测试物品3、图鉴测试物品7.*熟练 3星.*掌握 2星.*入门 1星.*图鉴测试物品76$/)
   for (const proficiency of [false, true]) {
     assert.match(mergeScan({ kind: 'cooking', hits: [], proficiency }, {}).message, /^[^\n]+\n请[^\n]+$/)
@@ -208,11 +213,12 @@ test('明确未解锁时只清除当前图鉴对应记录，纯清除也保存�
     assert.ok(current[key])
     assert.equal(result.changed, true)
     assert.deepEqual(result.removed, [key])
-    assert.match(result.message, /未解锁 1 个，清除 1 个/)
-    assert.ok(result.message.includes(`已清除　${name}`))
+    assert.match(result.message, /^已录入.+ 0 个\n未录入 1 个　未解锁，已清除 1 个/)
+    assert.deepEqual(result.entries, [])
+    assert.ok(result.message.includes(`已清除 1 个　${name}`))
     const repeat = mergeScan(scan, result.marks)
     assert.equal(repeat.changed, false)
-    assert.match(repeat.message, /无需清除/)
+    assert.equal(repeat.message.split('\n')[1], `未录入 1 个　未解锁 ${name}`)
   }
 })
 
@@ -230,12 +236,28 @@ test('问号错位、被遮挡或同帧有解锁证据时不清除，烹饪熟�
   }
 })
 
-test('新增、升星和清除在同一份手账中合并，清除名单优先显示', () => {
+test('加粗只覆盖新增组，保留组内全部熟练度，不影响升星或未录入内容', () => {
+  const added = '新增 完美 4星　时鱼汤　·　入门 1星　炒鲜蔬'
+  const prefix = '已录入菜肴熟练度 3 道　'
+  const tail = '　·　升星 熟练 3星　菜汤'
+  assert.deepEqual(captureParts(prefix + added + tail), [prefix, added, tail])
+  assert.deepEqual(captureParts(prefix + added), [prefix, added, ''])
+  for (const line of ['已录入生物 1 个　升星 银鱼 2星', '未录入 1 个　已有 银鱼', '上架结果　新增 商品']) {
+    assert.deepEqual(captureParts(line), [line, '', ''])
+  }
+})
+
+test('新增和升星独占第一行，清除与未标记的未解锁条目列在第二行', () => {
   const scan = { kind: 'creatures', hits: [{ key: 'a', name: '银鱼', value: 1 }, { key: 'b', name: '黑鱼', value: 2 }],
     locked: [{ key: 'c', name: '红衫鱼' }, { key: 'd', name: '写鲤' }] }
   const result = mergeScan(scan, { b: 1, c: 2, e: 4 })
   assert.deepEqual(result.marks, { a: 1, b: 2, e: 4 })
-  assert.match(result.message, /新增 1 个，升星 1 个，未解锁 2 个，清除 1 个\n未解锁，已清除　红衫鱼　·　已解锁　银鱼 1星、黑鱼 2星/)
+  assert.deepEqual(result.message.split('\n'), [
+    '已录入生物 2 个　新增 银鱼 1星　·　升星 黑鱼 2星',
+    '未录入 2 个　未解锁，已清除 1 个　红衫鱼　·　未解锁 写鲤',
+  ])
+  assert.deepEqual(result.entries.map(entry => entry.key), ['a', 'b'])
+  assert.deepEqual(result.removed, ['c'])
 })
 
 test('图鉴顶栏和底部浮层挡住问号时，即使名称完整也不能录入', () => {
@@ -325,7 +347,7 @@ test('生物空白星级区按未解锁报告，残星跳过，有完整问号�
   const card = grid('生物', name, 334)
   const empty = card.scan()
   assert.deepEqual(empty.unrated, [{ name, key }])
-  assert.match(mergeScan(empty, {}).message, /未解锁 1 个/)
+  assert.match(mergeScan(empty, {}).message, /未录入 1 个　未解锁/)
   assert.equal(mergeScan(empty, { [key]: 4 }).marks[key], 4)
   card.lock()
   assert.deepEqual(mergeScan(card.scan(), { [key]: 4 }).removed, [key])

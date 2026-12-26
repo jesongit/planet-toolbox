@@ -3,12 +3,13 @@ import { displayKey, groupOffers, quickCards, pinsFirst, type Item } from '../ca
 import type { Preferences } from '../preferences.ts'
 import { useMarket } from '../market.ts'
 import { useOfflineData } from './useOfflineData.ts'
+import { journalTrace } from '../journal-actions.ts'
 
-export const pages = { daily: '每日', tools: '工具', explore: '探索', market: '市场', atlas: '图鉴', settings: '设置' }
+export const pages = { daily: '每日', tools: '工具', explore: '探索', market: '市场', atlas: '更多', settings: '设置' }
 export const channels = { crops: '菜市', consignments: '寄售', shop: '商店' }
-export const books = { creatures: '生物', crops: '作物', flowers: '花卉', cooking: '菜肴', furniture: '家具', clothing: '服饰', appearance: '外观', other: '其他', neighbors: '友邻', islands: '星屿', achievements: '成就' }
+export const books = { creatures: '生物', crops: '作物', flowers: '花卉', hybrids: '杂交', cooking: '菜肴', furniture: '家具', clothing: '服饰', appearance: '外观', other: '其他', neighbors: '友邻', islands: '星屿', achievements: '成就' }
 const defaultFilters = { all: '全部进度', missing: '未标记', partial: '未满星', marked: '已标记' }
-const creatureFilters = { ...defaultFilters, full: '已满星' }
+const creatureFilters = { ...defaultFilters, full: '已满星', radiant: '焕彩' }
 export const sectionOf = (item: Item) => item.kind === 'appearance' && item.section === 'clothing' ? 'clothing' : item.kind
 export function isPartial(item: Item, value: number) {
   if (item.targets) return value < item.max
@@ -27,6 +28,7 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   const tab = ref<keyof typeof pages | 'quick'>('daily')
   const book = ref<keyof typeof books>('creatures')
   const islandView = computed(() => tab.value === 'explore' || (tab.value === 'atlas' && book.value === 'islands'))
+  const hybridView = computed(() => tab.value === 'atlas' && book.value === 'hybrids')
   function navigate(page: keyof typeof pages, category = book.value) {
     if (page !== tab.value || category !== book.value) query.value = ''
     book.value = category
@@ -40,7 +42,7 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   const demand = computed(() => tab.value === 'market' || (tab.value === 'quick' &&
     (!quick.value || shortcutKeys.value.some(key => key.startsWith('market:')))))
   const { rows: listings, busy: refreshing, status, refresh } = useMarket(prefs, demand, visible)
-  const needsCatalog = computed(() => (tab.value === 'atlas' && !islandView.value) ||
+  const needsCatalog = computed(() => (tab.value === 'atlas' && !islandView.value && !hybridView.value) ||
     (tab.value === 'quick' && (!quick.value || shortcutKeys.value.length > 0)))
   const catalog = useOfflineData(needsCatalog, () => import('../model.ts'))
   const marketIndex = computed(() => catalog.data.value?.indexMarket(listings.value) ?? [])
@@ -49,7 +51,7 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   const byKey = computed(() => new Map([...displayItems.value, ...products.value].map(item => [item.key, item])))
   const shortcuts = computed(() => shortcutKeys.value.map(key => byKey.value.get(key)).filter((item): item is Item => !!item))
   const source = computed(() => {
-    if (islandView.value || tab.value === 'settings' || tab.value === 'daily' || tab.value === 'tools') return []
+    if (islandView.value || hybridView.value || tab.value === 'settings' || tab.value === 'daily' || tab.value === 'tools') return []
     if (quick.value) {
       const names = new Set(shortcuts.value.map(item => item.name))
       const related = [...byKey.value.values()].filter(item => names.has(item.name))
@@ -69,6 +71,7 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
       if (filter.value === 'marked') return valueOf(item) > 0
       if (filter.value === 'missing') return item.max > 0 && !valueOf(item)
       if (filter.value === 'full') return item.kind === 'creatures' && !isPartial(item, valueOf(item))
+      if (filter.value === 'radiant') return item.kind === 'creatures' && valueOf(item) === 4
       return isPartial(item, valueOf(item))
     })
     // Only promote matches. Empty search and ordinary browsing keep their pin order.
@@ -95,7 +98,10 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
     navigate('atlas', order[(order.indexOf(book.value) + 1) % order.length])
   }
   watch(query, openSearch, { flush: 'sync' })
+  watch(filter, next => {
+    if (next === 'radiant') journalTrace()('radiant_filter')
+  })
   watch([tab, channel, book], () => { filter.value = 'all' }, { flush: 'sync' })
-  return { navigate, islandView, query, tab, book, channel, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+  return { navigate, islandView, hybridView, query, tab, book, channel, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
     canFilter, refreshing, marketVisible, status, refresh, catalogStatus: catalog.status, retryCatalog: catalog.retry }
 }

@@ -17,7 +17,7 @@ const STALE: &str = "图鉴解锁画面已失效";
 const SMALL: &str = "请将游戏窗口放大到至少 800×450";
 
 fn active(gate: u64) -> bool {
-    gate & (UNLOCK | COOKING | BUSY | CLOSED) == UNLOCK
+    gate & (UNLOCK | COOKING | BUSY | CLOSED | super::CONTINUOUS) == UNLOCK
 }
 
 // Map pixel edges, not centers. Keep bilinear neighbours even at fractional DPI.
@@ -1360,6 +1360,33 @@ mod tests {
         assert_eq!(q.departed(now + TTL).as_deref(), Some(EXPIRED));
         assert!(q.departed(now + TTL).is_none());
         assert!(q.pending.is_none());
+    }
+    #[test]
+    fn continuous_capture_discards_queued_unlock_and_resumes_with_fresh_frames() {
+        let s = Control::default();
+        s.update(|_| UNLOCK);
+        let now = Instant::now();
+        let gate = s.gate.load(SeqCst);
+        let id = s
+            .scanner
+            .slot
+            .lock()
+            .unwrap()
+            .offer(gate, target(), now, vec![1])
+            .unwrap();
+        assert!(s.begin_capture());
+        assert!(!active(s.gate.load(SeqCst)));
+        s.end_capture();
+        let fresh = s.gate.load(SeqCst);
+        assert_ne!(gate, fresh);
+        assert!(active(fresh));
+        assert!(s
+            .scanner
+            .slot
+            .lock()
+            .unwrap()
+            .current(id, fresh, now)
+            .is_none());
     }
     #[test]
     fn pause_and_resume_cannot_revive_a_queued_crop() {

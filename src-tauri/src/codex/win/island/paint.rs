@@ -328,10 +328,28 @@ fn header(width: i32, dpi: i32) -> ([i32; 5], [i32; 4]) {
     )
 }
 
+// The separator is also used between proficiency levels within one group.
+fn added_group(text: &str) -> Option<std::ops::Range<usize>> {
+    let line = text.lines().next().filter(|s| s.starts_with("已录入"))?;
+    let start = line.find("　新增 ")? + '　'.len_utf8();
+    let end = line[start..]
+        .find("　·　升星 ")
+        .map_or(line.len(), |n| start + n);
+    Some(start..end)
+}
+
+struct TextRun {
+    range: std::ops::Range<usize>,
+    x: i32,
+    y: i32,
+    weight: i32,
+}
+
 // All measurements and drawing use the same line breaks, even for a long
 // uninterrupted path. The tag occupies only the first row of the card.
 struct Block {
     text: Vec<u16>,
+    runs: Vec<TextRun>,
     rect: RECT,
     size: i32,
     weight: i32,
@@ -346,10 +364,38 @@ impl Block {
         top: i32,
         width: i32,
     ) -> Self {
+        let weight = if text.starts_with("已录入") {
+            400
+        } else {
+            weight
+        };
+        if let Some(added) = added_group(text) {
+            let parts = [
+                (&text[..added.start], 400),
+                (&text[added.clone()], 700),
+                (&text[added.end..], 400),
+            ];
+            let mut block = Self {
+                text: Vec::new(),
+                runs: Vec::new(),
+                size,
+                weight,
+                rect: RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top,
+                },
+            };
+            if block.layout_runs(dc, parts) {
+                return block;
+            }
+        }
         let _font = Font::select(dc, size, weight);
         let (text, _, h) = layout(dc, text, width.max(1));
         Self {
             text,
+            runs: Vec::new(),
             size,
             weight,
             rect: RECT {
@@ -360,13 +406,82 @@ impl Block {
             },
         }
     }
+    // DrawTextW only accepts one font. Fit each run in its actual font, and
+    // reuse the exact positions for painting at any DPI.
+    unsafe fn layout_runs(&mut self, dc: HDC, parts: [(&str, i32); 3]) -> bool {
+        let mut x = self.rect.left;
+        let mut y = self.rect.top;
+        let mut height = 0;
+        for (part, weight) in parts {
+            let _font = Font::select(dc, self.size, weight);
+            for (i, line) in part.split('\n').enumerate() {
+                if i > 0 {
+                    self.text.push(10);
+                    y += height;
+                    x = self.rect.left;
+                }
+                let mut start = self.text.len();
+                self.text.extend(line.encode_utf16());
+                while start < self.text.len() {
+                    let rest = &self.text[start..];
+                    let mut fit = 0;
+                    let mut size = SIZE::default();
+                    if GetTextExtentExPointW(
+                        dc,
+                        rest.as_ptr(),
+                        rest.len() as i32,
+                        self.rect.right - x,
+                        &mut fit,
+                        null_mut(),
+                        &mut size,
+                    ) == 0
+                    {
+                        return false;
+                    }
+                    let mut len = fit as usize;
+                    if len > 0 && (0xd800..=0xdbff).contains(&rest[len - 1]) {
+                        len -= 1;
+                    }
+                    if len == 0 && x == self.rect.left {
+                        return false;
+                    }
+                    height = height.max(size.cy);
+                    if len > 0 {
+                        self.runs.push(TextRun {
+                            range: start..start + len,
+                            x,
+                            y,
+                            weight,
+                        });
+                        start += len;
+                    }
+                    if start < self.text.len() {
+                        y += height;
+                        x = self.rect.left;
+                    } else {
+                        x += size.cx;
+                    }
+                }
+            }
+        }
+        self.rect.bottom = y + height;
+        true
+    }
     unsafe fn paint(&self, dc: HDC, color: u32, center: bool) {
         if self.text.is_empty() {
             return;
         }
+        SetTextColor(dc, color.swap_bytes() >> 8);
+        if !self.runs.is_empty() {
+            for run in &self.runs {
+                let _font = Font::select(dc, self.size, run.weight);
+                let chars = &self.text[run.range.clone()];
+                TextOutW(dc, run.x, run.y, chars.as_ptr(), chars.len() as i32);
+            }
+            return;
+        }
         let _font = Font::select(dc, self.size, self.weight);
         let mut rect = self.rect;
-        SetTextColor(dc, color.swap_bytes() >> 8);
         DrawTextW(
             dc,
             self.text.as_ptr(),
@@ -422,6 +537,9 @@ unsafe fn body(dc: HDC, dpi: i32, width: i32, name: &str, summary: &str, detail:
     let dy = ((tag_h - (summary.rect.bottom - top)) / 2).max(0);
     summary.rect.top += dy;
     summary.rect.bottom += dy;
+    for run in &mut summary.runs {
+        run.y += dy;
+    }
     let first = badge.bottom.max(summary.rect.bottom);
     let detail = (!detail.is_empty())
         .then(|| Block::new(dc, detail, px(12), 400, pad, first + px(4), content));
@@ -446,7 +564,7 @@ pub(super) unsafe fn measure(
 ) -> (i32, i32) {
     let px = |n| scaled(n, dpi);
     let limit = max_width.max(1).min(px(404));
-    if name.is_empty() && roster.rows.is_none() {
+    if name.is_empty() && !roster.expanded() {
         return compact(dpi, limit);
     }
     let tag = {
@@ -454,8 +572,24 @@ pub(super) unsafe fn measure(
         extent(dc, name) + px(14)
     };
     let natural = |text: &str, size, weight| {
+        let weight = if text.starts_with("已录入") {
+            400
+        } else {
+            weight
+        };
         let _font = Font::select(dc, px(size), weight);
-        text.lines().map(|line| extent(dc, line)).max().unwrap_or(0)
+        text.lines()
+            .map(|line| {
+                if let Some(added) = added_group(line) {
+                    let normal = extent(dc, &line[..added.start]) + extent(dc, &line[added.end..]);
+                    let _bold = Font::select(dc, px(size), 700);
+                    normal + extent(dc, &line[added])
+                } else {
+                    extent(dc, line)
+                }
+            })
+            .max()
+            .unwrap_or(0)
     };
     let row = tag + px(8) + natural(summary, 13, 600);
     let width = (px(26) + row.max(natural(detail, 12, 400)))
@@ -532,16 +666,15 @@ pub(super) fn page_at(total: usize, dpi: i32, width: i32, x: i32, bottom: i32) -
     Some((x - pad).clamp(0, span - 1) as usize * total.div_ceil(PER_PAGE) / span as usize)
 }
 pub(super) fn roster_height(roster: &Roster, dpi: i32) -> i32 {
-    if roster.rows.is_none() {
+    if !roster.expanded() {
         return 0;
     }
-    scaled(if roster.total > PER_PAGE { 51 } else { 40 }, dpi)
-        + scaled(23, dpi) * roster.total.clamp(1, PER_PAGE) as i32
+    scaled(if roster.list_len() > PER_PAGE { 51 } else { 40 }, dpi)
+        + scaled(23, dpi) * roster.list_len().clamp(1, PER_PAGE) as i32
 }
 unsafe fn draw_roster(canvas: &mut Surface, t: &Theme, dpi: i32, top: i32, roster: &Roster) {
-    let Some(rows) = &roster.rows else {
-        return;
-    };
+    let history = roster.recorded();
+    let rows = roster.rows.as_deref().unwrap_or_default();
     let px = |x| scaled(x, dpi);
     let w = canvas.width;
     let dc = canvas.dc;
@@ -574,16 +707,27 @@ unsafe fn draw_roster(canvas: &mut Surface, t: &Theme, dpi: i32, top: i32, roste
     DeleteObject(clip);
     DeleteObject(tag_brush);
     let _font = Font::select(dc, px(12), 600);
-    label(dc, "今日生物", t.blue, tag, text | DT_CENTER);
+    let (title, count) = if history.is_some() {
+        (
+            "本轮录入",
+            format!("共 {} 项 · 最近优先", roster.list_len()),
+        )
+    } else {
+        (
+            "今日生物",
+            format!("解锁 / 升星 · {} 种", roster.list_len()),
+        )
+    };
+    label(dc, title, t.blue, tag, text | DT_CENTER);
     label(
         dc,
-        &format!("解锁 / 升星 · {} 种", roster.total),
+        &count,
         t.ink,
         line(tag.right + px(8), edge, heading, px(21)),
         text,
     );
-    if roster.total > PER_PAGE {
-        let pages = roster.total.div_ceil(PER_PAGE) as i32;
+    if roster.list_len() > PER_PAGE {
+        let pages = roster.list_len().div_ceil(PER_PAGE) as i32;
         let x = |n| pad + (edge - pad) * n / pages;
         let track = top + roster_height(roster, dpi) - px(12);
         for i in 0..pages {
@@ -602,21 +746,58 @@ unsafe fn draw_roster(canvas: &mut Surface, t: &Theme, dpi: i32, top: i32, roste
         }
         label(
             dc,
-            &format!("{} / {}", roster.page + 1, roster.total.div_ceil(PER_PAGE)),
+            &format!(
+                "{} / {}",
+                roster.page + 1,
+                roster.list_len().div_ceil(PER_PAGE)
+            ),
             mix(t.ink, t.muted, 0.5),
             line(pad, edge, heading, px(21)),
             text | DT_RIGHT,
         );
     }
     let _font = Font::select(dc, px(13), 400);
-    if rows.is_empty() {
+    if roster.list_len() == 0 {
         label(
             dc,
-            "今天还没有新记录",
+            if history.is_some() {
+                "本轮还没有新记录"
+            } else {
+                "今天还没有新记录"
+            },
             mix(t.ink, t.muted, 0.45),
             line(pad, edge, y, row),
             text | DT_CENTER,
         );
+    }
+    if let Some(entries) = history {
+        for entry in entries {
+            let limit = {
+                let _small = Font::select(dc, px(12), 400);
+                let limit = edge - extent(dc, &entry.detail) - px(10);
+                label(
+                    dc,
+                    &entry.detail,
+                    t.blue,
+                    line(limit, edge, y, row),
+                    text | DT_RIGHT,
+                );
+                limit
+            };
+            let available = (limit - pad - px(2)).max(1);
+            let natural = extent(dc, &entry.name).max(1);
+            let fitted = (px(13) * available / natural).clamp(px(9), px(13));
+            let _fit = (natural > available).then(|| Font::select(dc, fitted, 400));
+            label(
+                dc,
+                &entry.name,
+                t.ink,
+                line(pad + px(2), limit, y, row),
+                text,
+            );
+            y += row;
+        }
+        return;
     }
     for entry in rows {
         let radiant = entry.stars == 4;
@@ -787,7 +968,7 @@ pub(super) unsafe fn draw(
             detail.paint(canvas.dc, mix(t.ink, t.muted, 0.42), false);
         }
     }
-    if roster.rows.is_some() && height > list_top {
+    if roster.expanded() && height > list_top {
         draw_roster(&mut canvas, t, dpi, list_top, roster);
     }
     if opacity < 1. && height > top {
@@ -809,6 +990,74 @@ mod tests {
             "本轮结束 · 已开启 1/3\n已点确认 2 次，需对方接受 · 1 人今日次数已满 · 字形相近已跳过",
         );
         assert_eq!(receipt.name, "自动同意采集");
+        check_receipt(receipt);
+    }
+    #[test]
+    fn continuous_capture_keeps_exit_hint_and_full_result_at_minimum_width() {
+        check_receipt(
+            super::super::Notice::Continuous
+                .panel("本轮 8 项 · 悬停查看 · Alt+W 退出\n已录入生物 1 个　新增 银鱼 1星\n未录入 1 个　已有 黑鱼 2星（保留焕彩）"),
+        );
+    }
+    #[test]
+    fn only_additions_are_bold_even_when_wrapped() {
+        let added = "新增 完美 4星　时鱼汤　·　入门 1星　炒鲜蔬";
+        let result =
+            format!("已录入菜肴熟练度 3 道　{added}　·　升星 熟练 3星　菜汤\n未录入 1 道　已有 汤");
+        for text in [
+            "已录入生物 1 个　升星 银鱼 2星",
+            "未录入 1 个　已有 银鱼",
+            "上架结果　新增 商品",
+        ] {
+            assert!(added_group(text).is_none());
+        }
+        for dpi in [96, 120, 144, 192] {
+            unsafe {
+                let sheet = Surface::new(null_mut(), 360, 640).unwrap();
+                for (name, summary, detail) in [
+                    ("持续录入", "本轮 3 项", result.as_str()),
+                    ("手动识别", result.lines().next().unwrap(), ""),
+                    ("自动录入", "已录入生物 1 个　新增 银鱼 1星", ""),
+                ] {
+                    let card = body(sheet.dc, dpi, 360, name, summary, detail);
+                    let block = card.detail.as_ref().unwrap_or(&card.summary);
+                    let mut bold = String::new();
+                    let mut full = String::new();
+                    for run in &block.runs {
+                        let part = String::from_utf16(&block.text[run.range.clone()]).unwrap();
+                        if run.weight == 700 {
+                            bold.push_str(&part);
+                        }
+                        full.push_str(&part);
+                        let _font = Font::select(sheet.dc, block.size, run.weight);
+                        assert!(run.x + extent(sheet.dc, &part) <= block.rect.right);
+                        assert!((block.rect.top..block.rect.bottom).contains(&run.y));
+                    }
+                    assert_eq!(
+                        bold,
+                        if name == "自动录入" {
+                            "新增 银鱼 1星"
+                        } else {
+                            added
+                        }
+                    );
+                    assert_eq!(
+                        full,
+                        if detail.is_empty() { summary } else { detail }.replace('\n', "")
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn manual_capture_separates_recorded_and_skipped_names() {
+        let receipt = super::super::Notice::Recognition
+            .panel("已录入生物 1 个　新增 银鱼 1星\n未录入 1 个　已有 黑鱼 2星（保留焕彩）");
+        assert_eq!(receipt.summary, "已录入生物 1 个　新增 银鱼 1星");
+        assert_eq!(receipt.detail, "未录入 1 个　已有 黑鱼 2星（保留焕彩）");
+        check_receipt(receipt);
+    }
+    fn check_receipt(receipt: super::super::status::Status) {
         for dpi in [96, 120, 144, 192] {
             unsafe {
                 let sheet = Surface::new(null_mut(), 720, 600).unwrap();
@@ -839,8 +1088,104 @@ mod tests {
                 ] {
                     assert_eq!(
                         String::from_utf16(&block.text).unwrap().replace('\n', ""),
-                        *expected
+                        expected.replace('\n', "")
                     );
+                }
+            }
+        }
+    }
+    #[test]
+    fn capture_history_preserves_today_count_and_fits_both_themes() {
+        use super::super::Recorded;
+        let entries = [
+            ("银鱼", "生物 · 1星"),
+            ("马口鱼", "生物 · 3星"),
+            ("美丽月蝶鱼", "生物 · 焕彩"),
+            ("时鱼汤", "菜肴 · 完美 4星"),
+            ("粉红工具箱", "家具"),
+            ("瘦小水稻", "植物"),
+            ("白百合", "植物"),
+            ("虹鳟", "生物 · 2星"),
+        ];
+        let list = Roster {
+            total: 2,
+            page: 0,
+            rows: None,
+            history: Some(
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, detail))| Recorded {
+                        key: i.to_string(),
+                        name: name.to_string(),
+                        detail: detail.to_string(),
+                        value: 1,
+                    })
+                    .collect(),
+            ),
+        };
+        assert_eq!(list.total, 2);
+        assert_eq!(list.recorded().unwrap().len(), PER_PAGE);
+        let status = "本轮 8 项 · 悬停查看 · Alt+W 退出";
+        let result = "已录入生物 2 个　新增 银鱼 1星　·　升星 马口鱼 3星\n未录入 1 个　已有 黑鱼 2星（保留焕彩）";
+        for dpi in [96, 120, 144, 192] {
+            unsafe {
+                let width = scaled(360, dpi);
+                let mut sheet = Surface::new(null_mut(), width * 2, scaled(480, dpi)).unwrap();
+                let dc = sheet.dc;
+                let (w, h) = measure(dc, dpi, width, "持续录入", status, result, &list);
+                assert!(w <= width && h <= sheet.height);
+                assert_eq!(
+                    h,
+                    body(dc, dpi, w, "持续录入", status, result).bottom + roster_height(&list, dpi)
+                );
+                sheet.pixels().fill(0xe2e8ef);
+                for (cx, dark) in [(width / 2, false), (width * 3 / 2, true)] {
+                    let x = cx - w / 2;
+                    let radius = scaled(24, dpi);
+                    let clip = CreateRoundRectRgn(x, 16, x + w + 1, h + 17, radius, radius);
+                    SelectClipRgn(dc, clip);
+                    DeleteObject(clip);
+                    SetViewportOrgEx(dc, x, 16, null_mut());
+                    draw(
+                        dc,
+                        w,
+                        w,
+                        1.,
+                        h,
+                        dpi,
+                        dark,
+                        4,
+                        "WGC",
+                        "11:08",
+                        "1:12:34",
+                        "持续录入",
+                        status,
+                        result,
+                        &list,
+                    );
+                    SetViewportOrgEx(dc, 0, 0, null_mut());
+                    SelectClipRgn(dc, null_mut());
+                }
+                GdiFlush();
+                if dpi == 144 && std::env::var_os("TOOLBOX_CAPTURE_PREVIEW").is_some() {
+                    let count = ((h + 32) * sheet.width) as usize;
+                    let rgb: Vec<_> = sheet.pixels()[..count]
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                        .collect();
+                    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../artifacts/tasks/capture-bold");
+                    fs::create_dir_all(&dir).unwrap();
+                    let file = fs::File::create(dir.join("浮窗预览.png")).unwrap();
+                    let mut encoder = png::Encoder::new(file, sheet.width as u32, (h + 32) as u32);
+                    encoder.set_color(png::ColorType::Rgb);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    encoder
+                        .write_header()
+                        .unwrap()
+                        .write_image_data(&rgb)
+                        .unwrap();
                 }
             }
         }

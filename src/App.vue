@@ -2,13 +2,14 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import CaptureResult from './components/CaptureResult.vue'
 import { mergeScan } from './capture'
 import { createAutoUnlock } from './autoUnlock'
 import { scanProfile } from './profile-scan'
-import { publishListing, readProfile, recordIdentity } from './shop-publish'
+import { readProfile, recordIdentity } from './shop-publish'
 import { scanFrame, stopCapture } from './capture-client'
 import type { Item } from './catalog-core'
-import { createManualCapture } from './manual-capture'
+import { createManualCapture, publishOnce } from './manual-capture'
 import { useWindowVisible } from './window-visible'
 import { checkIdleCache } from './storage'
 import { flushRecords } from './records'
@@ -29,6 +30,7 @@ import { createNotice } from './notice'
 import { useOfferContact } from './offer-contact'
 
 const Islands = defineAsyncComponent(() => import('./Islands.vue'))
+const HybridRoutes = defineAsyncComponent(() => import('./components/HybridRoutes.vue'))
 const Achievement = defineAsyncComponent(() => import('./components/Achievement.vue'))
 const FriendInfo = defineAsyncComponent(() => import('./components/FriendInfo.vue'))
 const Settings = defineAsyncComponent(() => import('./components/Settings.vue'))
@@ -61,6 +63,7 @@ function saveOpacity() {
 const input = ref<HTMLInputElement>()
 const results = ref<HTMLElement>()
 const daily = ref<InstanceType<typeof Daily>>()
+const tools = ref<InstanceType<typeof Tools>>()
 const native = isTauri()
 const windowVisible = useWindowVisible(native)
 const message = ref('')
@@ -81,9 +84,9 @@ watch(prefs, value => {
   try { localStorage.setItem(preferencesKey, JSON.stringify(value)) }
   catch { notify('偏好仅在本次运行生效') }
 }, { deep: true })
-const { ready, journalReady, marks, fixed, recent, warning, remember, toggleFixed, record, restore } = useJournal(notify)
+const { ready, journalReady, marks, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset } = useJournal(notify)
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
-const { navigate, islandView, query, tab, book, channel, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+const { navigate, islandView, hybridView, query, tab, book, channel, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
 const settingsLoaded = ref(false)
 watch(tab, (next, previous) => {
@@ -230,7 +233,7 @@ function keys(event: KeyboardEvent) {
   if (event.ctrlKey && key === 'k') {
     event.preventDefault()
     reveal()
-  } else if (editing || islandView.value || tab.value === 'settings' || tab.value === 'daily' || tab.value === 'tools') return
+  } else if (editing || islandView.value || hybridView.value || tab.value === 'settings' || tab.value === 'daily' || tab.value === 'tools') return
   else if (!event.ctrlKey && !event.altKey) {
     if (key === 'arrowdown' || key === 'arrowup') {
       event.preventDefault()
@@ -245,7 +248,21 @@ const screenshotReady = ref(true)
 const lastCapture = ref('')
 let disposed = false
 let exiting = false
-const availableForCapture = () => !disposed && !exiting && !update.installing
+const availableForCapture = () => !disposed && !exiting && !update.installing && !resetting.value
+function previewReset() {
+  const request = prepareReset(
+    all => !disposed && !exiting && !update.installing && windowVisible.value && tab.value === 'settings'
+      && (!all || tools.value?.busy === false),
+    async () => {
+      if (!tools.value) throw Error()
+      await tools.value.syncReminder()
+    },
+  )
+  return { ...request, async confirm(all: boolean) {
+    await request.confirm(all)
+    lastCapture.value = ''
+  } }
+}
 const autoUnlock = createAutoUnlock({
   available: () => availableForCapture() && !manual.busy(),
   take: token => invoke<ArrayBuffer>('auto_unlock_take', { token }),
@@ -255,17 +272,24 @@ const autoUnlock = createAutoUnlock({
   finish: (token, message, outcome, identity, confirmed) =>
     invoke<boolean>('auto_unlock_finish', { token, message, outcome, identity, confirmed }),
   marks: () => marks.value,
-  save: (next, canCommit, radiantKey) => restore(next, true, canCommit, radiantKey ? { radiantKey } : undefined),
+  save: (next, canCommit, radiantKey) => restore(next, true, canCommit, radiantKey ? { radiantKey } : 'auto-unlock'),
 })
 const manual = createManualCapture({
   available: availableForCapture,
-  run: async (token, current) => {
+  run: async (token, current, task) => {
+    const valid = async () => current() && await invoke<boolean>('codex_valid', { token }) && current()
     autoUnlock.cancel()
     const frame = await invoke<ArrayBuffer>('capture_codex', { token })
     if (!current()) return ''
+    task.outcome = 'uncertain'
     const identity = scanProfile(frame)
     if (identity) {
-      if (!('pixels' in identity)) return recordIdentity(identity)
+      task.outcome = 'profile_failed'
+      if (!('pixels' in identity)) {
+        if (!await valid()) return ''
+        if ('starCode' in identity) task.outcome = 'profile'
+        return recordIdentity(identity)
+      }
       const { width, pixels, uid } = identity
       const previous = readProfile()
       if (!previous) return '发布资料读取失败，已保留原记录'
@@ -275,21 +299,35 @@ const manual = createManualCapture({
       } catch (error) {
         failure = typeof error === 'string' ? error : '昵称识别失败，请在设置页填写'
       }
-      return current() ? recordIdentity({ uid, nick, failure }, previous.uid) : ''
+      if (!await valid()) return ''
+      if (!failure) task.outcome = 'profile'
+      return recordIdentity({ uid, nick, failure }, previous.uid)
     }
     const scan = await scanFrame(frame, false)
     if (!current()) return ''
-    if ('tab' in scan) return publishListing(scan, readProfile(), (profile, ids, names) =>
+    if ('tab' in scan) return publishOnce(task, scan, readProfile(), (profile, ids, names) =>
       invoke('publish_shop', { token, profile, ids, names }))
+    task.outcome = 'read_failed'
     const readable = await journalReady
     if (!current()) return ''
     if (!readable) throw Error(warning.value || '手账读取失败')
     const result = mergeScan(scan, marks.value)
-    if (result.changed && !await restore(result.marks, true, current, 'manual-capture', result.removed)) throw Error(warning.value || '手账保存失败')
+    const page = JSON.stringify(scan)
+    if (result.changed) {
+      task.outcome = 'save_failed'
+      if (!await restore(result.marks, true, valid, 'manual-capture', result.removed)) throw Error(warning.value || '手账保存失败')
+      task.saved = { entries: result.entries, removed: result.removed }
+    } else if (task.session.lastScan === page) {
+      task.outcome = 'duplicate'
+      return ''
+    }
+    task.session.lastScan = page
+    const outcome = result.entries.length ? (result.skipped ? 'mixed' : 'saved') : (result.removed.length ? 'cleared' : 'unchanged')
+    task.outcome = (scan.proficiency ? 'proficiency_' : '') + outcome
     return result.message
   },
   report: text => { lastCapture.value = text },
-  finish: (token, message) => invoke('codex_notice', { token, message }),
+  finish: (token, message, outcome, saved) => invoke('codex_notice', { token, message, outcome, saved }),
   fallback: text => { void notify(text) },
 })
 function cancelCaptures() {
@@ -298,6 +336,7 @@ function cancelCaptures() {
   stopCapture()
 }
 watch(() => update.installing, installing => { if (installing) cancelCaptures() }, { flush: 'sync' })
+watch(resetting, active => { if (active) cancelCaptures() }, { flush: 'sync' })
 async function beforeExit() {
   exiting = true
   cancelCaptures()
@@ -340,7 +379,8 @@ onMounted(() => {
   }
   subscribe('toolbox-focus', reveal)
   subscribe('toolbox-before-exit', beforeExit)
-  subscribe<number>('codex-capture', manual.receive)
+  subscribe<[number, number]>('codex-capture', ([token, runId]) => manual.receive(token, runId))
+  subscribe<number>('codex-cancel', manual.cancel)
   const resultListener = subscribe<string>('auto-unlock-result', text => {
     if (availableForCapture() && !manual.busy()) lastCapture.value = text
   })
@@ -400,17 +440,18 @@ onUnmounted(() => {
       <nav aria-label="主菜单">
         <button v-for="(label, id) in tabs" :key="id" :aria-pressed="tab === id" @click="navigate(id); focusSearch()">{{ label }}<span v-if="id === 'settings' && available" aria-label="有新版本" style="color:var(--blue-ink)"> •</span></button>
       </nav>
-      <Tools v-show="tab === 'tools'" :visible="windowVisible && tab === 'tools'" @notify="notify" />
+      <Tools ref="tools" v-show="tab === 'tools'" :visible="windowVisible && tab === 'tools'" :resetting="resetting" @notify="notify" />
       <Daily v-if="tab === 'daily'" ref="daily" />
       <Settings v-if="settingsLoaded" :visible="windowVisible && tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
-        :gdi="gdi" :gdi-busy="gdiBusy" @gdi="syncGdi(!gdi.enabled)"
+        :preview-reset="previewReset" :gdi="gdi" :gdi-busy="gdiBusy" @gdi="syncGdi(!gdi.enabled)"
         :island-enabled="islandEnabled" :island-busy="islandBusy" @island="syncIsland(!islandEnabled)"
         :native="native" :pinned="pinned" :busy="busy" @pin="pin" :status="status" :refreshing="refreshing" @theme="switchTheme" @save-opacity="saveOpacity" @refresh="refresh" />
       <template v-if="tab !== 'settings' && tab !== 'daily' && tab !== 'tools'">
-        <div v-if="tab === 'atlas'" class="subnav atlas" role="group" aria-label="图鉴分类">
+        <div v-if="tab === 'atlas'" class="subnav atlas" role="group" :aria-label="tabs.atlas + '分类'">
           <button v-for="(label, id) in books" :key="id" :aria-pressed="book === id" @click="navigate('atlas', id); focusSearch()">{{ label }}</button>
         </div>
         <Islands v-if="islandView" :explore="tab === 'explore'" />
+        <HybridRoutes v-else-if="hybridView" />
         <template v-else>
         <div v-if="tab === 'market'" class="subnav" role="group" aria-label="市场分类">
           <button v-for="(label, id) in channels" :key="id" :aria-pressed="channel === id" @click="channel = id; focusSearch()">{{ label }}</button>
@@ -480,15 +521,8 @@ onUnmounted(() => {
       </template>
     </div>
     <div v-if="message" role="status" class="toast">
-      <template v-if="message === lastCapture">
-        <span v-for="(line, index) in message.split('\n')" :key="index" class="capture-line">{{ line }}</span>
-      </template>
+      <CaptureResult v-if="message === lastCapture" :text="message" toast />
       <template v-else>{{ message }}</template>
     </div>
   </main>
 </template>
-
-<style scoped>
-.capture-line { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
-.capture-line:first-child { font-weight: 700; margin-bottom: 3px; }
-</style>

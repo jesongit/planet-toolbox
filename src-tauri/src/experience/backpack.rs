@@ -101,7 +101,9 @@ impl Click {
 enum Menu {
     Closed,
     Detail,
-    Other,
+    DropUnclear,
+    QuantityUnclear,
+    Conflict,
     Drop,
     Quantity,
 }
@@ -167,13 +169,13 @@ impl Sequence {
 
     fn timeout(&self) -> &'static str {
         match (self.last, self.menu) {
-            (None, Some(Menu::Drop | Menu::Quantity | Menu::Other | Menu::Detail)) => DETAIL,
-            (None, _) => GRID,
+            (None, None | Some(Menu::Closed)) => GRID,
+            (None, _) => DETAIL,
             (Some(Click::Item(_)), _) if self.retry_at.is_some() => NO_DIALOG,
             (Some(Click::Item(_)), _) => MISSING,
-            (_, Some(Menu::Other | Menu::Closed | Menu::Detail) | None) => UNCLEAR,
-            (Some(Click::Drop), _) => FIRST,
-            (Some(Click::Quantity), _) => SECOND,
+            (Some(Click::Drop), Some(Menu::Drop | Menu::Quantity)) => FIRST,
+            (Some(Click::Quantity), Some(Menu::Drop | Menu::Quantity)) => SECOND,
+            _ => UNCLEAR,
         }
     }
 
@@ -313,7 +315,9 @@ fn drive(
                     Some(Menu::Drop) => "drop_1",
                     Some(Menu::Quantity) => "drop_2",
                     Some(Menu::Detail) => "detail",
-                    Some(Menu::Other) => "unclear",
+                    Some(Menu::DropUnclear) => "drop_1_label_unclear",
+                    Some(Menu::QuantityUnclear) => "drop_2_label_unclear",
+                    Some(Menu::Conflict) => "drop_label_conflict",
                     _ => "closed",
                 };
                 trace.log(slot, stage, "menu", state);

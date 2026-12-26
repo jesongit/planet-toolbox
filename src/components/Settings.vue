@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CaptureResult from './CaptureResult.vue'
 import { onUnmounted, ref } from 'vue'
 import { editProfileField, readLocalProfile, saveProfile, profileError, type LocalProfile, type Profile } from '../shop-publish'
 const personal = ref(readLocalProfile())
@@ -35,6 +36,8 @@ function persist(value: LocalProfile) {
   }
 }
 import BackupPanel from '../BackupPanel.vue'
+import type { ResetRequest } from '../journal-actions'
+const backupPanel = ref<InstanceType<typeof BackupPanel>>()
 import DiagnosticsSettings from './DiagnosticsSettings.vue'
 import { update, updateBusy, checkUpdate, downloadNodes, downloadUpdate, installUpdate, mib, toggleAutomatic } from '../updates'
 import DownloadProgress from './DownloadProgress.vue'
@@ -45,7 +48,7 @@ import type { Marks, SyncRestore } from '../backup'
 import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
 
-defineProps<{ visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: SyncRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
+defineProps<{ previewReset: () => ResetRequest; visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: SyncRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
 const showVersion = ref(false)
 const prefs = defineModel<Preferences>({ required: true })
 const opacity = defineModel<number>('opacity', { required: true })
@@ -81,7 +84,7 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
     <h2>手账备份</h2>
     <div class="group">
       <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
-      <BackupPanel v-if="personal" :marks="marks" :restore="restore" :personal="personal" :visible="visible" :warning="warning" :blocked="uidDraft !== personal.uid" />
+      <BackupPanel ref="backupPanel" v-if="personal" :marks="marks" :restore="restore" :personal="personal" :visible="visible" :warning="warning" :blocked="uidDraft !== personal.uid" />
     </div>
     <h2>界面显示</h2>
     <div class="group">
@@ -152,7 +155,7 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
         <small v-if="update.checked">上次检查 {{ update.checked }}</small>
       </div>
       <h2>本机存储</h2>
-      <StorageSettings :visible="visible" :installing="update.installing" />
+      <StorageSettings :visible="visible" :installing="update.installing" :blocked="!!backupPanel?.busy" :preview-reset="previewReset" />
       <h2>诊断</h2>
       <DiagnosticsSettings :native="native" :visible="visible" />
     </template>
@@ -164,8 +167,8 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
       <div v-if="native && !screenshotReady" class="warning" role="alert">{{ screenshotWarning }}</div>
       <div v-if="native && !hotkey" class="warning" role="alert">Alt+Q 不可用，可从托盘打开，检查占用后重启</div>
       <div v-if="native && !cookingReady" class="warning" role="alert">{{ cookingWarning }}</div>
-      <div v-if="native && !captureReady" class="warning" role="alert">Alt+W 已被占用，请调整后重启工具箱。</div>
-      <details v-if="lastCapture" class="last-capture"><summary>上次截图结果</summary><p class="capture-result" tabindex="0" aria-label="完整截图结果，可左右滚动">{{ lastCapture }}</p></details>
+      <div v-if="native && !captureReady" class="warning" role="alert">Alt+W 被占用，单次和持续录入均不可用</div>
+      <details v-if="lastCapture" class="last-capture"><summary>上次截图结果</summary><p class="capture-result" tabindex="0" aria-label="完整截图结果，可左右滚动"><CaptureResult :text="lastCapture" /></p></details>
     </div>
     <h2>快捷键 · 工具箱在前台</h2>
     <div class="group">

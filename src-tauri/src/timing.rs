@@ -85,7 +85,10 @@ pub(crate) mod capture {
     pub(crate) const WGC_EVENT_WAIT: Duration = Duration::from_millis(12);
     pub(crate) const WGC_POLL: Duration = Duration::from_millis(2);
     pub(crate) const WGC_RETRY: Duration = Duration::from_secs(30);
-    pub(crate) const MANUAL_DEBOUNCE: Duration = Duration::from_millis(800);
+    pub(crate) const DOUBLE_PRESS: Duration = Duration::from_millis(450);
+    pub(crate) const CONTINUOUS_INTERVAL: Duration = Duration::from_millis(800);
+    pub(crate) const CONTINUOUS_POLL: Duration = Duration::from_millis(100);
+    pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
     pub(crate) const INTERVAL: Duration = Duration::from_millis(200);
     pub(crate) const TTL: Duration = Duration::from_secs(3);
     pub(crate) const SHARE_WAIT: Duration = Duration::from_millis(150);

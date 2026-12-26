@@ -105,7 +105,7 @@ article.clickable { cursor: pointer; }
 .subnav { display: flex; padding: 3px; gap: 2px; margin: 0 0 7px; background: color-mix(in srgb, var(--paper-warm) 80%, transparent); border-radius: 12px; }
 .subnav.atlas { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
 @container (min-width: 560px) {
-  .subnav.atlas { grid-template-columns: repeat(11, minmax(0, 1fr)); }
+  .subnav.atlas { grid-template-columns: repeat(12, minmax(0, 1fr)); }
 }
 .subnav button { flex: 1; font-size: 13px; padding: 0; min-height: 28px; border-radius: 9px; color: var(--ink-2); }
 .subnav button[aria-pressed=true] { color: var(--blue-ink); background: var(--paper-card); box-shadow: 0 1px 3px #48250018; }

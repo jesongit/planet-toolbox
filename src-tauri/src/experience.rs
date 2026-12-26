@@ -55,10 +55,12 @@ const UNAVAILABLE: u64 = 256;
 const BACKPACK: u64 = SKIP << 1;
 const REEL_ACTIVE: u64 = BACKPACK << 1;
 const GATHER: u64 = REEL_ACTIVE << 1;
-const EPOCH: u64 = GATHER << 1;
+const CONTINUOUS: u64 = GATHER << 1;
+const EPOCH: u64 = CONTINUOUS << 1;
 use crate::timing::assist::{ABSENCE, CONFIRM_WAIT, FEED_HOLD_MS, IDLE_INTERVAL, MAX_AGE};
 const _: () = assert!(
-    (ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | BACKPACK | REEL_ACTIVE) == EPOCH - 1
+    (ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | BACKPACK | REEL_ACTIVE | CONTINUOUS)
+        == EPOCH - 1
 );
 const EMPTY: &str = "食物不足，补充后将自动喂食";
 const RELEASE_ERROR: &str = "鼠标释放失败，体验优化已停用，请手动点击并松开左键";
@@ -149,8 +151,21 @@ impl Control {
         (token & (SKIP | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE) == SKIP | COOKING)
             .then_some(token)
     }
+    pub(crate) fn begin_capture(&self) -> bool {
+        // Serialize with short presses too. A declined handoff must leave the owner intact.
+        if self.reserved.swap(true, SeqCst) {
+            return false;
+        }
+        let blocked = COOKING | BACKPACK | BUSY | REEL_ACTIVE | CONTINUOUS | CLOSED | FAULT;
+        let prior = self.update_unless(blocked, |v| v | CONTINUOUS);
+        self.reserved.store(false, SeqCst);
+        prior & blocked == 0
+    }
+    pub(crate) fn end_capture(&self) {
+        self.update(|v| v & !CONTINUOUS);
+    }
     fn pause(&self) -> bool {
-        if self.gate.load(SeqCst) & BACKPACK != 0 {
+        if self.gate.load(SeqCst) & (BACKPACK | CONTINUOUS) != 0 {
             return false;
         }
         // Do not arm cooking over another owner. Only a reel may keep its
@@ -159,7 +174,7 @@ impl Control {
             self.update_unless(REEL_ACTIVE, |v| v);
             return false;
         }
-        let blocked = BUSY | CLOSED | COOKING | BACKPACK;
+        let blocked = BUSY | CLOSED | COOKING | BACKPACK | CONTINUOUS;
         let prior = self.update(|v| if v & blocked == 0 { v | COOKING } else { v });
         self.reserved.store(false, SeqCst);
         prior & blocked == 0
@@ -197,6 +212,8 @@ impl Control {
             "体验优化不可用"
         } else if token & ENABLED == 0 {
             ""
+        } else if token & CONTINUOUS != 0 {
+            "持续录入期间暂停"
         } else if token & COOKING != 0 {
             if token & SKIP != 0 {
                 "自动烹饪中，仅自动跳过生效"
@@ -237,7 +254,7 @@ impl Control {
         self.reserve_with(token, if interrupt_scan { BUSY } else { 0 })
     }
     fn reserve_with(&self, token: u64, flags: u64) -> Option<Reservation<'_>> {
-        if token & (CLOSED | COOKING | BUSY) != 0
+        if token & (CLOSED | COOKING | CONTINUOUS | BUSY) != 0
             || token & (ACTIONS | BACKPACK) == 0
             || self.reserved.swap(true, SeqCst)
         {
@@ -1352,7 +1369,7 @@ fn run(state: &Control, app: &AppHandle) {
             edges.feeding.empty = false;
             edges.feeding.failed = false;
         }
-        if token & ACTIONS == 0 || token & COOKING != 0 {
+        if token & ACTIONS == 0 || token & (COOKING | CONTINUOUS) != 0 {
             thread::park();
             continue;
         }

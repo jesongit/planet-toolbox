@@ -24,6 +24,11 @@ unsafe extern "system" fn changed(
     _: u32,
     _: u32,
 ) {
+    if let Some(app) = APP.get() {
+        if unsafe { GetForegroundWindow() } == hwnd {
+            crate::codex::focus_changed(app, hwnd as usize);
+        }
+    }
     if !PANEL_VISIBLE.load(Ordering::Relaxed)
         || hwnd.is_null()
         || unsafe { GetForegroundWindow() } != hwnd

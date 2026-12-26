@@ -26,6 +26,7 @@ pub fn register(app: &AppHandle) {
         .global_shortcut()
         .on_shortcut(shortcut, |app, _, event| {
             if event.state() != ShortcutState::Pressed
+                || crate::codex::blocks(app, "alt_s")
                 || !win::game_foreground()
                 || SAVING.swap(true, Ordering::AcqRel)
             {
@@ -48,7 +49,7 @@ fn capture(app: AppHandle) {
         SAVING.store(false, Ordering::Release);
         return;
     };
-    if !win::game_foreground() {
+    if crate::codex::blocks(&app, "alt_s") || !win::game_foreground() {
         SAVING.store(false, Ordering::Release);
         return;
     }

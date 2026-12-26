@@ -8,10 +8,28 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 #[cfg(windows)]
 pub(crate) mod win;
 
+mod continuous;
+pub(crate) use continuous::{blocks, focus_changed, stop};
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub(crate) struct Recorded {
+    key: String,
+    pub name: String,
+    value: u8,
+    pub detail: String,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SavedScan {
+    entries: Vec<Recorded>,
+    removed: Vec<String>,
+}
+
 struct CaptureRequest {
     start: Instant,
     claimed: bool,
     publish_available: bool,
+    publishing: bool,
     #[cfg(windows)]
     anchor: win::NoticeAnchor,
 }
@@ -20,15 +38,15 @@ struct CaptureRequest {
 struct CaptureSlot {
     token: u32,
     request: Option<CaptureRequest>,
+    run: Option<continuous::Run>,
+    history: std::sync::Arc<[Recorded]>,
 }
 
 impl CaptureSlot {
     fn begin(&mut self, now: Instant) -> Option<u32> {
-        if self
-            .request
-            .as_ref()
-            .is_some_and(|r| now.saturating_duration_since(r.start) < Duration::from_secs(60))
-        {
+        if self.request.as_ref().is_some_and(|r| {
+            now.saturating_duration_since(r.start) < crate::timing::capture::REQUEST_TIMEOUT
+        }) {
             return None;
         }
         self.token = self.token.wrapping_add(1).max(1);
@@ -36,6 +54,7 @@ impl CaptureSlot {
             start: now,
             claimed: false,
             publish_available: false,
+            publishing: false,
             #[cfg(windows)]
             anchor: win::notice_anchor(),
         });
@@ -67,13 +86,13 @@ pub struct CaptureState {
     ready: bool,
     // Claim each global key press once. Recover if a listener reloads mid-request.
     request: Mutex<CaptureSlot>,
-    last_press: Mutex<Option<Instant>>,
 }
 
 impl CaptureState {
     pub(crate) fn claim_publish(&self, token: u32, names: &str) -> bool {
+        let game = continuous::foreground();
         let mut slot = self.request.lock().unwrap();
-        if slot.token != token {
+        if slot.token != token || slot.run.is_some_and(|run| game != Some(run.game)) {
             return false;
         }
         let Some(request) = slot.request.as_mut() else {
@@ -86,7 +105,11 @@ impl CaptureState {
         }
         #[cfg(windows)]
         {
+            request.publishing = true;
             let anchor = request.anchor;
+            if let Some(run) = slot.run {
+                run.log("publish", "shop");
+            }
             drop(slot);
             win::capture_progress(anchor, token, &format!("正在上架…\n{names}"));
         }
@@ -113,26 +136,26 @@ pub fn register(app: &AppHandle) {
             let Some(main) = app.get_webview_window("main") else {
                 return;
             };
-            if crate::foreground_action(&main, Code::KeyW) != crate::ShortcutAction::Capture {
-                return;
-            }
-            let state = app.state::<CaptureState>();
-            let mut last = state.last_press.lock().unwrap();
-            if last
-                .replace(Instant::now())
-                .is_some_and(|t| t.elapsed() < crate::timing::capture::MANUAL_DEBOUNCE)
-            {
-                return;
-            }
-            drop(last);
-            let Some(token) = state.request.lock().unwrap().begin(Instant::now()) else {
+            // Windows MOD_NOREPEAT suppresses a held W. Release events can arrive late.
+            let crate::ShortcutAction::Capture(hwnd, pid) =
+                crate::foreground_action(&main, Code::KeyW)
+            else {
+                crate::diagnostics::capture_event(
+                    0,
+                    0,
+                    Duration::ZERO,
+                    "rejected",
+                    "not_foreground_game",
+                );
                 return;
             };
-            crate::experience::unlock::manual_request(app);
-            if let Err(err) = main.emit_to("main", "codex-capture", token) {
-                state.request.lock().unwrap().finish(token);
-                eprintln!("无法发送图鉴截图事件: {err}");
-            }
+            let now = Instant::now();
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if continuous::foreground() == Some((hwnd, pid)) {
+                    continuous::press(&handle, (hwnd, pid), now);
+                }
+            });
         });
     if let Err(error) = &registration {
         eprintln!("无法注册 Alt+W: {error}");
@@ -140,7 +163,6 @@ pub fn register(app: &AppHandle) {
     app.manage(CaptureState {
         ready: registration.is_ok(),
         request: Mutex::default(),
-        last_press: Mutex::default(),
     });
 }
 
@@ -158,6 +180,18 @@ pub fn codex_hotkey_ready(state: State<'_, CaptureState>) -> bool {
 }
 
 #[tauri::command]
+pub fn codex_valid(window: WebviewWindow, token: u32, state: State<'_, CaptureState>) -> bool {
+    let game = continuous::foreground();
+    let slot = state.request.lock().unwrap();
+    window.label() == "main"
+        && slot.token == token
+        && slot.run.is_some_and(|r| Some(r.game) == game)
+        && slot.request.as_ref().is_some_and(|r| {
+            r.claimed && r.start.elapsed() < crate::timing::capture::REQUEST_TIMEOUT
+        })
+}
+
+#[tauri::command]
 pub fn capture_codex(
     window: WebviewWindow,
     token: u32,
@@ -169,7 +203,11 @@ pub fn capture_codex(
     #[cfg(windows)]
     let anchor;
     {
+        let game = continuous::foreground();
         let mut request = state.request.lock().unwrap();
+        if request.run.is_none_or(|run| game != Some(run.game)) {
+            return Err(win::FOREGROUND.into());
+        }
         let Some(r) = request.claim(token, Instant::now()) else {
             return Err("截图请求已处理或过期，请重试".into());
         };
@@ -180,15 +218,37 @@ pub fn capture_codex(
     }
     #[cfg(windows)]
     {
-        let bytes = win::capture(&window)?;
-        let mut slot = state.request.lock().unwrap();
-        if slot.token == token {
-            if let Some(request) = slot.request.as_mut() {
-                request.publish_available = true;
+        let bytes = win::capture_frame(&window).map_err(|error| {
+            let reason = match error {
+                win::FOREGROUND => "focus_lost",
+                win::OBSCURED => "obscured",
+                win::OFFSCREEN => "offscreen",
+                win::MOVED => "moved",
+                _ => "capture_failed",
+            };
+            let slot = state.request.lock().unwrap();
+            if let Some(run) = slot
+                .run
+                .filter(|r| slot.token == token && r.previous != Some("frame_failed"))
+            {
+                run.log("frame_failed", reason);
             }
-        }
+            drop(slot);
+            win::explain(error).into_owned()
+        })?;
+        let mut slot = state.request.lock().unwrap();
+        let Some(run) = slot.run.filter(|_| slot.token == token) else {
+            return Err("录入已停止".into());
+        };
+        let Some(request) = slot.request.as_mut() else {
+            return Err("录入已停止".into());
+        };
+        request.publish_available = true;
+        let single = !run.continuous;
         drop(slot);
-        win::capture_progress(anchor, token, "正在识别…");
+        if single {
+            win::capture_progress(anchor, token, "正在识别…");
+        }
         Ok(tauri::ipc::Response::new(bytes))
     }
     #[cfg(not(windows))]
@@ -200,22 +260,82 @@ pub fn codex_notice(
     window: WebviewWindow,
     token: u32,
     message: String,
+    outcome: String,
+    saved: Option<SavedScan>,
     state: State<'_, CaptureState>,
 ) -> bool {
     if window.label() != "main" {
         return false;
     }
-    let Some(request) = state.request.lock().unwrap().finish(token) else {
+    let mut slot = state.request.lock().unwrap();
+    let Some(request) = slot.finish(token) else {
         return false;
     };
-    #[cfg(windows)]
+    let Some(run) = slot.run.as_mut() else {
+        return false;
+    };
+    let code = outcome_code(&outcome);
+    let written = matches!(
+        code,
+        "saved" | "mixed" | "cleared" | "proficiency_saved" | "proficiency_mixed"
+    );
+    if !run.continuous
+        || run.previous != Some(code)
+        || written
+        || matches!(code, "published" | "publish_failed")
     {
-        win::dismiss_capture(token);
-        if !message.is_empty() {
-            win::island::Notice::Recognition.show(request.anchor, &message, 5500);
+        run.log(if run.continuous { "result" } else { "complete" }, code);
+    }
+    run.previous = Some(code);
+    let active = run.continuous;
+    let history = saved
+        .filter(|_| written)
+        .and_then(|delta| slot.remember(delta).then(|| slot.history.clone()));
+    drop(slot);
+    if active {
+        if let Some(entries) = history {
+            win::island::capture_history(entries);
         }
     }
+    if active && code == "cancelled" {
+        stop(window.app_handle(), "cancelled", "已停止");
+        return true;
+    }
+    if !message.is_empty() {
+        win::island::Notice::Recognition.show(request.anchor, &message, 5500);
+    } else {
+        win::dismiss_capture(token);
+    }
     true
+}
+
+// Do not forward arbitrary WebView text to diagnostics.
+pub(crate) fn outcome_code(value: &str) -> &'static str {
+    const CODES: &[&str] = &[
+        "cancelled",
+        "frame_failed",
+        "profile",
+        "profile_failed",
+        "uncertain",
+        "shop_skipped",
+        "duplicate",
+        "published",
+        "publish_failed",
+        "read_failed",
+        "save_failed",
+        "saved",
+        "unchanged",
+        "mixed",
+        "cleared",
+        "proficiency_mixed",
+        "proficiency_saved",
+        "proficiency_unchanged",
+    ];
+    CODES
+        .iter()
+        .copied()
+        .find(|&code| code == value)
+        .unwrap_or("unknown")
 }
 
 #[cfg(test)]
@@ -227,7 +347,6 @@ mod tests {
         let state = CaptureState {
             ready: true,
             request: Mutex::default(),
-            last_press: Mutex::default(),
         };
         let token = state.request.lock().unwrap().begin(Instant::now()).unwrap();
         assert!(!state.claim_publish(token, "神秘熊发箍"));

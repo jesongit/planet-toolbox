@@ -1,6 +1,8 @@
 //! One top-level window on the UI thread. Workers only publish successful reads.
 use super::*;
+use crate::codex::Recorded;
 use crate::{diagnostics::Feature, timing::island as pace};
+use std::sync::Arc;
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -67,6 +69,7 @@ pub(crate) enum Notice {
     Shop,
     Screenshot,
     Recognition,
+    Continuous,
     Unlock,
     Food,
 }
@@ -80,6 +83,7 @@ impl Notice {
             Self::Shop => "购买",
             Self::Screenshot => "游戏截图",
             Self::Recognition => "手动识别",
+            Self::Continuous => "持续录入",
             Self::Unlock => "自动录入",
             Self::Food => "体力补给",
         }
@@ -91,7 +95,7 @@ impl Notice {
         let (summary, detail) = body.trim().split_once('\n').unwrap_or((body.trim(), ""));
         let source = match self {
             Self::General => None,
-            Self::Recognition | Self::Screenshot => Some(0),
+            Self::Recognition | Self::Continuous | Self::Screenshot => Some(0),
             Self::Cooking => Some(1),
             Self::Shop => Some(2),
             Self::Unlock => Some(4),
@@ -126,6 +130,7 @@ struct Roster {
     total: usize,
     // Some(empty) shows the empty state. None leaves the island collapsed.
     rows: Option<Vec<Creature>>,
+    history: Option<Arc<[Recorded]>>,
     page: usize,
 }
 const PER_PAGE: usize = 6;
@@ -139,11 +144,31 @@ impl Roster {
         let page = (hover.unwrap_or(0) / pace::PAGE_MS % pages as u64) as usize;
         let first = page * PER_PAGE;
         let rows = hover.map(|_| entries[first..(first + PER_PAGE).min(total)].to_vec());
-        Self { total, rows, page }
+        Self {
+            total,
+            rows,
+            page,
+            history: None,
+        }
+    }
+    fn list_len(&self) -> usize {
+        self.history
+            .as_ref()
+            .map_or(self.total, |entries| entries.len())
+    }
+    fn expanded(&self) -> bool {
+        self.rows.is_some() || self.history.is_some()
+    }
+    fn recorded(&self) -> Option<&[Recorded]> {
+        let history = self.history.as_ref()?;
+        let first = self.page * PER_PAGE;
+        Some(&history[first..(first + PER_PAGE).min(history.len())])
     }
 }
 #[derive(Default, Clone)]
 struct State {
+    continuous: bool,
+    history: Arc<[Recorded]>,
     day: u64,
     entries: std::rc::Rc<[Creature]>,
     enabled: bool,
@@ -320,10 +345,28 @@ impl State {
     ) -> View {
         let due = self.deadline.is_some_and(|end| end <= now);
         let clickable = due
+            && !self.continuous
             && self.message.is_none()
             && !matches!(status.source, Some(1..=4))
             && !crate::visit::running();
-        let panel = if let Some(msg) = &self.message {
+        let panel = if self.continuous {
+            let mut panel = Notice::Continuous.panel(&format!(
+                "本轮 {} 项 · 悬停查看 · Alt+W 退出",
+                self.history.len()
+            ));
+            if let Some(msg) = &self.message {
+                panel.detail = msg.body.clone();
+            } else if !self.history.is_empty() {
+                let recent = self
+                    .history
+                    .iter()
+                    .take(3)
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>();
+                panel.detail = format!("最近　{}", recent.join("、"));
+            }
+            panel
+        } else if let Some(msg) = &self.message {
             msg.kind.panel(&msg.body)
         } else if clickable {
             status::Status {
@@ -351,7 +394,7 @@ impl State {
 fn change(update: impl FnOnce(&mut State)) -> Result<(), String> {
     let mut next = STATE.with_borrow(Clone::clone);
     update(&mut next);
-    if next.enabled || next.deadline.is_some() || next.message.is_some() {
+    if next.continuous || next.enabled || next.deadline.is_some() || next.message.is_some() {
         unsafe {
             ensure()?;
         }
@@ -398,6 +441,30 @@ pub(crate) fn island_creatures(
 pub fn fertilizer_set(deadline: Option<u64>) -> Result<(), String> {
     change(|s| s.deadline = deadline)
 }
+pub(crate) fn capture_history(entries: Arc<[Recorded]>) {
+    HOVER.set(None);
+    let _ = change(|s| {
+        if s.continuous {
+            s.history = entries;
+        }
+    });
+}
+pub(crate) fn continuous(active: bool) -> bool {
+    HOVER.set(None);
+    change(|s| {
+        s.continuous = active;
+        s.history = Arc::default();
+        if !active
+            || !matches!(
+                s.message.as_ref().map(|m| m.kind),
+                Some(Notice::Recognition)
+            )
+        {
+            s.message = None;
+        }
+    })
+    .is_ok()
+}
 pub(super) fn show(
     kind: Notice,
     anchor: NoticeAnchor,
@@ -410,6 +477,9 @@ pub(super) fn show(
         return false;
     }
     change(|s| {
+        if s.continuous && !matches!(kind, Notice::Recognition | Notice::Continuous) {
+            return;
+        }
         s.message = Some(Message {
             kind,
             body,
@@ -453,7 +523,7 @@ pub(super) struct Hidden;
 pub(super) unsafe fn hide_for_capture() -> Hidden {
     HIDDEN.set(true);
     let hwnd = WINDOW.get();
-    if !hwnd.is_null() {
+    if !hwnd.is_null() && !(EXCLUDED.get() && STATE.with_borrow(|s| s.continuous)) {
         ShowWindow(hwnd, SW_HIDE);
     }
     Hidden
@@ -645,7 +715,7 @@ unsafe fn animate(hwnd: HWND, finish: bool) {
 }
 unsafe fn transition(hwnd: HWND, view: &View, size: (i32, i32), reset: bool) {
     let now = Instant::now();
-    let expanded = !view.panel.name.is_empty() || view.roster.rows.is_some();
+    let expanded = !view.panel.name.is_empty() || view.roster.expanded();
     let target = Frame::new(size, expanded);
     let base = Frame::new(paint::compact(view.dpi, size.0), false);
     let active = MOTION.with_borrow_mut(|slot| {
@@ -715,7 +785,7 @@ unsafe fn refresh() {
     });
     let now = now_ms();
     let due = s.deadline.is_some_and(|t| t <= now);
-    if !s.enabled && !due && s.message.is_none() {
+    if !s.continuous && !s.enabled && !due && s.message.is_none() {
         if s.deadline.is_none() {
             close()
         } else {
@@ -724,7 +794,7 @@ unsafe fn refresh() {
         return;
     }
     // Never leave an unexcludable persistent overlay over a game capture.
-    if !EXCLUDED.get() && !due && s.message.is_none() && game_foreground() {
+    if !s.continuous && !EXCLUDED.get() && !due && s.message.is_none() && game_foreground() {
         hide_unbound(hwnd);
         return;
     }
@@ -759,18 +829,30 @@ unsafe fn refresh() {
         dpi,
         [r.left, r.top, r.right, r.bottom],
     );
-    if let Some((width, x, bottom)) = hovering(hwnd).filter(|_| s.enabled) {
+    if let Some((width, x, bottom)) = hovering(hwnd).filter(|_| s.enabled || s.continuous) {
         let tick = ticks();
         let (start, offset) = HOVER.get().unwrap_or((tick, 0));
         let stable = MOTION.with_borrow(|slot| {
             slot.as_ref()
-                .is_some_and(|m| m.current == m.to && m.roster.rows.is_some())
+                .is_some_and(|m| m.current == m.to && m.roster.expanded())
         });
-        let selected = paint::page_at(view.roster.total, dpi, width, x, bottom).filter(|_| stable);
+        let total = if s.continuous {
+            s.history.len()
+        } else {
+            view.roster.total
+        };
+        let selected = paint::page_at(total, dpi, width, x, bottom).filter(|_| stable);
         let (start, offset) =
             selected.map_or((start, offset), |page| (tick, page as u64 * pace::PAGE_MS));
         HOVER.set(Some((start, offset)));
-        view.roster = Roster::new(s.today(now), Some(tick.saturating_sub(start) + offset));
+        let elapsed = tick.saturating_sub(start) + offset;
+        if s.continuous {
+            view.roster.history = Some(s.history.clone());
+            view.roster.page =
+                (elapsed / pace::PAGE_MS % total.div_ceil(PER_PAGE).max(1) as u64) as usize;
+        } else {
+            view.roster = Roster::new(s.today(now), Some(elapsed));
+        }
     } else {
         HOVER.set(None);
     }
@@ -1122,6 +1204,44 @@ mod tests {
             change(|s| s.enabled = false).unwrap();
             assert_eq!(IsWindow(hwnd), 0);
         }
+    }
+    #[test]
+    fn continuous_status_outlives_results_even_with_idle_island_off() {
+        TEST_SCREEN.set(Some(unsafe {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        }));
+        assert!(continuous(true));
+        let panel = || VIEW.with_borrow(|v| v.as_ref().unwrap().panel.clone());
+        assert_eq!(panel().name, "持续录入");
+        assert!(panel().summary.contains("Alt+W 退出"));
+        let text = "已上架 2 种商品\n商品甲、商品乙";
+        Notice::Recognition.notify(text, 5500);
+        Notice::Food.notify("过期的自动操作回执", 1000);
+        assert_eq!(panel().detail, text);
+        dismiss();
+        assert_eq!(panel().name, "持续录入");
+        assert!(panel().detail.is_empty());
+        let item = |i| Recorded {
+            key: format!("creatures:{i}"),
+            value: 2,
+            name: format!("生物{i}"),
+            detail: "生物 · 2星".into(),
+        };
+        capture_history((0..8).map(item).collect());
+        assert_eq!(panel().summary, "本轮 8 项 · 悬停查看 · Alt+W 退出");
+        assert_eq!(panel().detail, "最近　生物0、生物1、生物2");
+        let list = Roster {
+            total: 1,
+            history: Some(STATE.with_borrow(|s| s.history.clone())),
+            page: 1,
+            ..Default::default()
+        };
+        assert_eq!(list.total, 1);
+        assert_eq!(list.list_len(), 8);
+        assert_eq!(list.recorded().unwrap(), &[item(6), item(7)]);
+        assert!(continuous(false));
+        assert!(STATE.with_borrow(|s| s.history.is_empty()));
+        assert!(WINDOW.get().is_null());
     }
     #[test]
     fn closed_idle_setting_still_allows_receipts_and_rescheduling() {

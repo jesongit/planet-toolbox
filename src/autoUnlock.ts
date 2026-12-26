@@ -100,15 +100,13 @@ export function createAutoUnlock(io: UnlockIO, now = () => performance.now()) {
         message = `手账已变化，未自动修改\n${name}，保留手动操作`
         return
       }
+      const result = mergeScan(scan, latest)
       if (level >= value) {
         evidence.initial = level
         outcome = 'existing'
-        const quality = level === 4 ? '焕彩' : `${level}星`
-        const label = scan.kind === 'creatures' ? `${name}，保留${quality}` : name
-        message = `手账已有记录，未修改\n${label}`
+        message = result.message
         return
       }
-      const result = mergeScan(scan, latest)
       let invalid = false
       const canCommit = async () => {
         invalid = true
