@@ -43,7 +43,7 @@ macro_rules! labels {
         impl $name { const LABELS:&'static [&'static str]=&[$($label),+]; }
     }
 }
-labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",Visit=>"visit",Gather=>"gather",FeedConfirmed=>"feed_confirmed",NvidiaOverlay=>"nvidia_overlay");
+labels!(Feature,Reel=>"reel",Catch=>"catch",Vault=>"vault",Feed=>"feed",Unlock=>"unlock",Dialogue=>"dialogue",Cooking=>"cooking",Experience=>"experience",Capture=>"capture",CookStart=>"cook_start",CookSkip=>"cook_skip",CookQuality=>"cook_quality",CookReward=>"cook_reward",FoodNotice=>"food_notice",Shell=>"shell",Copy=>"copy",Scale=>"scale",UnlockShared=>"unlock_shared",UnlockFallback=>"unlock_fallback",Skip=>"skip",Wgc=>"wgc",Gdi=>"gdi",WgcManual=>"wgc_manual",GdiManual=>"gdi_manual",WgcUnlock=>"wgc_unlock",GdiUnlock=>"gdi_unlock",WgcReel=>"wgc_reel",GdiReel=>"gdi_reel",WgcCooking=>"wgc_cooking",GdiCooking=>"gdi_cooking",WgcShop=>"wgc_shop",GdiShop=>"gdi_shop",Visit=>"visit",Gather=>"gather",FeedConfirmed=>"feed_confirmed",NvidiaOverlay=>"nvidia_overlay",ToolboxSite=>"toolbox_site",XingjianSite=>"xingjian_site",QqGroup=>"qq_group");
 const _: () = assert!(Feature::LABELS.len() <= u64::BITS as usize);
 labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"blocked",Input=>"input",Cancelled=>"cancelled",Failed=>"failed",NoFood=>"no_food",Busy=>"busy",Timeout=>"timeout",Pointer=>"pointer",Cooldown=>"cooldown",Confirm=>"confirm",Black=>"black",Empty=>"empty",Partial=>"partial",Suppressed=>"suppressed",Init=>"init",Readback=>"readback",RetryLater=>"retry_later",Forced=>"forced",Ingredients=>"ingredients_changed",RewardMissing=>"reward_missing",ClickFailed=>"click_failed",PointCovered=>"point_covered",WindowMoved=>"window_moved",Offscreen=>"offscreen",Obscured=>"obscured",CaptureFailed=>"capture_failed",Incomplete=>"incomplete_frame",NoBanner=>"no_banner",BannerText=>"banner_text",SummaryButton=>"summary_button_uncertain",SummaryConfirm=>"summary_confirm",SummarySuppressed=>"summary_suppressed",ZHeld=>"z_held",FeedWait=>"feed_wait",Consuming=>"consuming",OverlayStyle=>"overlay_style",OverlayBounds=>"overlay_bounds",OverlayAffinity=>"overlay_affinity");
 
@@ -476,6 +476,9 @@ pub(crate) fn blocked(f: Feature, r: Reason) {
 pub(crate) fn nvidia_overlay(decision: Result<(), Reason>) {
     metrics().record_nvidia_overlay(decision);
 }
+pub(crate) fn website(feature: Feature, accepted: bool) {
+    metrics().record_website(feature, accepted);
+}
 pub(crate) fn timing(f: Feature, d: Duration) {
     count(f, |c| {
         c.elapsed
@@ -497,6 +500,20 @@ pub(crate) fn enabled(f: Feature, on: bool) {
     }
 }
 impl Metrics {
+    fn record_website(&self, feature: Feature, accepted: bool) {
+        if self.active.load(Acquire) {
+            let counts = &self.counts[feature as usize];
+            counts.hit.fetch_add(1, Relaxed);
+            // Shell acceptance cannot tell us whether the page loaded or a user joined.
+            let result = if accepted {
+                &counts.sent
+            } else {
+                &counts.blocked[Reason::Failed as usize]
+            };
+            result.fetch_add(1, Relaxed);
+        }
+    }
+
     fn record_nvidia_overlay(&self, decision: Result<(), Reason>) {
         if self.active.load(Acquire) {
             let counts = &self.counts[Feature::NvidiaOverlay as usize];

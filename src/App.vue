@@ -15,6 +15,7 @@ import { flushRecords } from './records'
 import { useBrowse, pages as tabs, channels, books, labelOf } from './components/useBrowse'
 import Tools from './components/Tools.vue'
 import Daily from './components/Daily.vue'
+import HeaderLinks from './components/HeaderLinks.vue'
 import StartupNotice from './components/StartupNotice.vue'
 import UpdateNotice from './components/UpdateNotice.vue'
 import { available, preserveBackups, update, useUpdates, waitForSettings } from './updates'
@@ -140,11 +141,6 @@ function mark(item: Item, value: number, fromIcon = false) {
   if (!fromIcon) focusSearch()
 }
 
-async function openWebsite() {
-  if (!native) return window.open('https://xbgd.pid.im', '_blank', 'noopener,noreferrer')
-  try { await invoke('open_website') }
-  catch { notify('无法打开浏览器，请访问 https://xbgd.pid.im') }
-}
 type GdiPolicy = { enabled: boolean; forced: boolean; readable: boolean }
 const gdi = ref<GdiPolicy>({ enabled: false, forced: false, readable: false })
 const gdiBusy = ref(false)
@@ -390,9 +386,7 @@ onUnmounted(() => {
   <main :style="{ '--opacity': opacity + '%' }" @compositionstart="composing = true" @compositionend="composing = false">
     <header data-tauri-drag-region>
       <h1 data-tauri-drag-region title="拖动窗口"><img class="brand" src="/brand/brand-wordmark-v3-280.webp" alt="星布谷星笺" /><span>工具箱</span></h1>
-      <button class="soft website" title="在浏览器中打开星笺官网" @click="openWebsite">官网
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2h5v5M14 2 7 9M6 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3" /></svg>
-      </button>
+      <HeaderLinks :native="native" @notify="notify" />
       <button v-if="native" class="soft hide" title="收起到托盘 · Esc" aria-label="收起" @click="hide">−</button>
     </header>
     <StartupNotice :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" />

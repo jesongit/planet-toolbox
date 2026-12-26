@@ -53,6 +53,37 @@ fn reel_timings_are_opt_in_bounded_and_keep_the_stop_reason() {
     assert_eq!(m.drain(), json!({}));
 }
 #[test]
+fn website_logs_only_count_system_acceptance_by_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut s = service(temp.path());
+    s.metrics.record_website(Feature::QqGroup, true);
+    assert_eq!(s.metrics.drain(), json!({}));
+    assert!(s.set(true).enabled);
+    for feature in [
+        Feature::ToolboxSite,
+        Feature::XingjianSite,
+        Feature::QqGroup,
+    ] {
+        s.metrics.record_website(feature, true);
+        s.metrics.record_website(feature, false);
+    }
+    assert!(!s.set(false).enabled);
+    let records = read(&temp.path().join("logs/toolbox-0.jsonl"));
+    let actions = &records.last().unwrap()["actions"];
+    for key in ["toolbox_site", "xingjian_site", "qq_group"] {
+        assert_eq!(
+            actions[key],
+            json!({
+                "hit": 2, "sent": 1, "blocked": {"failed": 1}, "samples": 0, "mean_us": null
+            })
+        );
+    }
+    assert!(!actions.to_string().contains("https://"));
+    s.metrics.record_website(Feature::ToolboxSite, false);
+    assert_eq!(s.metrics.drain(), json!({}));
+}
+
+#[test]
 fn nvidia_checks_are_opt_in_and_aggregate_without_window_details() {
     let temp = tempfile::tempdir().unwrap();
     let mut s = service(temp.path());

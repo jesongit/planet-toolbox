@@ -4,6 +4,8 @@
 
 **[下载最新版 toolbox.exe](https://github.com/jesongit/planet-toolbox/releases/latest/download/toolbox.exe)**
 
+主窗口右上角从左到右依次是 [工具箱官网](https://xjtools.pid.im/)、[星布谷星笺](https://xbgd.pid.im/) 和 [加入 QQ 群](https://qm.qq.com/q/daa2LltuqQ)。点击企鹅图标打开邀请页，按 QQ 提示确认入群。最右侧的减号仍可收起工具箱。
+
 无需安装。将程序放在当前用户可写的文件夹，双击运行。需要 Microsoft Edge WebView2 运行时。程序默认请求管理员权限，请核对来源后再确认 Windows 的 UAC 提示。使用其他管理员账户启动时，读取的是该账户的数据。
 
 ## 快捷键

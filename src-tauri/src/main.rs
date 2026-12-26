@@ -73,28 +73,48 @@ fn foreground_action(window: &WebviewWindow, key: Code) -> ShortcutAction {
     route_shortcut(key, foreground as usize, main.0 as usize, game)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Website {
+    Toolbox,
+    Xingjian,
+    QqGroup,
+}
+
+impl Website {
+    fn open(self, launch: impl FnOnce(&str) -> isize) -> Result<(), &'static str> {
+        use diagnostics::Feature;
+        // The webview selects a destination, never a URL or shell arguments.
+        let (url, feature) = match self {
+            Self::Toolbox => ("https://xjtools.pid.im/", Feature::ToolboxSite),
+            Self::Xingjian => ("https://xbgd.pid.im/", Feature::XingjianSite),
+            Self::QqGroup => ("https://qm.qq.com/q/daa2LltuqQ", Feature::QqGroup),
+        };
+        let accepted = launch(url) > 32;
+        diagnostics::website(feature, accepted);
+        accepted.then_some(()).ok_or("无法打开默认浏览器")
+    }
+}
+
 #[tauri::command]
-fn open_website() -> Result<(), &'static str> {
+fn open_website(site: Website) -> Result<(), &'static str> {
     use std::ptr::{null, null_mut};
     use windows_sys::core::w;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
-    // 固定 HTTPS 地址，由系统默认浏览器打开，不接收前端传入的路径或参数。
-    let result = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            w!("open"),
-            w!("https://xbgd.pid.im"),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if result as isize > 32 {
-        Ok(())
-    } else {
-        Err("无法打开默认浏览器")
-    }
+    site.open(|url| {
+        let target: Vec<_> = url.encode_utf16().chain([0]).collect();
+        unsafe {
+            ShellExecuteW(
+                null_mut(),
+                w!("open"),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            ) as isize
+        }
+    })
 }
 
 struct HotkeyReady(bool);
@@ -441,6 +461,27 @@ fn shutdown(app: &AppHandle) {
 mod tests {
     use super::*;
     use ShortcutAction::*;
+
+    #[test]
+    fn header_links_only_open_the_three_fixed_destinations() {
+        for (key, expected) in [
+            ("toolbox", "https://xjtools.pid.im/"),
+            ("xingjian", "https://xbgd.pid.im/"),
+            ("qqGroup", "https://qm.qq.com/q/daa2LltuqQ"),
+        ] {
+            for code in [0, 32, 33] {
+                let site = serde_json::from_value::<Website>(serde_json::json!(key)).unwrap();
+                let result = site.open(|target| {
+                    assert_eq!(target, expected);
+                    code
+                });
+                assert_eq!(result.is_ok(), code > 32);
+            }
+        }
+        for other in ["", "https://example.org/", "file:///C:/", "qq"] {
+            assert!(serde_json::from_value::<Website>(serde_json::json!(other)).is_err());
+        }
+    }
 
     #[test]
     fn alt_q_only_hides_a_visible_foreground_panel() {

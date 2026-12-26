@@ -35,11 +35,13 @@ h1 { gap: 5px; margin-right: auto; white-space: nowrap; }
 [data-theme="night"] .brand { filter: invert(1) hue-rotate(180deg); }
 h1 span { font: 700 12px/1.75 var(--font-heading); color: var(--blue-ink); background: var(--blue-soft); padding: 0 6px; border-radius: 6px; }
 small, .tools { color: var(--ink-2); font-size: 12px; }
-header .website { display: flex; align-items: center; gap: 5px; color: var(--blue-ink); }
+header .website { color: var(--blue-ink); }
+header .website svg { width: 18px; height: 18px; pointer-events: none; }
 .soft { background: var(--paper-card); border: 1px solid var(--line-soft); }
 .soft[aria-pressed=true], .recorded { color: var(--green-dark); background: var(--green-soft); border-color: transparent; }
 header .soft { min-height: 30px; font-size: 12px; }
-header .hide { width: 30px; padding: 0; font-size: 18px; display: grid; place-items: center; }
+header .website, header .hide { flex: none; width: 30px; height: 30px; padding: 0; display: grid; place-items: center; }
+header .hide { font-size: 18px; }
 .search { gap: 8px; height: 42px; padding: 0 12px; background: var(--paper-card); border: 2px solid var(--line-strong); border-radius: var(--radius-pill); color: var(--ink-2); }
 .search:focus-within { border-color: var(--yellow); }
 .search input { flex: 1; min-width: 0; height: 100%; outline: none; padding: 0; color: var(--ink); }
