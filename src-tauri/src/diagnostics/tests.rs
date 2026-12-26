@@ -212,9 +212,14 @@ fn feed_press_log_is_opt_in_and_preserves_pairs_across_samples() {
     assert_eq!(s.metrics.drain(), json!({}));
     assert!(s.set(true).enabled);
     s.metrics.record_feed(press(100));
+    s.metrics.counts[Feature::Feed as usize].blocked[Reason::ZHeld as usize].fetch_add(2, Relaxed);
     s.metrics.record_feed(press(3150));
     s.stop();
     let records = read(&root.join("logs/toolbox-0.jsonl"));
+    assert_eq!(
+        records.last().unwrap()["actions"]["feed"]["blocked"],
+        json!({"z_held":2})
+    );
     assert_eq!(
         records.last().unwrap()["actions"]["feed"]["presses"],
         json!([press(100), press(3150)])

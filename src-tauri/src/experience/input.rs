@@ -286,9 +286,10 @@ impl ActionKey {
 fn key_state(key: ActionKey, mut pressed: impl FnMut(u16) -> bool) -> KeyState {
     if pressed(key.vk()) {
         KeyState::Manual
-    } else if [VK_MENU, VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN]
-        .into_iter()
-        .any(pressed)
+    } else if key == ActionKey::Vault
+        && [VK_MENU, VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN]
+            .into_iter()
+            .any(pressed)
     {
         KeyState::Modified
     } else {
@@ -345,10 +346,10 @@ fn can_press(lease: &Reservation<'_>, key: ActionKey, keys: KeyState) -> bool {
     if !lease.valid() || lease.1 & key.enabled() == 0 || keys != KeyState::Free {
         diag::blocked(
             key.feature(),
-            if keys == KeyState::Free {
-                Reason::Cancelled
-            } else {
-                Reason::Input
+            match (key, keys) {
+                (_, KeyState::Free) => Reason::Cancelled,
+                (ActionKey::Feed, KeyState::Manual) => Reason::ZHeld,
+                _ => Reason::Input,
             },
         );
         return false;
@@ -1269,7 +1270,20 @@ mod tests {
     }
 
     #[test]
-    fn key_guards_block_manual_or_modified_input_and_invalid_leases() {
+    fn feed_checks_only_z_even_when_other_keys_are_held() {
+        let state = Control::default();
+        state.update(|_| super::super::FEEDING);
+        let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
+        for z_down in [false, true, false] {
+            let keys = key_state(ActionKey::Feed, |vk| {
+                assert_eq!(vk, VK_Z);
+                z_down
+            });
+            assert_eq!(can_press(&lease, ActionKey::Feed, keys), !z_down);
+        }
+    }
+    #[test]
+    fn both_actions_respect_held_keys_and_leases_but_only_vault_checks_modifiers() {
         for (key, vk, bit) in [
             (ActionKey::Feed, VK_Z, super::super::FEEDING),
             (ActionKey::Vault, VK_SPACE, super::super::VAULT),
@@ -1277,9 +1291,10 @@ mod tests {
             let state = Control::default();
             state.update(|_| ENABLED);
             let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
-            for held in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, vk] {
+            assert!(!can_press(&lease, key, key_state(key, |test| test == vk)));
+            for held in [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN] {
                 let keys = key_state(key, |test| test == held);
-                assert!(!can_press(&lease, key, keys));
+                assert_eq!(can_press(&lease, key, keys), key == ActionKey::Feed);
             }
             for held in [VK_W, VK_A, VK_S, VK_D, VK_UP, VK_LEFT, VK_DOWN, VK_RIGHT] {
                 assert_eq!(key_state(key, |test| test == held), KeyState::Free);
