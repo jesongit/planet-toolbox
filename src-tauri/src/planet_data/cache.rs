@@ -129,6 +129,7 @@ impl Stamp {
     async fn asset(
         &self,
         dir: &Path,
+        state: &State,
         suffix: &str,
         asset: &Asset,
         report: Reporter<'_>,
@@ -136,12 +137,28 @@ impl Stamp {
         log: Distribution,
     ) -> Result<Vec<u8>> {
         let path = self.path(dir, suffix);
-        if let Ok(bytes) = read(&path, asset.size) {
-            if check(&bytes, asset.size, &asset.sha256).is_ok() {
-                // 缓存命中时只显示接下来的解压及逐文件校验，不模拟下载。
-                phase(report, "verifying", asset.size);
-                return Ok(bytes);
+        // 发布序号与内容可以独立变化。按新签名摘要复用当前或上一版的完整附件，
+        // 仍按候选版本单独原子落盘，避免激活失败或清理旧版本时损坏回滚副本。
+        for stamp in std::iter::once(self).chain(
+            state
+                .current
+                .iter()
+                .chain(&state.previous)
+                .filter(|s| *s != self),
+        ) {
+            let Ok(bytes) = read(&stamp.path(dir, suffix), asset.size) else {
+                continue;
+            };
+            if check(&bytes, asset.size, &asset.sha256).is_err() {
+                continue;
             }
+            asset.check_distribution(plan, log).await?;
+            if stamp != self {
+                replace(&path, &bytes)?;
+            }
+            log.log("verified", "data_cache", "reused_bytes", asset.size);
+            phase(report, "verifying", asset.size);
+            return Ok(bytes);
         }
         let bytes = fetch_asset(plan.ok_or("缺少已验签的分发清单")?, asset, report, log).await?;
         replace(&path, &bytes)?;
@@ -267,17 +284,28 @@ impl Session {
         let log = Distribution::new("data_refresh");
         let result = async {
             phase(report, "checking", 0);
+            let state = State::load(dir)?;
             let plan = self.plan(dir, true, log).await?;
-            let raw = plan
-                .metadata("planet-data.json", ENVELOPE_LIMIT, log)
-                .await?;
+            let cached = state
+                .current
+                .as_ref()
+                .filter(|s| Some(s.sequence) == tag_number(plan.version()))
+                .and_then(|s| read(&s.path(dir, "json"), ENVELOPE_LIMIT).ok())
+                .filter(|bytes| plan.matches_file("planet-data.json", bytes));
+            let raw = if let Some(raw) = cached {
+                log.log("verified", "data_header", "reused_bytes", raw.len() as u64);
+                raw
+            } else {
+                plan.metadata("planet-data.json", ENVELOPE_LIMIT, log)
+                    .await?
+            };
             let header: Header =
                 serde_json::from_slice(&authenticate(&raw, key)?).map_err(|_| "资料版本头无效")?;
             if tag_number(plan.version()) != Some(header.sequence) {
                 return Err("资料版本与分发清单不匹配".into());
             }
             log.log("verified", "data_signature", "sequence", header.sequence);
-            let (plan, raw) = if State::load(dir)?.current.is_none() {
+            let (plan, raw) = if state.current.is_none() {
                 initial_version(dir, plan, raw, header, key, log).await?
             } else {
                 (plan, raw)
@@ -328,6 +356,9 @@ impl Session {
         let (stamp, release) = verify(raw, key)?;
         let state = State::load(dir)?;
         state.allow(&stamp)?;
+        if plan.is_some_and(|p| tag_number(p.version()) != Some(stamp.sequence)) {
+            return Err("资料版本与分发清单不匹配".into());
+        }
         // 只省略前端明确已持有的完整快照，损坏或缺失的缓存仍走逐件修复。
         if known_sequence == Some(stamp.sequence)
             && state.current.as_ref() == Some(&stamp)
@@ -337,21 +368,28 @@ impl Session {
                 .map_err(|_| "无法读取已验证版本")?
                 .get(&stamp.sequence)
                 .is_some_and(|s| s.stamp == stamp)
-            && stamp.stored(dir, key).is_ok()
         {
-            return Ok(Snapshot {
-                sequence: stamp.sequence,
-                schema_version: release.schema_version,
-                files: BTreeMap::new(),
-            });
+            if let Ok((_, packages, _)) = stamp.stored(dir, key) {
+                release.packages.check_distribution(plan, log).await?;
+                data_zip(&release, &packages)?
+                    .check_distribution(plan, log)
+                    .await?;
+                return Ok(Snapshot {
+                    sequence: stamp.sequence,
+                    schema_version: release.schema_version,
+                    files: BTreeMap::new(),
+                });
+            }
         }
         phase(report, "indexing", 0);
         let index = stamp
-            .asset(dir, "index", &release.packages, None, plan, log)
+            .asset(dir, &state, "index", &release.packages, None, plan, log)
             .await?;
         let (packages, asset) = data_asset(&release, &index)?;
         log.log("verified", "data_index", "zip_bytes", asset.size);
-        let bytes = stamp.asset(dir, "zip", &asset, report, plan, log).await?;
+        let bytes = stamp
+            .asset(dir, &state, "zip", &asset, report, plan, log)
+            .await?;
         let data = tauri::async_runtime::spawn_blocking(move || archive::decode(&bytes, &release))
             .await
             .map_err(|_| "无法解析资料压缩包")??;

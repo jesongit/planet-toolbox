@@ -1,6 +1,7 @@
 //! Distributor 只负责定位和验证传输内容，不能替代程序和资料各自的签名。
 mod catalog;
 pub(crate) mod http;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -53,7 +54,7 @@ impl Envelope {
     }
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct Reference {
     project: String,
     version: String,
@@ -79,93 +80,60 @@ fn url(root: &str, relative: &str) -> Result<String> {
         .extend(relative.split('/'));
     Ok(url.into())
 }
+fn hex_lower(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && hex_lower(value)
+}
 impl Reference {
     fn valid(&self) -> bool {
         self.revision > 0
+            && self.revision < (1 << 53)
             && !self.version.is_empty()
+            && self.version.len() <= 256
             && self
                 .version
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
             && !self.version.starts_with('.')
-            && self.sha256.len() == 64
-            && self
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && valid_digest(&self.sha256)
             && valid_path(&self.path)
-            && self
-                .path
-                .starts_with(&format!("projects/{}/", self.project))
-            && self.path.ends_with(&format!("/r{}.json", self.revision))
-            && self.path.split('/').count() == 4
-    }
-    fn dir(&self) -> &str {
-        self.path.rsplit_once('/').unwrap().0
+            && self.path == format!("projects/{}/releases/{}.json", self.project, self.revision)
     }
 }
 
-#[derive(Deserialize)]
-struct Manifest {
-    schema_version: u64,
-    project: String,
-    version: String,
-    revision: u64,
-    files: Vec<File>,
-}
-#[derive(Deserialize)]
+#[derive(Clone)]
 struct File {
-    path: String,
+    group: &'static str,
     size: u64,
     sha256: String,
-    #[serde(default)]
     sources: Vec<String>,
     archive: Option<Archive>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Archive {
     member: String,
     size: u64,
     sha256: String,
 }
-
-fn files(raw: &[u8], target: &Reference) -> Result<HashMap<String, File>> {
-    let envelope: Envelope = serde_json::from_slice(raw).map_err(|_| "分发清单无效")?;
-    let (manifest, digest) = envelope.decode::<Manifest>()?;
-    validate_files(manifest, &digest, target)
-}
-fn validate_files(
-    manifest: Manifest,
-    digest: &str,
-    target: &Reference,
-) -> Result<HashMap<String, File>> {
-    if digest != target.sha256
-        || manifest.schema_version != 1
-        || manifest.project != target.project
-        || manifest.version != target.version
-        || manifest.revision != target.revision
-    {
-        return Err("分发清单修订或摘要不匹配".into());
+impl File {
+    fn check(&self, size: u64, digest: &str) -> Result<()> {
+        if self.archive.is_some() || size != self.size || digest != self.sha256 {
+            return Err("分发文件与项目签名摘要不匹配".into());
+        }
+        Ok(())
     }
-    let mut files = HashMap::new();
-    for mut f in manifest.files {
-        if !valid_path(&f.path) {
-            return Err("分发文件路径无效".into());
-        }
-        if f.path.contains('/') && !f.path.starts_with("images-hd/") {
-            continue;
-        }
-        if files.insert(std::mem::take(&mut f.path), f).is_some() {
-            return Err("分发文件重复".into());
-        }
-    }
-    Ok(files)
 }
 
 #[derive(Clone)]
 struct Mirror {
     root: String,
     id: String,
+    groups: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -176,10 +144,14 @@ pub(crate) struct DownloadNode {
     pub urls: Vec<String>,
 }
 
+pub(crate) const HISTORY_MISSING: &str =
+    "data_schema_incompatible:没有兼容的资料版本，请更新工具箱";
+
 pub(crate) struct Plan {
     target: Reference,
     roots: Vec<Mirror>,
-    github: bool,
+    store: snapshot::Store,
+    release: snapshot::Release,
     files: HashMap<String, File>,
 }
 
@@ -200,43 +172,13 @@ impl Plan {
         version: &str,
         log: Distribution,
     ) -> Result<Arc<Self>> {
-        #[derive(Deserialize)]
-        struct Versions {
-            project: String,
-            versions: Vec<Reference>,
-        }
         let catalog = catalog::refresh(dir, log).await?;
-        catalog.latest("data")?;
-        for root in catalog.roots() {
-            let Ok(raw) = http::bytes(
-                &format!("{root}/api/v1/projects/data/versions.json"),
-                1024 * 1024,
-                6,
-                |_| {},
-            )
-            .await
-            else {
-                continue;
-            };
-            let Ok(envelope) = serde_json::from_slice::<Envelope>(&raw) else {
-                continue;
-            };
-            let Ok((index, _)) = envelope.decode::<Versions>() else {
-                continue;
-            };
-            if index.project != "data" {
-                continue;
-            }
-            if let Some(target) = index
-                .versions
-                .iter()
-                .filter(|r| r.project == "data" && r.version == version && r.valid())
-                .max_by_key(|r| r.revision)
-            {
-                return Self::load(dir, &catalog, target, log).await;
-            }
-        }
-        Err("data_schema_incompatible:没有兼容的资料版本，请更新工具箱".into())
+        let store = snapshot::Store {
+            dir: dir.into(),
+            roots: catalog.roots(),
+        };
+        let target = store.historical(&catalog, version, log).await?;
+        Self::load(dir, &catalog, &target, log).await
     }
 
     async fn load(
@@ -247,71 +189,67 @@ impl Plan {
     ) -> Result<Arc<Self>> {
         let roots = catalog.ready(target, log).await;
         log.log("selected", "status", "ready_count", roots.len() as u64);
-        let github = catalog.github(&target.project);
-        let make = |files| {
-            Arc::new(Self {
-                target: target.clone(),
-                roots: roots.clone(),
-                github,
-                files,
-            })
+        let store = snapshot::Store {
+            dir: dir.into(),
+            roots: catalog.roots(),
         };
-        let path = dir.join(format!("distribution-{}.json", target.project));
-        let cached = path.clone();
-        let reference = target.clone();
-        let cached = tokio::task::spawn_blocking(move || {
-            files(&cache::read(&cached, MANIFEST_LIMIT)?, &reference)
-        })
-        .await;
-        if let Ok(Ok(list)) = cached {
-            log.log("verified", "manifest", "cache", target.revision);
-            return Ok(make(list));
+        let release = store.release(target, log).await?;
+        // 固定少量启动文件，其余索引在首次取对应资源时加载。
+        let required: &[(&str, &str)] = match target.project.as_str() {
+            "toolbox" => &[("metadata", "update.json"), ("installer", "toolbox.exe")],
+            "data" => &[
+                ("metadata", "planet-data.json"),
+                ("metadata", "index-packages.json"),
+                ("metadata", "history.json"),
+            ],
+            _ => return Err("分发项目无效".into()),
+        };
+        let mut files = HashMap::new();
+        for &(group, path) in required {
+            let file = release.file(&store, group, path, log).await?;
+            if file.archive.is_some() || file.size == 0 {
+                return Err("原始附件来源或大小无效".into());
+            }
+            files.insert(path.to_owned(), file);
         }
-        let mirrors = roots
+        Ok(Arc::new(Self {
+            target: target.clone(),
+            roots,
+            store,
+            release,
+            files,
+        }))
+    }
+
+    pub(crate) fn matches_file(&self, name: &str, bytes: &[u8]) -> bool {
+        self.files
+            .get(name)
+            .is_some_and(|f| f.check(bytes.len() as u64, &sha(bytes)).is_ok())
+    }
+
+    fn mirrors<'a>(&'a self, group: &'static str) -> impl Iterator<Item = &'a Mirror> {
+        self.roots
             .iter()
-            .map(|mirror| url(&mirror.root, &format!("{}/manifest.json", target.dir())));
-        let centers = catalog
-            .roots()
-            .into_iter()
-            .map(|root| url(&root, &format!("api/v1/{}", target.path)));
-        let mut last = "无可用分发清单".to_owned();
-        for source in mirrors.chain(centers) {
-            let result = async {
-                let raw = http::bytes(&source?, MANIFEST_LIMIT, 60, |_| {}).await?;
-                let (path, reference) = (path.clone(), target.clone());
-                tokio::task::spawn_blocking(move || {
-                    let list = files(&raw, &reference)?;
-                    // 大清单写入失败不影响本次已验证的内容。
-                    if cache::replace(&path, &raw).is_err() {
-                        log.log("skip", "manifest", "cache_write", 0);
-                    }
-                    Ok::<_, String>(list)
-                })
-                .await
-                .map_err(|_| "分发清单读取中断")?
-            }
-            .await;
-            match result {
-                Ok(list) => {
-                    log.log("verified", "manifest", "download", target.revision);
-                    return Ok(make(list));
-                }
-                Err(e) => {
-                    log.log("retry", "manifest", Distribution::reason(&e), 0);
-                    last = e;
-                }
-            }
-        }
-        Err(last)
+            .filter(move |m| m.groups.iter().any(|g| g == group))
     }
 
     fn sources(&self, name: &str, file: &File, tag: &str) -> Result<Vec<String>> {
+        let h = &file.sha256;
+        let path = format!("v2/objects/{}/sha256/{}/{h}", self.target.project, &h[..2]);
         let mut sources = self
-            .roots
-            .iter()
-            .map(|mirror| url(&mirror.root, &format!("{}/{name}", self.target.dir())))
+            .mirrors(file.group)
+            .map(|mirror| url(&mirror.root, &path))
             .collect::<Result<Vec<_>>>()?;
-        if self.github && file.archive.is_none() {
+        // 源附件地址必须同时匹配 v2 签名来源索引与应用固定仓库。
+        if file.archive.is_none()
+            && !name.contains('/')
+            && valid_path(name)
+            && !tag.starts_with('.')
+            && !tag.is_empty()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        {
             let repo = match self.target.project.as_str() {
                 "data" => "planet-data",
                 "toolbox" => "planet-toolbox",
@@ -329,23 +267,49 @@ impl Plan {
         Ok(sources)
     }
 
-    pub(crate) fn checked_sources(
+    fn checked_sources(&self, name: &str, tag: &str, size: u64, hash: &str) -> Result<Vec<String>> {
+        let file = self.files.get(name).ok_or("分发清单缺少目标文件")?;
+        file.check(size, hash)?;
+        self.sources(name, file, tag)
+    }
+
+    async fn data_asset(&self, name: &str, log: Distribution) -> Result<File> {
+        if self.target.project != "data" {
+            return Err("资料项目无效".into());
+        }
+        if let Some(file) = self.files.get(name) {
+            return Ok(file.clone());
+        }
+        if !valid_path(name) || name.contains('/') || !name.ends_with(".zip") {
+            return Err("分发清单缺少目标文件".into());
+        }
+        self.release.file(&self.store, "offline", name, log).await
+    }
+
+    pub(crate) async fn verify_data_asset(
+        &self,
+        name: &str,
+        size: u64,
+        hash: &str,
+        log: Distribution,
+    ) -> Result<()> {
+        self.data_asset(name, log).await?.check(size, hash)
+    }
+
+    pub(crate) async fn checked_sources_async(
         &self,
         name: &str,
         tag: &str,
         size: u64,
         hash: &str,
+        log: Distribution,
     ) -> Result<Vec<String>> {
-        let file = self.files.get(name).ok_or("分发清单缺少目标文件")?;
-        if file.archive.is_some() || size != file.size || hash != file.sha256 {
-            return Err("分发文件与项目签名摘要不匹配".into());
-        }
-        self.sources(name, file, tag)
+        let file = self.data_asset(name, log).await?;
+        file.check(size, hash)?;
+        self.sources(name, &file, tag)
     }
 
-    // The checked list has one URL per ready endpoint, followed only by
-    // the original asset if both the catalog and the manifest allow it.
-    #[cfg_attr(feature = "update-test", allow(dead_code))] // Drill builds read a local executable.
+    #[cfg_attr(feature = "update-test", allow(dead_code))]
     pub(crate) fn checked_nodes(
         &self,
         name: &str,
@@ -353,14 +317,14 @@ impl Plan {
         hash: &str,
     ) -> Result<Vec<DownloadNode>> {
         let sources = self.checked_sources(name, self.version(), size, hash)?;
+        let mut mirrors = self.mirrors(self.files[name].group);
         let mut nodes: Vec<DownloadNode> = Vec::new();
-        for (i, source) in sources.into_iter().enumerate() {
-            let (key, github) = match self.roots.get(i) {
+        for source in sources {
+            let (key, github) = match mirrors.next() {
                 Some(m) => (format!("mirror:{}", m.id), false),
                 None => ("github".to_owned(), true),
             };
-            // A new check may reorder the nodes. Bind the choice to the
-            // signed file and node identity, never to a position or IPC URL.
+            // 选择绑定签名文件和节点身份，不信任 IPC 的地址或序号。
             let id = sha(format!("{hash}:{key}").as_bytes());
             if let Some(node) = nodes.iter_mut().find(|n| n.id == id) {
                 node.urls.push(source);
@@ -396,25 +360,33 @@ impl Plan {
         limit: u64,
         log: Distribution,
     ) -> Result<Vec<u8>> {
+        if self.target.project != "data" || !valid_path(member) || !valid_digest(digest) {
+            return Err("高清图片路径或摘要无效".into());
+        }
         let name = format!("images-hd/{member}");
-        let file = self.files.get(&name).ok_or("分发清单缺少高清图片")?;
-        if file.size > limit || file.sha256 != digest {
+        let file = self
+            .release
+            .file(&self.store, "online-hd", &name, log)
+            .await?;
+        if file.size == 0 || file.size > limit || file.sha256 != digest {
             return Err("图片摘要与资料不符".into());
         }
-        if let Some(a) = &file.archive {
-            let pack = format!(
-                "images-hd-{}.zip",
-                member.split('/').next().unwrap_or_default()
-            );
-            if a.member != member
-                || !self.files.get(&pack).is_some_and(|f| {
-                    f.size == a.size && f.sha256 == a.sha256 && f.archive.is_none()
-                })
-            {
-                return Err("图片分片摘要不匹配".into());
-            }
-        }
-        let urls = self.sources(&name, file, self.version())?;
+        let pack = format!(
+            "images-hd-{}.zip",
+            member.split('/').next().unwrap_or_default()
+        );
+        let archive = file
+            .archive
+            .as_ref()
+            .filter(|a| a.member == member)
+            .ok_or("图片分片成员不匹配")?;
+        let zip = self
+            .release
+            .file(&self.store, "offline", &pack, log)
+            .await?;
+        zip.check(archive.size, &archive.sha256)
+            .map_err(|_| "图片分片摘要不匹配")?;
+        let urls = self.sources(&name, &file, self.version())?;
         download(urls, file.size, digest, log, || |_| {}).await
     }
 }

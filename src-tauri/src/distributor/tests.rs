@@ -42,17 +42,26 @@ fn plan() -> Plan {
             version: "data-8".into(),
             revision: 2,
             sha256: "a".repeat(64),
-            path: "projects/data/special/r2.json".into(),
+            path: "projects/data/releases/2.json".into(),
         },
         roots: vec![Mirror {
             root: "https://r2.pid.im/base".into(),
             id: "r2".into(),
+            groups: vec!["offline".into()],
         }],
-        github: true,
+        store: snapshot::Store {
+            dir: Default::default(),
+            roots: vec![],
+        },
+        release: serde_json::from_value(json!({
+            "protocol":2,"kind":"release","project":"data","version":"data-8","revision":2,
+            "groups":[],"sources":[]
+        }))
+        .unwrap(),
         files: HashMap::from([(
             "data.zip".to_string(),
             File {
-                path: String::new(),
+                group: "offline",
                 size: 4,
                 sha256: sha(b"data"),
                 archive: None,
@@ -79,6 +88,7 @@ fn node_buttons_group_ready_endpoints_and_bind_the_selection_to_the_file() {
         Mirror {
             root: "https://cdn.pid.im".into(),
             id: "main".into(),
+            groups: vec!["offline".into()],
         },
     );
     p.roots.insert(
@@ -124,7 +134,10 @@ fn mirror_first_only_exact_bound_github_asset_can_follow() {
     assert_eq!(
         get(&p, "data-5").unwrap(),
         [
-            "https://r2.pid.im/base/projects/data/special/data.zip",
+            &format!(
+                "https://r2.pid.im/base/v2/objects/data/sha256/{}/{digest}",
+                &digest[..2]
+            ),
             "https://github.com/jesongit/planet-data/releases/download/data-5/data.zip"
         ]
     );
@@ -136,9 +149,16 @@ fn mirror_first_only_exact_bound_github_asset_can_follow() {
     assert!(p
         .checked_sources("other/data.zip", "data-5", 4, &digest)
         .is_err());
-    p.github = false;
-    assert_eq!(get(&p, "data-5").unwrap().len(), 1);
-    p.github = true;
+    p.roots[0].groups = vec!["metadata".into()];
+    assert_eq!(
+        get(&p, "data-5").unwrap(),
+        ["https://github.com/jesongit/planet-data/releases/download/data-5/data.zip"]
+    );
+    assert!(get(&p, "data-8").is_err());
+    p.target.version = "data-5".into();
+    assert!(p.checked_nodes("data.zip", 4, &digest).unwrap()[0].github);
+    assert!(p.matches_file("data.zip", b"data"));
+    assert!(!p.matches_file("data.zip", b"fake"));
     p.files.get_mut("data.zip").unwrap().archive = Some(Archive {
         member: "x".into(),
         sha256: digest.clone(),
@@ -156,6 +176,9 @@ fn reference_needs_matching_project_and_revision_directory() {
     let mut reference = plan().target;
     assert!(reference.valid());
     for bad in [
+        "projects/data/releases/3.json",
+        "projects/toolbox/releases/2.json",
+        "projects/data/version/r2.json",
         "projects/data/version/r3.json",
         "projects/toolbox/x/r2.json",
         "projects/data/../r2.json",
@@ -168,21 +191,30 @@ fn reference_needs_matching_project_and_revision_directory() {
 
 #[test]
 fn rejects_inconsistent_archive_members_before_network() {
+    let dir = tempfile::tempdir().unwrap();
     let mut p = plan();
-    p.files.insert(
-        "images-hd/0/a.webp".into(),
-        File {
-            path: String::new(),
-            size: 4,
-            sha256: sha(b"data"),
-            sources: vec![],
-            archive: Some(Archive {
-                member: "0/b.webp".into(),
-                sha256: sha(b"test"),
-                size: 1,
-            }),
-        },
-    );
+    p.store.dir = dir.path().into();
+    let name = "images-hd/0/a.webp";
+    let files = serde_json::to_vec(&json!([{"path":name,"sha256":sha(b"data"),"size":4}])).unwrap();
+    let sources = serde_json::to_vec(
+        &json!([{"sha256":sha(b"data"),"sources":["https://invalid.test"],
+        "archive":{"member":"0/b.webp","size":9,"sha256":sha(b"test")}}]),
+    )
+    .unwrap();
+    let part = |raw: &[u8]| json!({"prefix":"","sha256":sha(raw),"size":raw.len()});
+    p.release = serde_json::from_value(json!({
+        "protocol":2,"kind":"release","project":"data","version":"data-8","revision":2,
+        "groups":[{"id":"online-hd","indexes":[part(&files)]}],"sources":[part(&sources)]
+    }))
+    .unwrap();
+    for (group, raw) in [("online-hd", files), ("sources", sources)] {
+        cache::replace(
+            &dir.path()
+                .join(format!("distribution-v2-data-{group}-.json")),
+            &raw,
+        )
+        .unwrap();
+    }
     let result = tauri::async_runtime::block_on(p.image(
         "0/a.webp",
         &sha(b"data"),
@@ -190,39 +222,6 @@ fn rejects_inconsistent_archive_members_before_network() {
         Distribution::new("test"),
     ));
     assert!(result.unwrap_err().contains("图片分片"));
-}
-
-#[test]
-fn mismatched_manifest_and_payload_changes_are_rejected() {
-    let e = json!({"key_id":"fake","payload":STANDARD.encode(b"{}"),"signature":STANDARD.encode([0u8;64])});
-    assert!(files(&serde_json::to_vec(&e).unwrap(), &plan().target).is_err());
-}
-
-#[test]
-fn stale_signed_manifest_cannot_be_reused_for_another_reference() {
-    let reference = plan().target;
-    let valid = json!({"schema_version":1,"project":"data","version":"data-8","revision":2,"files":[{"path":"data.zip","size":4,"sha256":sha(b"data")}]});
-    let check = |v: Value, digest: &str| {
-        validate_files(serde_json::from_value(v).unwrap(), digest, &reference)
-    };
-    assert!(check(valid.clone(), &reference.sha256).is_ok());
-    assert!(check(valid.clone(), &sha(b"changed")).is_err());
-    for (field, value) in [
-        ("project", json!("toolbox")),
-        ("revision", json!(1)),
-        ("version", json!("data-7")),
-        ("schema_version", json!(2)),
-    ] {
-        let mut bad = valid.clone();
-        bad[field] = value;
-        assert!(check(bad, &reference.sha256).is_err());
-    }
-    let mut duplicate = valid.clone();
-    duplicate["files"]
-        .as_array_mut()
-        .unwrap()
-        .push(valid["files"][0].clone());
-    assert!(check(duplicate, &reference.sha256).is_err());
 }
 
 #[test]

@@ -39,6 +39,86 @@ fn fixture(dir: &Path, seq: u64, path: &str, field: &str) -> (Stamp, Vec<u8>) {
     (stamp, raw)
 }
 
+// 从同一份真实、已验签的资料候选里取得图片索引和附件，避免钉住某个旧分片。
+pub(crate) async fn signed_images(dir: &Path) -> (Arc<Plan>, Value, Value) {
+    let session = Session::default();
+    let snapshot = session.refresh(dir, KEY, None, None).await.unwrap();
+    let plan = session
+        .plan(dir, false, Distribution::new("test"))
+        .await
+        .unwrap();
+    assert_eq!(tag_number(plan.version()), Some(snapshot.sequence));
+    let offered = session.offered.lock().unwrap();
+    let active = &offered[&snapshot.sequence];
+    (plan, active.images.clone(), active.packages.clone())
+}
+
+#[test]
+fn image_reuse_only_for_older_snapshot_absent_from_signed_history() {
+    assert!(allow_image_reuse(
+        10,
+        "data-11",
+        distributor::HISTORY_MISSING
+    ));
+    assert!(!allow_image_reuse(10, "data-11", "分发清单签名验证失败"));
+    assert!(!allow_image_reuse(10, "data-11", "分发请求超时"));
+    assert!(!allow_image_reuse(
+        11,
+        "data-11",
+        distributor::HISTORY_MISSING
+    ));
+    assert!(!allow_image_reuse(
+        12,
+        "data-11",
+        distributor::HISTORY_MISSING
+    ));
+    assert!(!allow_image_reuse(
+        10,
+        "data-011",
+        distributor::HISTORY_MISSING
+    ));
+}
+
+#[test]
+fn newer_sequence_reuses_only_matching_assets_without_touching_old_snapshot() {
+    tauri::async_runtime::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (old, raw) = fixture(dir, 10, "assets/images.json", "");
+        let session = Session::default();
+        session.stage(dir, &raw, &key(), None, None).await.unwrap();
+        session.accept(dir, 10, &key()).unwrap();
+        let mut new_release: Value =
+            serde_json::from_slice(&authenticate(&raw, &key()).unwrap()).unwrap();
+        new_release["sequence"] = json!(11);
+        let newer = envelope(new_release);
+        let (next, _) = verify(&newer, &key()).unwrap();
+        let cold = Session::default();
+        let old_zip = fs::read(old.path(dir, "zip")).unwrap();
+        fs::write(old.path(dir, "zip"), vec![0; old_zip.len()]).unwrap();
+        // No Plan is available in this test. A mismatched digest must block staging.
+        assert!(cold.stage(dir, &newer, &key(), None, None).await.is_err());
+        assert!(!next.path(dir, "zip").exists());
+        fs::write(old.path(dir, "zip"), &old_zip).unwrap();
+        let progress = Mutex::new(Vec::new());
+        let send = |p| progress.lock().unwrap().push(p);
+        cold.stage(dir, &newer, &key(), Some(&send), None)
+            .await
+            .unwrap();
+        assert!(progress
+            .into_inner()
+            .unwrap()
+            .iter()
+            .all(|p| p.phase != "downloading"));
+        assert_eq!(cold.offline(dir, &key()).unwrap().unwrap().sequence, 10);
+        cold.accept(dir, 11, &key()).unwrap();
+        assert_eq!(cold.offline(dir, &key()).unwrap().unwrap().sequence, 11);
+        fs::write(next.path(dir, "zip"), b"bad").unwrap();
+        assert_eq!(cold.offline(dir, &key()).unwrap().unwrap().sequence, 10);
+        assert!(cold.stage(dir, &raw, &key(), None, None).await.is_err());
+    });
+}
+
 #[test]
 fn zip_progress_is_throttled_resets_on_retry_and_always_finishes() {
     let events = Mutex::new(Vec::new());
@@ -338,6 +418,53 @@ fn signed_release_offline_round_trip() {
         let stamp = s.offered.lock().unwrap()[&snapshot.sequence].stamp.clone();
         let raw = fs::read(stamp.path(dir, "json")).unwrap();
         let known = Some(snapshot.sequence);
+        let plan = s
+            .distribution
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .1
+            .clone()
+            .unwrap();
+        assert!(plan.matches_file("planet-data.json", &raw));
+        assert!(!plan.matches_file("planet-data.json", &raw[1..]));
+        let log = Distribution::new("test");
+        let (_, release) = verify(&raw, KEY).unwrap();
+        let index_bytes = fs::read(stamp.path(dir, "index")).unwrap();
+        let (_, mut zip) = data_asset(&release, &index_bytes).unwrap();
+        zip.check_distribution(Some(&plan), log).await.unwrap();
+        zip.sha256 = sha(b"wrong package");
+        assert!(zip.check_distribution(Some(&plan), log).await.is_err());
+        // 模拟旧版程序留下的业务缓存，仅有已验签的资料、索引、ZIP 和激活记录。
+        let migrated = tempfile::tempdir().unwrap();
+        for path in [
+            dir.join("active.json"),
+            stamp.path(dir, "json"),
+            stamp.path(dir, "index"),
+            stamp.path(dir, "zip"),
+        ] {
+            fs::copy(&path, migrated.path().join(path.file_name().unwrap())).unwrap();
+        }
+        let cold = Session::default();
+        assert_eq!(
+            cold.offline(migrated.path(), KEY)
+                .unwrap()
+                .unwrap()
+                .sequence,
+            snapshot.sequence
+        );
+        let events = Mutex::new(Vec::new());
+        let report = |p| events.lock().unwrap().push(p);
+        *cold.distribution.lock().await = Some((Instant::now(), Ok(plan)));
+        let same = cold
+            .refresh(migrated.path(), KEY, Some(&report), known)
+            .await
+            .unwrap();
+        assert!(same.files.is_empty());
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].phase, "checking");
         assert!(s
             .stage(dir, &raw, KEY, None, known)
             .await

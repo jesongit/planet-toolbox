@@ -13,6 +13,16 @@ fn sample() -> Arc<Image> {
 }
 
 #[test]
+fn warm_image_cache_prefers_only_changed_objects() {
+    assert!(prefer_pack(380, 380));
+    assert!(prefer_pack(190, 380));
+    assert!(!prefer_pack(189, 380));
+    assert!(!prefer_pack(9, 380));
+    assert!(!prefer_pack(8, 8));
+    assert!(!prefer_pack(0, 380));
+}
+
+#[test]
 fn only_registered_hd_webp_paths() {
     let id = "a".repeat(64);
     let hash = "e".repeat(64);
@@ -124,32 +134,34 @@ fn simultaneous_read_and_write_only_see_verified_data() {
 #[ignore = "需要访问正式分发节点的高清分片"]
 fn signed_release_hd_shard_round_trip() {
     let temp = tempfile::tempdir().unwrap();
-    let bytes = tauri::async_runtime::block_on(async {
+    let (image, single, bytes) = tauri::async_runtime::block_on(async {
         let log = crate::diagnostics::Distribution::new("test");
-        let plan = crate::distributor::Plan::latest(temp.path(), "data", log)
-            .await
-            .unwrap();
-        let single = "5ef24de7c9e1643bfed8571a86b1abc84568826e8691c4f4f0e6ce3ec9787fcd";
-        let data = plan
-            .image(&format!("0/{single}.webp"), single, cache::MAX as u64, log)
-            .await
-            .unwrap();
-        assert!(cache::valid_webp(single, &data));
-        let name = "images-hd-0.zip";
-        let hash = "81222eff0eaebe143d6f165c029f32e7e62642fd0e633c948029a498dcd388b3";
-        let urls = plan
-            .checked_sources(name, "data-5", 3_309_156, hash)
-            .unwrap();
-        crate::distributor::download(urls, 3_309_156, hash, log, || |_| {})
-            .await
+        let (plan, images, packages) = planet_data::tests::signed_images(temp.path()).await;
+        let image = images["files"]
+            .as_object()
             .unwrap()
+            .keys()
+            .find_map(|id| resolve(id, &images))
+            .unwrap();
+        let data = plan
+            .image(&image.path(), &image.hash, cache::MAX as u64, log)
+            .await
+            .unwrap();
+        assert!(image.valid(&data));
+        assert!(plan
+            .image(&image.path(), &"0".repeat(64), cache::MAX as u64, log)
+            .await
+            .is_err());
+        let name = format!("images-hd-{}.zip", image.group);
+        let pack: Pack = serde_json::from_value(packages["files"][&name].clone()).unwrap();
+        assert_eq!(pack.name, name);
+        let bytes = planet_data::image_pack(&plan, &pack.tag, &name, pack.size, &pack.sha256, log)
+            .await
+            .unwrap();
+        (Arc::new(image), data, bytes)
     });
-    let image = Arc::new(Image::new(
-        '0',
-        "5ef24de7c9e1643bfed8571a86b1abc84568826e8691c4f4f0e6ce3ec9787fcd",
-    ));
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path()).unwrap();
     cache.unpack(bytes, std::slice::from_ref(&image)).unwrap();
-    assert_eq!(cache.read(&image).unwrap().len(), 4_508);
+    assert_eq!(cache.read(&image).unwrap(), single);
 }

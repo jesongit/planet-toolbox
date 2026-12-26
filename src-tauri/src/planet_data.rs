@@ -152,15 +152,28 @@ impl Asset {
         }
         Ok(())
     }
+
+    async fn check_distribution(&self, plan: Option<&Plan>, log: Distribution) -> Result<()> {
+        if let Some(plan) = plan {
+            plan.verify_data_asset(&self.name, self.size, &self.sha256, log)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 fn data_asset(release: &Release, index: &[u8]) -> Result<(Value, Asset)> {
     check(index, release.packages.size, &release.packages.sha256)?;
     let packages: Value = serde_json::from_slice(index).map_err(|_| "资料附件索引格式无效")?;
+    let asset = data_zip(release, &packages)?;
+    Ok((packages, asset))
+}
+
+fn data_zip(release: &Release, packages: &Value) -> Result<Asset> {
     let asset: Asset = serde_json::from_value(packages["files"]["data.zip"].clone())
         .map_err(|_| "缺少资料压缩包")?;
     asset.validate(release.sequence, "data.zip", ZIP_LIMIT)?;
-    Ok((packages, asset))
+    Ok(asset)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -224,7 +237,9 @@ async fn fetch_asset(
     report: Reporter<'_>,
     log: Distribution,
 ) -> Result<Vec<u8>> {
-    let sources = plan.checked_sources(&asset.name, &asset.tag, asset.size, &asset.sha256)?;
+    let sources = plan
+        .checked_sources_async(&asset.name, &asset.tag, asset.size, &asset.sha256, log)
+        .await?;
     let bytes = distributor::download(sources, asset.size, &asset.sha256, log, || {
         let mut transfer = Transfer::start(report, asset.size);
         move |n| transfer.received(n, Instant::now())
@@ -234,23 +249,38 @@ async fn fetch_asset(
     Ok(bytes)
 }
 
-// 每个生效中的图片索引独立固定分发版本。新资料待重启时，旧页面仍只取原快照。
+// 旧版用户可能持有早于 v2 首发的资料。只有签名历史中确实没有这个版本，
+// 才允许用新版对象库补齐原图片。仍由旧索引逐项指定路径和内容摘要。
+fn allow_image_reuse(sequence: u64, latest: &str, error: &str) -> bool {
+    error == distributor::HISTORY_MISSING && tag_number(latest).is_some_and(|n| n > sequence)
+}
+
+// 每个生效中的图片索引独立固定业务版本。节点就绪晚于发版，缺件重试时要能刷新路由。
 #[derive(Default)]
-pub(super) struct ImagePlan(tokio::sync::Mutex<Option<Arc<Plan>>>);
+pub(super) struct ImagePlan(tokio::sync::Mutex<Option<(Instant, Arc<Plan>)>>);
 impl ImagePlan {
     pub(super) async fn get(&self, sequence: u64, log: Distribution) -> Result<Arc<Plan>> {
         let mut slot = self.0.lock().await;
-        if let Some(plan) = &*slot {
-            return Ok(plan.clone());
+        if let Some((at, plan)) = &*slot {
+            if at.elapsed() < Duration::from_secs(300) {
+                return Ok(plan.clone());
+            }
         }
         let dir = root()?;
         let plan = session().plan(&dir, false, log).await?;
         let plan = if tag_number(plan.version()) == Some(sequence) {
             plan
         } else {
-            Plan::historical(&dir, &format!("data-{sequence}"), log).await?
+            match Plan::historical(&dir, &format!("data-{sequence}"), log).await {
+                Ok(history) => history,
+                Err(e) if allow_image_reuse(sequence, plan.version(), &e) => {
+                    log.log("selected", "image_plan", "matching_objects_only", sequence);
+                    plan
+                }
+                Err(e) => return Err(e),
+            }
         };
-        *slot = Some(plan.clone());
+        *slot = Some((Instant::now(), plan.clone()));
         Ok(plan)
     }
 }
@@ -443,4 +473,4 @@ pub(super) async fn planet_accept(sequence: u64) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

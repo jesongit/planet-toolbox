@@ -42,6 +42,11 @@ struct Group {
     last_attempt: Mutex<Option<Instant>>,
 }
 
+// 首次安装用整包避免数千个请求。已有多数图片时，优先按内容摘要补缺。
+fn prefer_pack(missing: usize, total: usize) -> bool {
+    missing > 8 && missing >= total.div_ceil(2)
+}
+
 struct Snapshot {
     sequence: u64,
     cache: Arc<Cache>,
@@ -148,8 +153,14 @@ impl Snapshot {
         log.finish(&result, "image_download");
         let data = match result {
             Ok(bytes) => bytes,
-            Err(_) => {
-                *self.mirror_failure.write().ok()? = Some(Instant::now());
+            Err(error) => {
+                // 某张旧图不在最新清单，不应连带阻止其他可复用图片的请求。
+                if matches!(
+                    Distribution::reason(&error),
+                    "network" | "timeout" | "rate_limit"
+                ) {
+                    *self.mirror_failure.write().ok()? = Some(Instant::now());
+                }
                 return None;
             }
         };
@@ -211,8 +222,8 @@ impl Snapshot {
 
     async fn fill_group(self: &Arc<Self>, key: char, group: &Group) -> bool {
         let missing = group.images.iter().filter(|i| !i.ready()).count();
-        // Small deltas avoid a multi-MiB pack. Try individual files if the pack is unavailable.
-        if missing == 0 || (missing > 8 && self.pack(key).await.is_some()) {
+        let pack_first = prefer_pack(missing, group.images.len());
+        if missing == 0 || (pack_first && self.pack(key).await.is_some()) {
             return true;
         }
         for image in group.images.iter().filter(|i| !i.ready()) {
@@ -220,7 +231,7 @@ impl Snapshot {
                 return false;
             }
             if self.single(image).await.is_none() {
-                return missing <= 8 && self.pack(key).await.is_some();
+                return !pack_first && self.pack(key).await.is_some();
             }
             if !image.ready() {
                 return false;
