@@ -1,6 +1,8 @@
 //! Local diagnostics. Producers publish only typed measurements, never strings or frames.
 mod evidence;
+mod feed;
 pub(crate) mod storage;
+pub(crate) use feed::{FeedFrame, FeedTrace};
 #[cfg(test)]
 mod tests;
 use serde::Serialize;
@@ -549,6 +551,7 @@ impl Default for Metrics {
             gather_events: Mutex::default(),
             ingredient_events: Mutex::default(),
             feed_presses: Mutex::default(),
+            feed_events: Mutex::default(),
             active: AtomicBool::new(false),
             switches: AtomicU64::new(0),
             size: AtomicU64::new(0),
@@ -568,6 +571,7 @@ struct Metrics {
     gather_events: Mutex<Vec<Value>>,
     ingredient_events: Mutex<Vec<Value>>,
     feed_presses: Mutex<Vec<FeedPress>>,
+    feed_events: Mutex<Vec<feed::Event>>,
     active: AtomicBool,
     switches: AtomicU64,
     size: AtomicU64,
@@ -780,6 +784,10 @@ impl Metrics {
         let presses = std::mem::take(&mut *self.feed_presses.lock().unwrap());
         if !presses.is_empty() {
             out["feed"]["presses"] = json!(presses);
+        }
+        let events = std::mem::take(&mut *self.feed_events.lock().unwrap());
+        if !events.is_empty() {
+            out["feed"]["events"] = json!(events);
         }
         out
     }

@@ -57,7 +57,9 @@ const REEL_ACTIVE: u64 = BACKPACK << 1;
 const GATHER: u64 = REEL_ACTIVE << 1;
 const CONTINUOUS: u64 = GATHER << 1;
 const EPOCH: u64 = CONTINUOUS << 1;
-use crate::timing::assist::{ABSENCE, CONFIRM_WAIT, FEED_HOLD_MS, IDLE_INTERVAL, MAX_AGE};
+use crate::timing::assist::{
+    ABSENCE, CONFIRM_WAIT, FEED_HOLD_MS, FEED_INTERVAL, IDLE_INTERVAL, MAX_AGE,
+};
 const _: () = assert!(
     (ENABLED | COOKING | CLOSED | BUSY | FAULT | UNAVAILABLE | BACKPACK | REEL_ACTIVE | CONTINUOUS)
         == EPOCH - 1
@@ -551,8 +553,11 @@ impl InputRepeat {
 }
 #[derive(Default)]
 struct Feeding {
+    trace: diag::FeedTrace,
     failed: bool,
     readiness: feed::Readiness,
+    // Preserve the last accepted key-down across interruptions and lost frames.
+    last_down: Option<Instant>,
     empty: bool,
     // The alert latch survives monitor restarts and configuration changes. Only
     // a successfully injected feeding press can start a new shortage cycle.
@@ -562,11 +567,13 @@ struct Feeding {
 #[derive(Debug, PartialEq, Eq)]
 enum FeedAction {
     None,
+    Cooldown(Instant),
     Notify,
     Press,
 }
 impl Feeding {
     fn interrupt(&mut self) {
+        self.trace.stop("interrupted");
         self.readiness.reset();
         self.restock_seen = false;
     }
@@ -578,6 +585,7 @@ impl Feeding {
         empty: bool,
         allowed: bool,
         availability: &feed::Availability,
+        captured: Instant,
     ) -> FeedAction {
         if availability.confirmed {
             diag::hit(Feature::FeedConfirmed);
@@ -591,6 +599,14 @@ impl Feeding {
             empty,
             allowed && availability.ready && !availability.consuming,
         );
+        if action == FeedAction::Press {
+            if let Some(deadline) = self.last_down.map(|down| down + FEED_INTERVAL) {
+                if captured < deadline {
+                    diag::blocked(Feature::Feed, Reason::Cooldown);
+                    return FeedAction::Cooldown(deadline);
+                }
+            }
+        }
         if hungry && action != FeedAction::Press && diag::is_enabled() {
             let reason = if empty {
                 Reason::NoFood
@@ -637,9 +653,15 @@ impl Feeding {
     }
     fn finish(&mut self, result: input::FeedResult) {
         if result == input::FeedResult::Handled {
+            self.trace.accepted();
             self.readiness.sent();
             self.notified = false;
         } else {
+            self.trace.stop(if result == input::FeedResult::Failed {
+                "input_failed"
+            } else {
+                "input_deferred"
+            });
             self.readiness.reset();
             self.failed |= result == input::FeedResult::Failed;
         }
@@ -745,6 +767,9 @@ impl Edges {
     fn usable(&mut self, bgra: &[u8], gap: Duration) -> bool {
         let black = black_frame(bgra);
         if black || gap > MAX_AGE {
+            self.feeding
+                .trace
+                .stop(if black { "black" } else { "frame_gap" });
             self.interrupt()
         }
         !black
@@ -950,15 +975,18 @@ fn monitor(
             .take()
             .is_some_and(|last| received.saturating_duration_since(last) > MAX_AGE)
         {
+            edges.feeding.trace.stop("fresh_frame_timeout");
             edges.feeding.interrupt();
         }
         let Some(frame) = sample else {
+            edges.feeding.trace.stop("empty_frame");
             diag::blocked(Feature::Experience, Reason::Empty);
             edges.interrupt();
             thread::park_timeout(idle_wait(round.elapsed()));
             continue;
         };
         if !fresh_frame(seq, after, &frame, Instant::now()) {
+            edges.feeding.trace.stop("stale");
             diag::blocked(Feature::Experience, Reason::Stale);
             return Err("画面无效或已过期，等待重试");
         }
@@ -995,7 +1023,12 @@ fn monitor(
             None
         };
         let target = arrow.filter(|_| token & DIALOGUE != 0);
-        let detected = token & FEEDING != 0 && feed::detect(frame.bgra);
+        let stamina = if token & FEEDING != 0 {
+            feed::probe(frame.bgra)
+        } else {
+            feed::Stamina::default()
+        };
+        let detected = stamina.low();
         let skip_prompt = if !feed_only && token & SKIP != 0 {
             skip::Prompt::detect(
                 frame.bgra,
@@ -1018,6 +1051,13 @@ fn monitor(
         };
         let stale = frame.captured.elapsed() > MAX_AGE;
         if stale || !game.valid_for_feed() {
+            edges.feeding.trace.stop(if stale {
+                "stale"
+            } else if game.invalid_reason() == Reason::Focus {
+                "focus"
+            } else {
+                "blocked"
+            });
             if hits != 0 {
                 record_hits(
                     hits,
@@ -1043,25 +1083,82 @@ fn monitor(
                 edges.gather.interrupt();
                 diag::blocked(Feature::Gather, Reason::Obscured);
             } else if let Some(request) = edges.gather.observe(frame.bgra, frame.captured) {
+                edges.feeding.trace.stop("gather");
                 drop(source);
                 gather::start(state, token, app, &game, request);
                 edges.interrupt();
                 break;
             }
         }
-        let availability = if token & FEEDING != 0 {
-            edges
-                .feeding
-                .readiness
-                .observe(frame.bgra, frame.captured, detected)
+        let (signals, availability) = if token & FEEDING != 0 {
+            let signals = feed::read(frame.bgra);
+            (
+                signals,
+                edges
+                    .feeding
+                    .readiness
+                    .observe_sample(signals, frame.captured, detected),
+            )
         } else {
-            feed::Availability::default()
+            (feed::Icons::default(), feed::Availability::default())
         };
         let now = Instant::now();
         let cost = now.duration_since(round);
-        let action = edges
-            .feeding
-            .decide(detected, empty, check_feed, &availability);
+        let action =
+            edges
+                .feeding
+                .decide(detected, empty, check_feed, &availability, frame.captured);
+        let feeding = &mut edges.feeding;
+        if !diag::is_enabled() || token & FEEDING == 0 {
+            feeding.trace.clear();
+        } else if let Some((key_visible, orange_bounds, stroke_pixels)) =
+            feed::evidence(frame.bgra, stamina, feeding.trace.active())
+        {
+            let reason = if availability.confirmed {
+                "cup_confirmed"
+            } else if !detected && feeding.readiness.pending() {
+                "low_missing"
+            } else if !detected
+                && (stamina == feed::Stamina::NoInk
+                    || (!key_visible && stamina != feed::Stamina::MissingZ))
+            {
+                "low_gone"
+            } else if !detected {
+                "digit_rejected"
+            } else if empty {
+                "no_food"
+            } else if signals.cup {
+                "cup_visible"
+            } else if availability.consuming {
+                "cup_latched"
+            } else if !check_feed {
+                "conflict"
+            } else if !availability.ready {
+                "wait_runner"
+            } else if feeding.failed {
+                "suppressed"
+            } else if action == FeedAction::Press {
+                "plan"
+            } else if matches!(action, FeedAction::Cooldown(_)) {
+                "cooldown"
+            } else {
+                "restock_check"
+            };
+            feeding.trace.observe(
+                diag::FeedFrame {
+                    key_visible,
+                    orange_bounds,
+                    stroke_pixels,
+                    stamina: stamina.label(),
+                    running: signals.running,
+                    cup: signals.cup,
+                    consuming: availability.consuming,
+                    empty,
+                    allowed: check_feed,
+                },
+                reason,
+            );
+        }
         if action == FeedAction::Notify {
             diag::hit(Feature::FoodNotice);
             let handle = app.clone();
@@ -1302,12 +1399,23 @@ fn monitor(
                     }
                 }
             }
+        } else if let FeedAction::Cooldown(deadline) = action {
+            // Keep observing for a transient cup, lost stamina or empty food.
+            // Never queue a press from a frame captured before the deadline.
+            feed_frame = Some(frame.captured);
+            wait = Some(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(CONFIRM_WAIT),
+            );
         } else if action == FeedAction::Press {
             let Some(lease) = state.reserve_action(token, false) else {
                 diag::blocked(Feature::Feed, Reason::Busy);
+                edges.feeding.trace.stop("busy");
                 break;
             };
-            let result = input::perform_feed(&lease, &game, frame.captured);
+            let result =
+                input::perform_feed(&lease, &game, frame.captured, &mut edges.feeding.last_down);
             drop(lease);
             edges.interrupt_prompts();
             after = Instant::now();
@@ -1375,11 +1483,26 @@ fn run(state: &Control, app: &AppHandle) {
         }
         edges.interrupt();
         if let Err(reason) = monitor(state, token, &mut edges, app) {
+            edges.feeding.trace.stop(match visibility_reason(reason) {
+                Some(Reason::Focus) => "focus",
+                Some(Reason::Obscured) => "obscured",
+                Some(Reason::WindowMoved) => "window_moved",
+                Some(Reason::Offscreen) => "offscreen",
+                Some(_) => "blocked",
+                None => "capture_failed",
+            });
             if let Some(code) = visibility_reason(reason) {
                 diag::blocked(Feature::Experience, code);
             }
             state.report(token, reason);
             thread::park_timeout(Duration::from_millis(250))
+        } else {
+            let next = state.gate.load(SeqCst);
+            edges.feeding.trace.stop(if next & FEEDING == 0 {
+                "disabled"
+            } else {
+                "task_changed"
+            });
         }
     }
 }
@@ -1885,7 +2008,7 @@ mod tests {
             let f = &mut edges.feeding;
             let icons = feed::Icons { running, cup };
             let available = f.readiness.observe_sample(icons, at(ms), hungry);
-            let action = f.decide(hungry, false, true, &available);
+            let action = f.decide(hungry, false, true, &available, at(ms));
             (action, available.confirmed)
         };
         assert_eq!(
@@ -1905,6 +2028,7 @@ mod tests {
             step(&mut edges, 240, true, true, false),
             (FeedAction::Press, false)
         );
+        edges.feeding.last_down = Some(at(240));
         edges.feeding.finish(input::FeedResult::Handled);
         assert_eq!(
             step(&mut edges, 320, false, true, true),
@@ -1918,7 +2042,7 @@ mod tests {
         }
     }
     #[test]
-    fn feeding_repeats_on_every_new_frame_until_clear_or_empty() {
+    fn feeding_requires_a_new_frame_at_or_after_each_200ms_deadline() {
         for empty in [false, true] {
             let mut f = Feeding::default();
             let start = Instant::now();
@@ -1930,35 +2054,43 @@ mod tests {
                 let a = f
                     .readiness
                     .observe_sample(icons, start + Duration::from_millis(ms), low);
-                let action = f.decide(low, missing, true, &a);
+                let captured = start + Duration::from_millis(ms);
+                let action = f.decide(low, missing, true, &a, captured);
                 if action == FeedAction::Press {
+                    f.last_down = Some(captured);
                     f.finish(input::FeedResult::Handled);
                 }
                 action
             };
-            for ms in [0, 51, 102, 153] {
+            for ms in [0, 200, 425] {
                 assert_eq!(step(ms, true, ms == 0, false), FeedAction::Press);
+                for offset in [51, 130, 199] {
+                    assert_eq!(
+                        step(ms + offset, true, false, false),
+                        FeedAction::Cooldown(start + Duration::from_millis(ms + 200))
+                    );
+                }
             }
             assert_eq!(
-                step(204, empty, false, empty),
+                step(625, empty, false, empty),
                 if empty {
                     FeedAction::Notify
                 } else {
                     FeedAction::None
                 }
             );
-            for ms in [260, 320] {
+            for ms in [680, 740] {
                 assert_eq!(step(ms, true, false, false), FeedAction::None);
             }
             assert_eq!(
-                step(380, true, true, false),
+                step(800, true, true, false),
                 if empty {
                     FeedAction::None
                 } else {
                     FeedAction::Press
                 }
             );
-            assert_eq!(step(440, true, true, false), FeedAction::Press);
+            assert_eq!(step(1000, true, true, false), FeedAction::Press);
         }
     }
     #[test]

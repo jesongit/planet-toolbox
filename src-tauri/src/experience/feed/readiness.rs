@@ -41,8 +41,8 @@ impl Readiness {
         self.pending = true;
         self.missed_low = false;
     }
-    pub(crate) fn observe(&mut self, frame: &[u8], captured: Instant, low: bool) -> Availability {
-        self.observe_sample(read(frame), captured, low)
+    pub(crate) fn pending(&self) -> bool {
+        self.pending
     }
     pub(crate) fn observe_sample(
         &mut self,

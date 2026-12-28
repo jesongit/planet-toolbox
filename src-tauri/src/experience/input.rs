@@ -4,7 +4,8 @@
 use super::reel::Frame;
 use super::reel::{Action, Camera, Reel, Sample};
 use super::{
-    Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, FEED_HOLD_MS, MAX_AGE,
+    Control, Game, Pulse, Reservation, SeqCst, CLOSED, ENABLED, FAULT, FEED_HOLD_MS, FEED_INTERVAL,
+    MAX_AGE,
 };
 use crate::diagnostics::{self as diag, Feature, Reason};
 use std::{
@@ -432,6 +433,7 @@ fn unix_ms() -> u64 {
 
 fn press_feed(
     lease: &Reservation<'_>,
+    last_down: &mut Option<Instant>,
     mut send: impl FnMut(u16, &[u32]) -> u32,
     valid: impl Fn() -> bool,
     now: impl Fn() -> Instant,
@@ -448,7 +450,7 @@ fn press_feed(
                 down_unix_ms: None,
                 up_unix_ms: None,
                 hold_ms: FEED_HOLD_MS,
-                interval_ms: 0,
+                interval_ms: FEED_INTERVAL.as_millis() as u64,
                 actual_hold_ms: None,
                 up_attempts: 0,
                 interrupted: false,
@@ -458,6 +460,7 @@ fn press_feed(
     }
     let mut key = HeldKey::new(lease.0, ActionKey::Feed, send);
     let start = now();
+    *last_down = Some(start);
     let down_unix_ms = debug.then(unix_ms);
     let deadline = start + Duration::from_millis(FEED_HOLD_MS);
     let interrupted = loop {
@@ -477,7 +480,7 @@ fn press_feed(
             down_unix_ms,
             up_unix_ms: released.then(unix_ms),
             hold_ms: FEED_HOLD_MS,
-            interval_ms: 0,
+            interval_ms: FEED_INTERVAL.as_millis() as u64,
             actual_hold_ms: released.then(|| now().duration_since(start).as_millis() as u64),
             up_attempts: key.attempts,
             interrupted,
@@ -486,7 +489,12 @@ fn press_feed(
     result
 }
 
-pub(super) fn perform_feed(lease: &Reservation<'_>, game: &Game, captured: Instant) -> FeedResult {
+pub(super) fn perform_feed(
+    lease: &Reservation<'_>,
+    game: &Game,
+    captured: Instant,
+    last_down: &mut Option<Instant>,
+) -> FeedResult {
     if !game.valid_for_feed() {
         diag::blocked(Feature::Feed, game.invalid_reason());
         return FeedResult::Deferred;
@@ -504,6 +512,7 @@ pub(super) fn perform_feed(lease: &Reservation<'_>, game: &Game, captured: Insta
     }
     press_feed(
         lease,
+        last_down,
         send_key,
         || (unsafe { GetForegroundWindow() == game.hwnd }) && game.valid_for_feed(),
         Instant::now,
@@ -1418,15 +1427,17 @@ mod tests {
         ));
     }
     #[test]
-    fn feed_holds_for_fifty_ms_then_allows_the_next_fresh_frame() {
+    fn feed_interval_includes_the_fifty_ms_hold() {
         let state = Control::default();
         state.update(|_| ENABLED);
         let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
         let start = Instant::now();
         let at = Cell::new(start);
         let mut events = vec![];
+        let mut feed = super::super::Feeding::default();
         let result = press_feed(
             &lease,
+            &mut feed.last_down,
             |vk, flags| {
                 assert_eq!(vk, VK_Z);
                 events.push((at.get().duration_since(start), flags.to_vec()));
@@ -1445,17 +1456,21 @@ mod tests {
             ]
         );
         assert!(!state.z_down.load(SeqCst));
-        let mut feed = super::super::Feeding::default();
+        assert_eq!(feed.last_down, Some(start));
         feed.finish(result);
-        let next = feed.readiness.observe_sample(
-            Default::default(),
-            at.get() + Duration::from_millis(1),
-            true,
-        );
-        assert_eq!(
-            feed.decide(true, false, true, &next),
-            super::super::FeedAction::Press
-        );
+        use super::super::FeedAction;
+        let due = start + Duration::from_millis(200);
+        for (ms, expected) in [
+            (51, FeedAction::Cooldown(due)),
+            (199, FeedAction::Cooldown(due)),
+            (200, FeedAction::Press),
+        ] {
+            let captured = start + Duration::from_millis(ms);
+            let next = feed
+                .readiness
+                .observe_sample(Default::default(), captured, true);
+            assert_eq!(feed.decide(true, false, true, &next, captured), expected);
+        }
     }
     #[test]
     fn invalidated_lease_defers_feed_before_key_down() {
@@ -1464,7 +1479,14 @@ mod tests {
         let lease = state.reserve(state.gate.load(SeqCst)).unwrap();
         state.update(|v| v & !ENABLED);
         assert_eq!(
-            press_feed(&lease, |_, _| panic!(), || true, Instant::now, |_| panic!()),
+            press_feed(
+                &lease,
+                &mut None,
+                |_, _| panic!(),
+                || true,
+                Instant::now,
+                |_| panic!()
+            ),
             FeedResult::Deferred
         );
         assert!(!state.z_down.load(SeqCst));
@@ -1484,6 +1506,7 @@ mod tests {
         assert_eq!(
             press_feed(
                 &lease,
+                &mut None,
                 &mut send,
                 || at.get() == start,
                 || at.get(),
@@ -1535,7 +1558,9 @@ mod tests {
                 u32::from(attempts == 3 && ups == 2)
             };
             let result = match key {
-                ActionKey::Feed => press_feed(&lease, send, || true, Instant::now, |_| panic!()),
+                ActionKey::Feed => {
+                    press_feed(&lease, &mut None, send, || true, Instant::now, |_| panic!())
+                }
                 ActionKey::Vault => press_vault(&lease, KeyState::Free, send),
             };
             assert_eq!(result, expected);

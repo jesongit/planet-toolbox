@@ -70,6 +70,8 @@ pub(crate) mod assist {
     pub(crate) const PULSE_POLL: Duration = Duration::from_millis(4);
     // Each new press requires a fresh HUD sample captured after release.
     pub(crate) const FEED_HOLD_MS: u64 = 50;
+    // Minimum time between accepted Z key-downs, including the hold.
+    pub(crate) const FEED_INTERVAL: Duration = Duration::from_millis(200);
 }
 
 pub(crate) mod capture {

@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 fn service(root: &Path) -> Service {
     Service::new(Some(root.to_owned()), Arc::default())
 }
-fn read(path: &Path) -> Vec<Value> {
+pub(super) fn read(path: &Path) -> Vec<Value> {
     fs::read_to_string(path)
         .unwrap()
         .lines()
@@ -403,7 +403,7 @@ fn feed_press_log_is_opt_in_and_preserves_pairs_across_samples() {
         down_unix_ms: Some(down),
         up_unix_ms: Some(down + 50),
         hold_ms: 50,
-        interval_ms: 3000,
+        interval_ms: crate::timing::assist::FEED_INTERVAL.as_millis() as u64,
         actual_hold_ms: Some(50),
         up_attempts: 1,
         interrupted: false,
@@ -413,16 +413,22 @@ fn feed_press_log_is_opt_in_and_preserves_pairs_across_samples() {
     assert!(s.set(true).enabled);
     s.metrics.record_feed(press(100));
     s.metrics.counts[Feature::Feed as usize].blocked[Reason::ZHeld as usize].fetch_add(2, Relaxed);
-    s.metrics.record_feed(press(3150));
+    s.metrics.counts[Feature::Feed as usize].blocked[Reason::Cooldown as usize]
+        .fetch_add(1, Relaxed);
+    s.metrics.record_feed(press(300));
     s.stop();
     let records = read(&root.join("logs/toolbox-0.jsonl"));
     assert_eq!(
         records.last().unwrap()["actions"]["feed"]["blocked"],
-        json!({"z_held":2})
+        json!({"z_held":2,"cooldown":1})
     );
     assert_eq!(
         records.last().unwrap()["actions"]["feed"]["presses"],
-        json!([press(100), press(3150)])
+        json!([press(100), press(300)])
+    );
+    assert_eq!(
+        records.last().unwrap()["actions"]["feed"]["presses"][0]["interval_ms"],
+        200
     );
     assert_eq!(s.metrics.drain(), json!({}));
 }
