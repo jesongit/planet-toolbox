@@ -339,6 +339,9 @@ impl Metrics {
             return;
         }
         let (stage, event) = match action {
+            "settings_personal" | "settings_general" | "settings_shortcuts" | "settings_about" => {
+                ("settings", "complete")
+            }
             "radiant_filter"
             | "hybrids_open"
             | "hybrids_filter"

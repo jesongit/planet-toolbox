@@ -32,29 +32,26 @@ watch(() => props.visible, (visible, _, cleanup) => {
 
 <template>
   <div class="planet-settings">
-    <div class="version-row">
-      <span>当前资料 data-{{ planet.active }}</span>
+    <div class="version-row" role="status">
+      <span>游戏资料 <span class="version">data-{{ planet.active }}</span></span>
+      <small v-if="planet.pending">data-{{ planet.pending }} 重启生效</small>
+      <small v-else-if="planet.busy">{{ planet.status }}</small>
+      <small v-else-if="!planet.error && planet.status">已是最新</small>
     </div>
-    <small>资料会在启动后自动检查和下载，新版本将在下次启动时生效。</small>
-    <small v-if="planet.pending" role="status">data-{{ planet.pending }} 已下载，退出并重新打开工具箱后生效。</small>
-    <small v-if="planet.status" role="status">{{ planet.status }}</small>
     <DownloadProgress v-if="planet.progress" label="游戏资料下载进度" :downloaded="planet.progress.downloaded" :total="planet.progress.total" />
-    <small v-if="planet.upgradeRequired" class="warning" role="alert">{{ planet.error }}</small>
-    <small v-else-if="planet.error" class="warning" role="alert">资料检查失败，已保留当前版本。{{ planet.error }}</small>
-    <small v-if="unavailable">暂时无法读取离线图片状态</small>
-    <template v-else-if="images?.total">
-      <small v-if="images.ready === images.total">图片已全部缓存，可离线使用</small>
-      <small v-else>{{ images.retrying ? '离线图片等待重试' : '正在下载离线图片' }}</small>
+    <small v-if="planet.error" class="warning" role="alert">{{ planet.upgradeRequired ? '' : '资料检查失败，已保留当前版本。' }}{{ planet.error }}</small>
+    <small v-if="unavailable" role="status">暂时无法读取离线图片状态</small>
+    <template v-else-if="images?.total && images.ready < images.total">
+      <small v-if="images.retrying" role="status">离线图片等待重试</small>
       <DownloadProgress images label="离线图片缓存进度" :downloaded="images.ready" :total="images.total" />
     </template>
-    <small v-else>正在读取离线图片状态</small>
   </div>
 </template>
 
 <style scoped>
-.planet-settings { overflow-wrap: anywhere; }
-.version-row { display: flex; gap: 6px; align-items: center; justify-content: space-between; flex-wrap: wrap; min-height: 44px; padding: 6px 0; }
-.version-row button { padding: 0 6px; }
-small { display: block; line-height: 1.5; margin-bottom: 6px; }
+.planet-settings { overflow-wrap: anywhere; border-block: 1px solid var(--line-soft); }
+.version-row { display: flex; gap: 4px; align-items: center; justify-content: space-between; flex-wrap: wrap; min-height: 40px; padding: 5px 0; }
+.version { color: var(--ink-2); font-size: 13px; }
+.planet-settings > small { display: block; margin-bottom: 6px; }
 .warning { text-align: left; white-space: pre-wrap; }
 </style>

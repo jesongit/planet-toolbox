@@ -56,7 +56,7 @@ export function recordIdentity(scan: Identity, expectedUid?: string) {
       next.recognizedNick = nick
       next.nick ||= nick
       const kept = next.nick !== nick ? `\n保留发布昵称「${next.nick}」` : ''
-      message = `识别昵称「${nick}」  UID ${next.uid}${kept}\n可在「设置 → 个人信息」核对或纠正`
+      message = `识别昵称「${nick}」  UID ${next.uid}${kept}\n可在「设置 → 个人」核对或纠正`
     }
   } else {
     if (!/^[A-Z0-9]{8}$/.test(scan.starCode)) return '星空码无法确认，未录入'

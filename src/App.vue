@@ -28,6 +28,7 @@ import MarkButtons from './components/MarkButtons.vue'
 import { useJournal } from './components/useJournal'
 import { createNotice } from './notice'
 import { useOfferContact } from './offer-contact'
+import { nextSettingsPage, type SettingsPage } from './settings-pages'
 
 const Islands = defineAsyncComponent(() => import('./Islands.vue'))
 const HybridRoutes = defineAsyncComponent(() => import('./components/HybridRoutes.vue'))
@@ -89,6 +90,7 @@ const valueOf = (item: Item) => marks.value[item.key] ?? 0
 const { navigate, islandView, hybridView, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
 const settingsLoaded = ref(false)
+const settingsPage = ref<SettingsPage>('personal')
 watch(tab, (next, previous) => {
   if (next === 'settings') settingsLoaded.value = true
   if (previous === 'settings' && next !== previous) document.querySelector<HTMLDialogElement>('.backup-panel dialog[open]')?.close()
@@ -220,11 +222,13 @@ function keys(event: KeyboardEvent) {
   if (event.target instanceof HTMLSelectElement && !(event.ctrlKey && key === 'k')) return
   const editing = event.target instanceof HTMLTextAreaElement || (event.target instanceof HTMLInputElement && event.target !== input.value)
     || (event.target instanceof HTMLElement && event.target.isContentEditable)
-  if (key === 'tab' && !editing && !event.ctrlKey && !event.altKey && !event.metaKey && (!event.shiftKey || tab.value === 'atlas')) {
+  if (key === 'tab' && !editing && !event.ctrlKey && !event.altKey && !event.metaKey &&
+      (!event.shiftKey || tab.value === 'atlas' || tab.value === 'settings')) {
     event.preventDefault()
     if (!event.repeat) {
-      if (event.shiftKey) cycleBook()
-      else cyclePage()
+      if (!event.shiftKey) cyclePage()
+      else if (tab.value === 'settings') settingsPage.value = nextSettingsPage(settingsPage.value)
+      else cycleBook()
       focusSearch()
     }
     return
@@ -250,7 +254,7 @@ let exiting = false
 const availableForCapture = () => !disposed && !exiting && !update.installing && !resetting.value
 function previewReset() {
   const request = prepareReset(
-    all => !disposed && !exiting && !update.installing && windowVisible.value && tab.value === 'settings'
+    all => !disposed && !exiting && !update.installing && windowVisible.value && tab.value === 'settings' && settingsPage.value === 'about'
       && (!all || tools.value?.busy === false),
     async () => {
       if (!tools.value) throw Error()
@@ -442,7 +446,7 @@ onUnmounted(() => {
       <Tools ref="tools" v-show="tab === 'tools'" :visible="windowVisible && tab === 'tools'" :resetting="resetting" @notify="notify" />
       <Daily v-if="tab === 'daily'" ref="daily" />
       <Settings v-if="settingsLoaded" :visible="windowVisible && tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
-        :preview-reset="previewReset" :gdi="gdi" :gdi-busy="gdiBusy" @gdi="syncGdi(!gdi.enabled)"
+        v-model:page="settingsPage" :preview-reset="previewReset" :gdi="gdi" :gdi-busy="gdiBusy" @gdi="syncGdi(!gdi.enabled)"
         :island-enabled="islandEnabled" :island-busy="islandBusy" @island="syncIsland(!islandEnabled)"
         :native="native" :pinned="pinned" :busy="busy" @pin="pin" :status="status" :refreshing="refreshing" @theme="switchTheme" @save-opacity="saveOpacity" @refresh="refresh" />
       <template v-if="tab !== 'settings' && tab !== 'daily' && tab !== 'tools'">

@@ -1,6 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { backgroundKeys, foregroundKeys, startupNotice } from '../src/startup.ts'
+import { nextSettingsPage, settingsPages } from '../src/settings-pages.ts'
+
+test('设置二级菜单按个人、常规、快捷键、关于循环，与快捷键说明一致', () => {
+  let current = 'personal'
+  for (const name of ['个人', '常规', '快捷键', '关于']) {
+    assert.equal(settingsPages[current], name)
+    current = nextSettingsPage(current)
+  }
+  assert.equal(current, 'personal')
+  const global = new Map(backgroundKeys)
+  assert.deepEqual([...global.keys()].sort(), [
+    'Alt + B', 'Alt + C', 'Alt + F', 'Alt + Q', 'Alt + S', 'Alt + W', 'Alt + W + W', 'Esc',
+  ])
+  assert.match(global.get('Esc'), /拜访.*自动同意采集/)
+  const local = new Map(foregroundKeys)
+  assert.match(local.get('Shift + Tab'), /更多.*设置/)
+  assert.match(local.get('Esc'), /清空搜索/)
+})
 
 test('Alt+S 仅保存前台游戏原图，独立于 Alt+W 录入和工具箱前台快捷键', () => {
   const shots = backgroundKeys.filter(([key]) => key === 'Alt + S')

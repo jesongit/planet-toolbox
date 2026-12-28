@@ -152,6 +152,27 @@ fn atlas_sort_and_quality_log_only_fixed_codes_when_enabled() {
 }
 
 #[test]
+fn settings_pages_are_opt_in_and_never_log_input_values() {
+    let pages = ["settings_personal", "settings_general", "settings_shortcuts", "settings_about"];
+    let replay = |m: &Metrics| {
+        for (i, page) in pages.iter().enumerate() {
+            m.record_journal(i as u64, page, 0);
+        }
+        m.record_journal(4, "settings_personal_private", 1);
+    };
+    let disabled = Metrics::default();
+    replay(&disabled);
+    assert_eq!(disabled.drain(), json!({}));
+    let events = event_log("journal", replay);
+    assert_eq!(events.len(), pages.len());
+    for (row, page) in events.iter().zip(pages) {
+        assert_eq!(row["stage"], "settings");
+        assert_eq!(row["event"], "complete");
+        assert_eq!(row["reason"], page);
+    }
+}
+
+#[test]
 fn important_log_merges_waits_and_keeps_confirmation_or_stop() {
     let replay = |m: &Metrics| {
         let mut run = ImportantRun::new();

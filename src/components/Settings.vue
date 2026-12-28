@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import CaptureResult from './CaptureResult.vue'
-import { onUnmounted, ref } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import { editProfileField, readLocalProfile, saveProfile, profileError, type LocalProfile, type Profile } from '../shop-publish'
 const personal = ref(readLocalProfile())
 const uidDraft = ref(personal.value?.uid)
@@ -36,10 +36,11 @@ function persist(value: LocalProfile) {
   }
 }
 import BackupPanel from '../BackupPanel.vue'
-import type { ResetRequest } from '../journal-actions'
+import { journalTrace, type ResetRequest } from '../journal-actions'
+import { settingsPages, type SettingsPage } from '../settings-pages'
 const backupPanel = ref<InstanceType<typeof BackupPanel>>()
 import DiagnosticsSettings from './DiagnosticsSettings.vue'
-import { update, updateBusy, checkUpdate, downloadNodes, downloadUpdate, installUpdate, mib, toggleAutomatic } from '../updates'
+import { available, update, updateBusy, checkUpdate, downloadNodes, downloadUpdate, installUpdate, mib, toggleAutomatic } from '../updates'
 import DownloadProgress from './DownloadProgress.vue'
 import PlanetSettings from './PlanetSettings.vue'
 import changelog from '../../CHANGELOG.md?raw'
@@ -48,7 +49,11 @@ import type { Marks, SyncRestore } from '../backup'
 import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
 
-defineProps<{ previewReset: () => ResetRequest; visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: SyncRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
+const props = defineProps<{ previewReset: () => ResetRequest; visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: SyncRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
+const page = defineModel<SettingsPage>('page', { required: true })
+watch(() => props.visible && page.value, current => {
+  if (current) journalTrace()(`settings_${current}`)
+}, { immediate: true })
 const showVersion = ref(false)
 const prefs = defineModel<Preferences>({ required: true })
 const opacity = defineModel<number>('opacity', { required: true })
@@ -57,76 +62,102 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
 </script>
 <template>
   <section class="settings" aria-label="工具箱设置">
-    <h2>个人信息</h2>
-    <div class="group personal">
-      <template v-if="personal">
-        <template v-for="[key,name] in fields" :key="key">
-          <label class="pref">{{ name }}
-            <input type="text" :value="personal[key]" placeholder="未录入"
-              @input="editProfile(key, $event)" @compositionend="editProfile(key, $event)" />
+    <div class="subnav" role="group" aria-label="设置分类">
+      <button v-for="(label, id) in settingsPages" :key="id" :aria-pressed="page === id" @click="page = id">
+        {{ label }}<span v-if="id === 'about' && available" aria-label="有新版本"> •</span>
+      </button>
+    </div>
+    <div v-show="page === 'personal'" class="settings-panel personal-panel">
+      <h2>个人信息</h2>
+      <div class="group personal">
+        <template v-if="personal">
+          <template v-for="[key,name] in fields" :key="key">
+            <label class="pref">{{ name }}
+              <input type="text" :value="personal[key]" placeholder="未录入"
+                @input="editProfile(key, $event)" @compositionend="editProfile(key, $event)" />
+            </label>
+            <div v-if="key === 'nick' && personal.recognizedNick" class="review">
+              <small role="status">识别「{{ personal.recognizedNick }}」· {{ personal.reviewed ? '已核对' : '待核对' }}</small>
+              <button v-if="!personal.reviewed && personal.nick" class="refresh" @click="reviewNickname()">确认当前昵称</button>
+              <button v-if="personal.nick !== personal.recognizedNick" class="refresh" @click="reviewNickname(true)">采用识别值</button>
+            </div>
+          </template>
+          <label class="pref">UID
+            <input v-model="uidDraft" type="text" inputmode="numeric" placeholder="未录入"
+              @change="editProfile('uid', $event)" @keydown.enter="!$event.isComposing && ($event.target as HTMLInputElement).blur()" />
           </label>
-          <div v-if="key === 'nick' && personal.recognizedNick" class="review">
-            <small role="status">识别「{{ personal.recognizedNick }}」· {{ personal.reviewed ? '已核对' : '待核对' }}</small>
-            <button v-if="!personal.reviewed && personal.nick" class="refresh" @click="reviewNickname()">确认当前昵称</button>
-            <button v-if="personal.nick !== personal.recognizedNick" class="refresh" @click="reviewNickname(true)">采用识别值</button>
-          </div>
+          <small v-if="personal.uid && uidDraft !== personal.uid" class="warning" role="alert">更换 UID 会清空昵称和星空码</small>
+          <small v-else>商店 Alt+W 会公开昵称、星空码、UID 和本页商品</small>
+          <small v-if="problem" class="warning" role="alert">{{ problem }}</small>
         </template>
-        <label class="pref">UID
-          <input v-model="uidDraft" type="text" inputmode="numeric" placeholder="未录入"
-            @change="editProfile('uid', $event)" @keydown.enter="!$event.isComposing && ($event.target as HTMLInputElement).blur()" />
-        </label>
-        <small v-if="personal.uid && uidDraft !== personal.uid" class="warning" role="alert">更换 UID 会清空昵称和星空码</small>
-        <small v-else>商店 Alt+W 会公开昵称、星空码、UID 和本页商品</small>
-        <small v-if="problem" class="warning" role="alert">{{ problem }}</small>
-      </template>
-      <small v-else class="warning" role="alert">无法读取个人信息，已保留原记录。</small>
-    </div>
-    <h2>手账备份</h2>
-    <div class="group">
-      <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
-      <BackupPanel ref="backupPanel" v-if="personal" :marks="marks" :restore="restore" :personal="personal" :visible="visible" :warning="warning" :blocked="uidDraft !== personal.uid" />
-    </div>
-    <h2>界面显示</h2>
-    <div class="group">
-      <div class="pref">主题<div class="pair">
-        <button :aria-pressed="!night" @click="night && $emit('theme')">日间</button>
-        <button :aria-pressed="night" @click="!night && $emit('theme')">夜间</button>
-      </div></div>
-      <label class="pref">背景不透明度<span class="slider"><input v-model.number="opacity" aria-label="设置背景不透明度" type="range" min="30" max="100" @change="$emit('saveOpacity')" />{{ opacity }}%</span></label>
-      <div v-if="native" class="pref">窗口置顶<button role="switch" aria-label="窗口置顶" :disabled="busy" :aria-checked="pinned" @click="$emit('pin')" /></div>
-      <div v-if="native" class="pref" :title="gdi.forced ? '正常启动后恢复原有设置' : '开启后，WGC 采集失败时可使用 GDI 备用采集'">
-        {{ gdi.forced ? '本次强制使用 GDI' : !gdi.readable && !gdiBusy ? 'GDI 备用设置不可用' : 'GDI 备用采集' }}
-        <button role="switch" aria-label="GDI 备用采集" :disabled="gdiBusy || gdi.forced || !gdi.readable" :aria-checked="gdi.enabled || gdi.forced" @click="$emit('gdi')" />
+        <small v-else class="warning" role="alert">无法读取个人信息，已保留原记录。</small>
       </div>
-      <div v-if="native" class="pref" title="关闭后仍会显示临时提醒">常驻顶部悬浮窗<button role="switch" aria-label="常驻顶部悬浮窗" :disabled="islandBusy" :aria-checked="islandEnabled" @click="$emit('island')" /></div>
+      <h2>手账备份</h2>
+      <div class="group">
+        <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
+        <BackupPanel ref="backupPanel" v-if="personal" :marks="marks" :restore="restore" :personal="personal" :visible="visible && page === 'personal'" :warning="warning" :blocked="uidDraft !== personal.uid" />
+      </div>
     </div>
-    <h2>速查</h2>
-    <div class="group">
-      <div class="pref">显示最近查看<button role="switch" aria-label="显示最近查看" :aria-checked="prefs.showRecent" @click="prefs.showRecent = !prefs.showRecent" /></div>
+    <div v-show="page === 'general'" class="settings-panel general-panel">
+      <div class="group">
+        <div class="pref">主题<div class="pair">
+          <button :aria-pressed="!night" @click="night && $emit('theme')">日间</button>
+          <button :aria-pressed="night" @click="!night && $emit('theme')">夜间</button>
+        </div></div>
+        <label class="pref">背景不透明度<span class="slider"><input v-model.number="opacity" aria-label="设置背景不透明度" type="range" min="30" max="100" @change="$emit('saveOpacity')" />{{ opacity }}%</span></label>
+        <div v-if="native" class="pref">窗口置顶<button role="switch" aria-label="窗口置顶" :disabled="busy" :aria-checked="pinned" @click="$emit('pin')" /></div>
+        <div v-if="native" class="pref" :title="gdi.forced ? '正常启动后恢复原有设置' : '开启后，WGC 采集失败时可使用 GDI 备用采集'">
+          {{ gdi.forced ? '本次强制使用 GDI' : !gdi.readable && !gdiBusy ? 'GDI 备用设置不可用' : 'GDI 备用采集' }}
+          <button role="switch" aria-label="GDI 备用采集" :disabled="gdiBusy || gdi.forced || !gdi.readable" :aria-checked="gdi.enabled || gdi.forced" @click="$emit('gdi')" />
+        </div>
+        <div v-if="native" class="pref" title="关闭后仍会显示临时提醒">常驻顶部悬浮窗<button role="switch" aria-label="常驻顶部悬浮窗" :disabled="islandBusy" :aria-checked="islandEnabled" @click="$emit('island')" /></div>
+        <div class="pref">显示最近查看<button role="switch" aria-label="显示最近查看" :aria-checked="prefs.showRecent" @click="prefs.showRecent = !prefs.showRecent" /></div>
+        <label class="pref">市场自动刷新<select v-model.number="prefs.minutes" aria-label="市场自动刷新">
+          <option v-for="n in [5,10,15]" :key="n" :value="n">{{ n === 5 ? '5 分钟（商店 10 分钟）' : `每 ${n} 分钟` }}</option>
+        </select></label>
+        <div class="pref market-status"><small role="status">{{ status || '等待更新' }}</small><button class="refresh" :disabled="refreshing" @click="$emit('refresh')">{{ refreshing ? '刷新中…' : '↻ 立即刷新' }}</button></div>
+      </div>
     </div>
-    <h2>市场</h2>
-    <div class="group">
-      <label class="pref">自动刷新<select v-model.number="prefs.minutes" aria-label="自动刷新">
-        <option v-for="n in [5,10,15]" :key="n" :value="n">{{ n === 5 ? '5 分钟（商店 10 分钟）' : `每 ${n} 分钟` }}</option>
-      </select></label>
-      <div class="pref"><small role="status">{{ status || '等待更新' }}</small><button class="refresh" :disabled="refreshing" @click="$emit('refresh')">{{ refreshing ? '刷新中…' : '↻ 立即刷新' }}</button></div>
+    <div v-show="page === 'shortcuts'" class="settings-panel shortcuts-panel">
+      <h2>游戏与全局</h2>
+      <div class="group">
+        <div v-for="[key, text, detail] in backgroundKeys" :key="key" class="pref" :title="detail">
+          <kbd>{{ key }}</kbd>{{ text }}
+        </div>
+        <div v-if="native && !screenshotReady" class="warning" role="alert">{{ screenshotWarning }}</div>
+        <div v-if="native && !hotkey" class="warning" role="alert">Alt+Q 不可用，可从托盘打开，检查占用后重启</div>
+        <div v-if="native && !cookingReady" class="warning" role="alert">{{ cookingWarning }}</div>
+        <div v-if="native && !captureReady" class="warning" role="alert">Alt+W 被占用，单次和持续录入均不可用</div>
+        <details v-if="lastCapture" class="last-capture"><summary>上次截图结果</summary><p class="capture-result" tabindex="0" aria-label="完整截图结果，可左右滚动"><CaptureResult :text="lastCapture" /></p></details>
+      </div>
+      <h2>工具箱内</h2>
+      <div class="group">
+        <div v-for="[key, text] in foregroundKeys" :key="key" class="pref"><kbd>{{ key }}</kbd>{{ text }}</div>
+      </div>
     </div>
-    <template v-if="native">
-      <h2>游戏资料</h2>
-      <PlanetSettings class="group" :visible="visible" />
+    <div v-show="page === 'about'" class="settings-panel about-panel">
+      <template v-if="native">
+        <h2>诊断</h2>
+        <DiagnosticsSettings :native="native" :visible="visible && page === 'about'" />
+      </template>
       <h2>版本与更新</h2>
       <div class="group updates">
         <div class="pref update-header">
           <span>星笺工具箱 <button class="version" title="更新记录与第三方许可" :aria-label="`v${update.version} 更新记录与第三方许可`" :aria-expanded="showVersion" @click="showVersion = !showVersion">v{{ update.version }}</button></span>
-          <div class="update-actions">
+          <div v-if="native" class="update-actions">
             <button v-if="update.release?.available" class="refresh install" :disabled="updateBusy" @click="installUpdate">{{ update.installing ? '更新中…' : '更新并重启' }}</button>
             <button class="refresh" :disabled="updateBusy" @click="checkUpdate()">{{ update.checking ? '检查中…' : '检查更新' }}</button>
           </div>
         </div>
         <small v-if="update.installError" class="warning" role="alert" @vue:mounted="$event.el?.scrollIntoView({ block: 'nearest' })">更新未完成。{{ update.installError }}</small>
         <small v-if="update.recovery" class="warning" role="alert">{{ update.recovery }}</small>
-        <small v-if="update.status" role="status">{{ update.status }}</small>
+        <div v-if="update.status || update.checked" class="check-status">
+          <small v-if="update.status" role="status">{{ update.status }}</small>
+          <small v-if="update.checked">上次检查 {{ update.checked }}</small>
+        </div>
         <DownloadProgress v-if="update.installing && update.progress" label="更新下载进度" :downloaded="update.progress.downloaded" :total="update.progress.total" />
+        <PlanetSettings v-if="native" :visible="visible && page === 'about'" />
+        <div v-if="native" class="pref">后台自动检查<button role="switch" aria-label="后台自动检查更新" :aria-checked="update.automatic" @click="toggleAutomatic" /></div>
         <div v-if="update.release && downloadNodes.length" class="manual-download" role="group" aria-label="手动下载">
           <div class="manual-heading">手动下载 v{{ update.release.version }}<small>仅保存，不安装</small></div>
           <div class="nodes">
@@ -147,32 +178,15 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
           <small>烹饪模板 · MaaPetit v0.2.6-beta.3 · AGPL-3.0</small>
           <pre tabindex="0" aria-label="识别模板许可全文">{{ cookingLicense }}</pre>
         </div>
-        <div class="pref">后台自动检查<button role="switch" aria-label="后台自动检查更新" :aria-checked="update.automatic" @click="toggleAutomatic" /></div>
         <template v-if="update.release?.available">
           <small><template v-if="update.release.size > 0">更新包 {{ mib(update.release.size) }} · </template>成功后清理本次回滚备份</small>
           <p class="capture-result">{{ update.release.notes }}</p>
         </template>
-        <small v-if="update.checked">上次检查 {{ update.checked }}</small>
       </div>
-      <h2>本机存储</h2>
-      <StorageSettings :visible="visible" :installing="update.installing" :blocked="!!backupPanel?.busy" :preview-reset="previewReset" />
-      <h2>诊断</h2>
-      <DiagnosticsSettings :native="native" :visible="visible" />
-    </template>
-    <h2>快捷键 · 工具箱收起或在后台</h2>
-    <div class="group">
-      <div v-for="[key, text, detail] in backgroundKeys" :key="key" class="pref" :title="detail">
-        <kbd>{{ key }}</kbd>{{ text }}
-      </div>
-      <div v-if="native && !screenshotReady" class="warning" role="alert">{{ screenshotWarning }}</div>
-      <div v-if="native && !hotkey" class="warning" role="alert">Alt+Q 不可用，可从托盘打开，检查占用后重启</div>
-      <div v-if="native && !cookingReady" class="warning" role="alert">{{ cookingWarning }}</div>
-      <div v-if="native && !captureReady" class="warning" role="alert">Alt+W 被占用，单次和持续录入均不可用</div>
-      <details v-if="lastCapture" class="last-capture"><summary>上次截图结果</summary><p class="capture-result" tabindex="0" aria-label="完整截图结果，可左右滚动"><CaptureResult :text="lastCapture" /></p></details>
-    </div>
-    <h2>快捷键 · 工具箱在前台</h2>
-    <div class="group">
-      <div v-for="[key, text] in foregroundKeys" :key="key" class="pref"><kbd>{{ key }}</kbd>{{ text }}</div>
+      <template v-if="native">
+        <h2>本机存储</h2>
+        <StorageSettings :visible="visible && page === 'about'" :installing="update.installing" :blocked="!!backupPanel?.busy" :preview-reset="previewReset" />
+      </template>
     </div>
   </section>
 </template>
@@ -181,7 +195,15 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
 .review button { margin: 0 6px 4px 0; }
 .personal input { cursor: text; width: 70%; min-width: 0; height: 29px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 8px; font-size: 13px; }
 .personal small { display: block; padding: 5px 0 10px; line-height: 1.55; }
-.browse .settings { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 0 5px 10px 1px; }
+.browse .settings { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; }
+.subnav { flex: none; }
+.settings-panel { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 0 3px 8px 1px; }
+.settings-panel > h2:first-of-type { margin-top: 1px; }
+.market-status { flex-wrap: wrap; padding: 5px 0; }
+.market-status small { flex: 1 1 150px; overflow-wrap: anywhere; }
+.market-status button { margin-left: auto; }
+.shortcuts-panel .pref { min-height: 28px; font-size: 13px; }
+.shortcuts-panel kbd { flex: none; font-size: 12px; }
 h2 { font-size: 13px; margin: 12px 5px 6px; color: var(--ink-2); }
 .group { padding: 0 12px; background: color-mix(in srgb, var(--paper-card) 82%, transparent); border: 1px solid var(--line-soft); border-radius: 15px; }
 .pref, .slider, .pair { display: flex; align-items: center; }
@@ -199,7 +221,7 @@ select { padding: 4px 8px; color: var(--ink); }
 .settings :deep(button[aria-checked=true])::after { transform: translateX(16px); }
 small, p { color: var(--ink-2); font-size: 12px; }
 .capture-result { white-space: pre-line; text-align: left; line-height: 1.6; color: var(--ink); }
-.updates { padding-bottom: 9px; overflow-wrap: anywhere; }
+.updates { padding-bottom: 2px; overflow-wrap: anywhere; }
 .updates small { display: block; margin: 4px 0; line-height: 1.5; }
 .last-capture .capture-result { white-space: pre; overflow-x: auto; padding-bottom: 4px; }
 .version { padding: 0 2px; color: var(--blue-ink); text-decoration: underline; text-underline-offset: 3px; }
@@ -213,7 +235,8 @@ small, p { color: var(--ink-2); font-size: 12px; }
 .update-actions button { padding: 0 6px; }
 .updates .install { background: var(--yellow-soft); color: var(--ink); }
 .updates .warning { text-align: left; white-space: pre-wrap; }
-.manual-download { border-block: 1px solid var(--line-soft); padding: 8px 0 10px; }
+.check-status { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 0 8px; padding-bottom: 4px; }
+.manual-download { border-top: 1px solid var(--line-soft); padding: 6px 0 8px; }
 .manual-heading, .nodes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .manual-heading { font-size: 13px; justify-content: space-between; margin-bottom: 5px; }
 .nodes button { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; max-width: 100%; padding: 4px 9px; background: var(--paper-warm); white-space: normal; }

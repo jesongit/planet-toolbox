@@ -1,7 +1,9 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import type { AtlasSort } from './atlas-sort.ts'
+import type { SettingsPage } from './settings-pages.ts'
 
 type JournalAction = 'radiant_filter' | 'preview' | 'cancelled' | 'atlas' | 'all' | 'busy'
+  | `settings_${SettingsPage}`
   | `atlas_sort_${AtlasSort}` | 'atlas_quality_full' | 'atlas_quality_partial' | 'atlas_quality_missing'
   | 'badge_max' | 'badge_perfect' | 'badge_saved' | 'badge_unsaved' | 'badge_stale'
   | 'hybrids_open' | 'hybrids_empty' | 'hybrids_filter' | 'hybrids_all'
