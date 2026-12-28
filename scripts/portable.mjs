@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { version } from './version.mjs'
+import { buildModule, checkModule, configurePaths } from './portable-config.mjs'
 
 const v = version(), sign = process.argv.includes('--sign')
 if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('请在 Windows x64 构建')
@@ -12,13 +13,17 @@ const exe = 'src-tauri/target/release/toolbox.exe'
 // Make sure an external Cargo target or feature override cannot select stale test output.
 delete process.env.CARGO_TARGET_DIR
 delete process.env.TAURI_CONFIG
+const root = buildModule(sign)
+if (root) process.env.TOOLBOX_MODULE_DIR = root
 if (sign) {
   if (readFileSync('CHANGELOG.md','utf8').split(/\r?\n/)[0] !== `星笺工具箱 ${v}`) throw Error('请更新日志')
   pnpm('test')
   run('cargo', 'test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', ...(process.env.TOOLBOX_TEST_TARGET ? ['--target-dir',process.env.TOOLBOX_TEST_TARGET] : []))
 }
+configurePaths(root)
 pnpm('tauri', 'build', '--no-bundle', '--', '--locked')
 const image = readFileSync(exe)
+if (root) checkModule(image, root)
 const keys = ['update', 'planet-data', 'distributor'].map(name =>
   readFileSync(`src-tauri/${name}.pub`, 'ascii').trim())
 if (keys.some(key => !key || !image.includes(key)) ||
