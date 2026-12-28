@@ -375,7 +375,7 @@ fn visitor_replay() {
             panic!("icon {w}")
         };
         assert!((120..140).contains(&x) && (33..53).contains(&y));
-        assert_eq!(detect(Step::Closed, home, 1), Some(Action::Done));
+        assert_eq!(close::Signal::read(home), close::Signal::Home);
         assert_eq!(detect(Step::List, home, 0), None);
         assert_eq!(detect(Step::Confirm, off, 1), None);
         assert_eq!(
@@ -664,4 +664,139 @@ fn policy_edit_cancels_pending_input_and_failed_edits_retain_the_list() {
         .configure(settings, |_| panic!("must not overwrite"))
         .is_err());
     assert!(!damaged.status().gather);
+}
+
+#[test]
+fn close_waits_for_two_new_frames_per_retry_with_one_deadline() {
+    use close::{Check, Signal::*};
+    let start = Instant::now();
+    let mut check = Check::new(start);
+    let deadline = check.deadline;
+    let mut sent = start;
+    for _ in 0..3 {
+        let ready = sent + crate::timing::gather::CLOSE_RETRY;
+        assert_eq!(check.observe(Panel, ready - pace::SAMPLE, |_| {}), None);
+        assert_eq!(check.observe(Panel, ready, |_| {}), None);
+        let at = ready + pace::SAMPLE;
+        assert_eq!(check.observe(Panel, at, |_| {}), Some(Action::Close));
+        assert_eq!(check.timeout(), "timeout_close_visible");
+        sent = at + pace::HOVER;
+        check.sent(sent);
+        assert_eq!(check.deadline, deadline);
+    }
+    assert_eq!(check.observe(Panel, deadline - pace::SAMPLE, |_| {}), None);
+    assert_eq!(check.observe(Panel, deadline, |_| {}), None);
+}
+
+#[test]
+fn interrupted_pairs_and_disappearance_never_authorize_a_stray_click() {
+    use close::{Check, Signal::*};
+    let t = Instant::now();
+    let at = |i| t + pace::STEP / 5 + pace::SAMPLE * i;
+    for gap in [
+        NoFrame, Stale, OwnerUncertain, ButtonUncertain, ListUncertain, Absent,
+    ] {
+        let mut check = Check::new(t);
+        for (i, signal) in [Panel, gap, Panel].into_iter().enumerate() {
+            assert_eq!(check.observe(signal, at(i as u32), |_| {}), None);
+        }
+        assert_eq!(check.observe(Panel, at(3), |_| {}), Some(Action::Close));
+    }
+    for transition in [
+        [Home, OwnerUncertain],
+        [Absent, Absent],
+        [Conflict, ButtonUncertain],
+    ] {
+        let mut check = Check::new(t);
+        for (i, signal) in [Panel, transition[0], transition[1], Panel, Panel, Home]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(check.observe(signal, at(i as u32), |_| {}), None);
+        }
+        assert_eq!(check.observe(Home, at(6), |_| {}), Some(Action::Done));
+    }
+    let mut check = Check::new(t);
+    assert_eq!(check.observe(Panel, at(0), |_| {}), None);
+    assert_eq!(check.observe(Panel, at(0), |_| {}), None);
+    assert_eq!(check.observe(Panel, at(1) + pace::GAP, |_| {}), None);
+    let mut events = vec![];
+    for i in 0..5 {
+        assert_eq!(
+            check.observe(Absent, at(i + 2) + pace::GAP, |s| events.push(s)),
+            None
+        );
+    }
+    assert_eq!(events, ["panel_absent", "retry_disarmed"]);
+    assert_eq!(check.timeout(), "timeout_close_home");
+}
+
+#[test]
+fn incomplete_close_checks_report_the_missing_evidence_without_retrying() {
+    use close::{Check, Signal::*};
+    for (signal, reason, timeout) in [
+        (OwnerUncertain, "owner_uncertain", "timeout_close_owner"),
+        (ButtonUncertain, "close_button_uncertain", "timeout_close_button"),
+        (ListUncertain, "visitor_list_uncertain", "timeout_close_list"),
+    ] {
+        let start = Instant::now();
+        let mut check = Check::new(start);
+        let mut events = vec![];
+        let mut at = start + pace::SETTLE;
+        while at < check.deadline {
+            assert_eq!(check.observe(signal, at, |s| events.push(s)), None);
+            at += pace::SAMPLE;
+        }
+        assert_eq!(events, [reason]);
+        assert_eq!(check.timeout(), timeout);
+    }
+}
+
+#[test]
+#[ignore = "本机 GATHER_PNG_DIR 访客面板、确认框和主界面无损原图"]
+fn native_close_frames() {
+    use close::Signal;
+    let dir = std::path::PathBuf::from(std::env::var_os("GATHER_PNG_DIR").unwrap());
+    let load = |id: &str| {
+        let bytes = std::fs::read(dir.join(format!("星布谷地-20261223-{id}.png"))).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut rgba).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        crate::realtime::scaler::Scaler::new(info.width as usize, info.height as usize)
+            .normalize(&rgba)
+    };
+    let mut panel = load("181708-957");
+    let home = load("181702-047");
+    assert_eq!(Signal::read(&panel), Signal::Panel);
+    assert_eq!(Signal::read(&home), Signal::Home);
+    assert_eq!(Signal::read(&load("171249-937")), Signal::OwnerUncertain);
+    assert_eq!(Signal::read(&load("181717-831")), Signal::Conflict);
+    // Transfer only the existing 3 from the right side of the counter.
+    for y in 254..269 {
+        panel.copy_within(
+            (1280 * y + 395) * 4..(1280 * y + 406) * 4,
+            (1280 * y + 376) * 4,
+        );
+    }
+    panel[280 * 5120..354 * 5120].fill(0);
+    assert!(notice::full(&panel));
+    assert_eq!(Signal::read(&panel), Signal::Panel);
+    let mut no_list = panel.clone();
+    no_list[254 * 5120..269 * 5120].fill(0);
+    assert_eq!(Signal::read(&no_list), Signal::ListUncertain);
+    let mut conflict = panel.clone();
+    conflict[..70 * 5120].copy_from_slice(&home[..70 * 5120]);
+    assert_eq!(Signal::read(&conflict), Signal::Conflict);
+    for y in 88..94 {
+        panel[(y * 1280 + 399) * 4..(y * 1280 + 407) * 4].fill(65);
+    }
+    assert!(!vision::close_button(&panel));
+    assert_eq!(Signal::read(&panel), Signal::ButtonUncertain);
+    for y in 85..88 {
+        panel[(y * 1280 + 399) * 4..(y * 1280 + 407) * 4].fill(65);
+    }
+    assert_eq!(Signal::read(&panel), Signal::Absent);
 }

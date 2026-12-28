@@ -275,6 +275,31 @@ pub(super) struct Row {
     pub enabled: bool,
 }
 
+pub(super) const PANEL_CLOSE: (i32, i32) = (408, 94);
+
+// Full 26×26 X and its negative space, green > 155 at (395,81) after
+// normalizing the lossless 2026-12-23 18:17:08.957 owner panel to 720p.
+const CLOSE_MASK: [u32; 26] = [
+    0x0, 0x0, 0x7c01f0, 0xff03f8, 0xff8ff8, 0x1fffffc, 0x1fffffc, 0xfffffc, 0xfffff8, 0x7ffff0,
+    0x7ffff0, 0x3fffe0, 0x1fffc0, 0x1fffe0, 0x3fffe0, 0x7ffff0, 0xfffff8, 0xfffff8, 0x1fffffc,
+    0x1fffffc, 0xffcffc, 0xff07f8, 0x7e01f0, 0x0, 0x0, 0x0,
+];
+
+pub(super) fn close_button(p: &[u8]) -> bool {
+    let f = Frame(p);
+    let mut errors = [0u32; 4];
+    for (dy, mask) in CLOSE_MASK.iter().enumerate() {
+        let row = (0..26).fold(0u32, |bits, dx| {
+            bits | (u32::from(f.g(395 + dx, 81 + dy) > 155) << dx)
+        });
+        let diff = row ^ mask;
+        let band = if dy < 13 { 0 } else { 2 };
+        errors[band] += (diff & 0x1fff).count_ones();
+        errors[band + 1] += (diff >> 13).count_ones();
+    }
+    errors.iter().all(|&n| n <= 9) && errors.iter().sum::<u32>() <= 24
+}
+
 pub(super) fn owner(p: &[u8]) -> bool {
     let f = Frame(p);
     // Top X and the hollow settings gear distinguish the owner's panel from

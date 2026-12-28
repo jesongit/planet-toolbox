@@ -1,4 +1,5 @@
 //! One pass per arrival banner or friend summary, using only fresh foreground frames.
+mod close;
 mod feedback;
 mod notice;
 mod templates;
@@ -198,7 +199,8 @@ impl Review {
             Step::Icon => {
                 return visit::multiplayer_icon(p).map(|(x, y)| Self::new(Action::Open(x, y)))
             }
-            Step::Closed => return visit::multiplayer_icon(p).map(|_| Self::new(Action::Done)),
+            // Only close::Check can authorize a retry or confirm the return.
+            Step::Closed => return None,
             Step::Confirm if vision::confirm(p) => return Some(Self::new(Action::Allow)),
             _ => {}
         }
@@ -303,7 +305,7 @@ struct Run {
 }
 
 // A pointer miss precedes SendInput. Only this condition permits one fresh
-// attempt at the icon. Never repeat a sent click or a switch operation.
+// attempt at the icon. Never repeat an icon click or a switch operation.
 #[derive(Default)]
 struct IconRetry {
     waiting: bool,
@@ -370,6 +372,7 @@ impl Run {
         let mut after = Instant::now();
         let icon_deadline = after + pace::STEP;
         let mut retry = IconRetry::default();
+        let mut closing: Option<close::Check> = None;
         let mut pass = Pass::default();
         loop {
             let (_, label, timeout) = self.step.info();
@@ -379,7 +382,9 @@ impl Run {
                 self.feedback.progress(self.step, self.row, list.enabled),
             );
             self.log("search", None);
-            let deadline = if self.step == Step::Icon {
+            let deadline = if let Some(check) = &closing {
+                check.deadline
+            } else if self.step == Step::Icon {
                 icon_deadline
             } else {
                 after + pace::STEP
@@ -392,17 +397,17 @@ impl Run {
                     return Err("interrupted");
                 }
                 if Instant::now() >= deadline {
-                    return Err(
-                        if waiting
-                            && !retry.stable.is_some_and(|(_, t)| {
-                                t.elapsed() >= crate::timing::gather::POINTER_STABLE
-                            })
-                        {
-                            "pointer_moved"
-                        } else {
-                            timeout
-                        },
-                    );
+                    return Err(if let Some(check) = &closing {
+                        check.timeout()
+                    } else if waiting
+                        && !retry.stable.is_some_and(|(_, t)| {
+                            t.elapsed() >= crate::timing::gather::POINTER_STABLE
+                        })
+                    {
+                        "pointer_moved"
+                    } else {
+                        timeout
+                    });
                 }
                 if waiting && !retry.ready(Instant::now(), input.idle_pointer().map_err(failure)?) {
                     previous = None;
@@ -413,10 +418,20 @@ impl Run {
                     continue;
                 }
                 let Some(f) = source.next().map_err(failure)? else {
+                    if let Some(check) = &mut closing {
+                        check.observe(close::Signal::NoFrame, Instant::now(), |why| {
+                            self.log("close_check", Some(why))
+                        });
+                    }
                     previous = None;
                     continue;
                 };
                 if f.captured <= after || f.captured.elapsed() > super::MAX_AGE {
+                    if let Some(check) = &mut closing {
+                        check.observe(close::Signal::Stale, f.captured, |why| {
+                            self.log("close_check", Some(why))
+                        });
+                    }
                     previous = None;
                     continue;
                 }
@@ -427,6 +442,15 @@ impl Run {
                 {
                     // Yield to the monitor for a separate double-checked close.
                     return Err("summary_visible");
+                }
+                if let Some(check) = &mut closing {
+                    let signal = close::Signal::read(f.bgra);
+                    if let Some(action) =
+                        check.observe(signal, f.captured, |why| self.log("close_check", Some(why)))
+                    {
+                        break (Review::new(action), f.captured);
+                    }
+                    continue;
                 }
                 let found = Review::observe(self.step, f.bgra, list, &pass, &templates);
                 if self.step == Step::Summary && found.is_none() {
@@ -490,7 +514,19 @@ impl Run {
                     after = Instant::now();
                     continue;
                 }
-                Action::Close => (408, 94, "close", Step::Closed),
+                Action::Close => {
+                    let (x, y) = vision::PANEL_CLOSE;
+                    (
+                        x,
+                        y,
+                        if closing.is_some() {
+                            "retry_close"
+                        } else {
+                            "close"
+                        },
+                        Step::Closed,
+                    )
+                }
                 Action::Done => return Ok(()),
             };
             self.log(event, None);
@@ -505,7 +541,14 @@ impl Run {
             match result {
                 Ok(true) => {
                     diag::sent(Feature::Gather);
-                    self.log("clicked", None);
+                    self.log(
+                        if closing.is_some() {
+                            "retry_close_clicked"
+                        } else {
+                            "clicked"
+                        },
+                        None,
+                    );
                     if let Action::Switch(row, y) = review.action {
                         pass.selected(row, y, &review);
                     }
@@ -524,7 +567,15 @@ impl Run {
                 }
                 Err(e) => return Err(failure(e)),
             }
-            after = Instant::now() + pace::SETTLE;
+            let sent = Instant::now();
+            if review.action == Action::Close {
+                if let Some(check) = &mut closing {
+                    check.sent(sent);
+                } else {
+                    closing = Some(close::Check::new(sent));
+                }
+            }
+            after = sent + pace::SETTLE;
             self.step = next;
         }
     }

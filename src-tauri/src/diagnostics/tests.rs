@@ -909,3 +909,76 @@ fn distribution_log_is_opt_in_bounded_and_retains_failure_reasons() {
     record(&service.metrics, "stop", "disabled");
     assert_eq!(service.metrics.drain(), json!({}));
 }
+
+#[test]
+fn incomplete_visitor_close_logs_the_missing_check_and_timeout() {
+    let cases = [
+        ("owner_uncertain", "timeout_close_owner"),
+        ("close_button_uncertain", "timeout_close_button"),
+        ("visitor_list_uncertain", "timeout_close_list"),
+    ];
+    let replay = |m: &Metrics| {
+        for (id, (check, timeout)) in cases.iter().enumerate() {
+            for (ms, event, why) in [(152, "close_check", check), (5199, "stop", timeout)] {
+                m.record_gather(id as u64, "closed", event, 3, Duration::from_millis(ms), Some(why));
+            }
+        }
+    };
+    let disabled = Metrics::default();
+    replay(&disabled);
+    assert_eq!(disabled.drain(), json!({}));
+    let events = event_log("gather", replay);
+    assert_eq!(events.len(), 6);
+    for (pair, (check, timeout)) in events.chunks_exact(2).zip(cases) {
+        assert_eq!(pair[0]["run_id"], pair[1]["run_id"]);
+        assert_eq!(pair[0]["reason"], check);
+        assert_eq!(pair[1]["event"], "stop");
+        assert_eq!(pair[1]["reason"], timeout);
+    }
+}
+
+#[test]
+fn gather_close_evidence_separates_retry_input_from_confirmed_home() {
+    let rows = event_log("gather", |m| {
+        for (id, reason) in [
+            (1, None),
+            (2, Some("timeout_close_visible")),
+            (3, Some("manual_stop")),
+            (4, Some("focus")),
+            (5, Some("input_failed")),
+        ] {
+            let event = |event, why| {
+                m.record_gather(id, "closed", event, 2, Duration::from_millis(600), why)
+            };
+            event("close_check", Some("owner_panel"));
+            event("retry_close", None);
+            if reason != Some("input_failed") {
+                event("retry_close_clicked", None);
+            }
+            if reason.is_none() {
+                event("close_check", Some("home_icon"));
+                event("complete", None);
+            } else {
+                event("stop", reason);
+            }
+        }
+    });
+    assert_eq!(rows.len(), 20);
+    assert_eq!(rows[0]["reason"], "owner_panel");
+    assert_eq!(rows[1]["event"], "retry_close");
+    assert_eq!(rows[2]["event"], "retry_close_clicked");
+    assert_eq!(rows[3]["reason"], "home_icon");
+    assert_eq!(rows[4]["event"], "complete");
+    for (i, reason) in [
+        (8, "timeout_close_visible"),
+        (12, "manual_stop"),
+        (16, "focus"),
+        (19, "input_failed"),
+    ] {
+        assert_eq!(rows[i]["event"], "stop");
+        assert_eq!(rows[i]["reason"], reason);
+    }
+    assert!(rows
+        .iter()
+        .all(|r| r["stage"] == "closed" && r.as_object().unwrap().len() == 7));
+}

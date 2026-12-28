@@ -6,6 +6,8 @@ pub(crate) mod gather {
     use super::Duration;
     pub const NOTICE_MS: u32 = 5500;
     pub const POINTER_STABLE: Duration = Duration::from_millis(360);
+    // Allow the list to animate out before collecting two new retry frames.
+    pub const CLOSE_RETRY: Duration = Duration::from_millis(450);
 }
 
 pub(crate) mod buy;

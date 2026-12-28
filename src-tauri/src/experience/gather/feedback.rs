@@ -58,6 +58,11 @@ impl Feedback {
                 "timeout_list" => "未确认访客列表",
                 "timeout_confirm_or_limit" => "未看到确认框或次数上限提示",
                 "timeout_close" => "未确认面板关闭",
+                "timeout_close_visible" => "访客面板仍在，关闭超时",
+                "timeout_close_owner" => "未能确认房主面板",
+                "timeout_close_button" => "未能确认关闭按钮",
+                "timeout_close_list" => "未能确认访客列表或满员标记",
+                "timeout_close_home" => "访客面板已不见，未确认返回主界面",
                 "summary_uncertain" => "无法再次确认标题和关闭按钮",
                 "summary_visible" => "出现好友互动总结",
                 "timeout_summary" => "等待总结画面超时",
@@ -142,6 +147,14 @@ fn notice_distinguishes_confirmation_from_capacity_and_interruptions() {
     assert!(f
         .message(Step::List, Some("manual_stop"))
         .contains("手动停止"));
+    for (reason, missing) in [
+        ("timeout_close_owner", "房主面板"),
+        ("timeout_close_button", "关闭按钮"),
+        ("timeout_close_list", "访客列表或满员标记"),
+    ] {
+        let text = f.message(Step::Closed, Some(reason));
+        assert!(text.contains(missing) && !text.contains("已关闭"));
+    }
     f.review(1, &[(1, "name_ambiguous")]);
     f.confirmed = 2;
     f.limited = 1;
