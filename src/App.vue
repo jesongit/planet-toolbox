@@ -85,7 +85,9 @@ watch(prefs, value => {
   try { localStorage.setItem(preferencesKey, JSON.stringify(value)) }
   catch { notify('偏好仅在本次运行生效') }
 }, { deep: true })
-const { ready, journalReady, marks, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset } = useJournal(notify)
+const { ready, journalReady, marks, gameRecord, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset, applyGame } = useJournal(notify)
+const journalLoaded = ref(false)
+void journalReady.then(ok => { journalLoaded.value = ok })
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
 const { navigate, islandView, hybridView, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
@@ -443,7 +445,8 @@ onUnmounted(() => {
       <nav aria-label="主菜单">
         <button v-for="(label, id) in tabs" :key="id" :aria-pressed="tab === id" @click="navigate(id); focusSearch()">{{ label }}<span v-if="id === 'settings' && available" aria-label="有新版本" style="color:var(--blue-ink)"> •</span></button>
       </nav>
-      <Tools ref="tools" v-show="tab === 'tools'" :visible="windowVisible && tab === 'tools'" :resetting="resetting" @notify="notify" />
+      <Tools ref="tools" v-show="tab === 'tools'" :visible="windowVisible && tab === 'tools'" :resetting="resetting" :marks="marks"
+        :can-share="journalLoaded && !warning" :apply-game="applyGame" :game-record="gameRecord" @notify="notify" />
       <Daily v-if="tab === 'daily'" ref="daily" />
       <Settings v-if="settingsLoaded" :visible="windowVisible && tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
         v-model:page="settingsPage" :preview-reset="previewReset" :gdi="gdi" :gdi-busy="gdiBusy" @gdi="syncGdi(!gdi.enabled)"

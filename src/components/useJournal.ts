@@ -5,6 +5,9 @@ import { dailyRecord, openRecord, RecordCancelled, reminderRecord, trackRecordTa
 import { readDaily } from '../daily.ts'
 import { readReminder } from '../fertilizer.ts'
 import { journalTrace, type ResetRequest } from '../journal-actions.ts'
+import type { SyncPreview } from '../enhanced-sync.ts'
+import { readGameRecord, type GameRecord } from '../collection-extras.ts'
+import { readLocalProfile, saveProfile } from '../shop-publish.ts'
 
 export type Marks = Record<string, number>
 const storageKey = 'xingjian.toolbox.journal.v1'
@@ -14,6 +17,7 @@ interface Journal {
   fixed: string[]
   recent: string[]
   todayCreatures?: TodayCreatures
+  gameRecord?: GameRecord
 }
 
 function keys(value: unknown): string[] {
@@ -23,7 +27,7 @@ function keys(value: unknown): string[] {
 
 export function readJournal(raw: string | null): Journal {
   if (raw === null) return { marks: {}, fixed: [], recent: [] }
-  const { marks, fixed, recent, todayCreatures } = JSON.parse(raw)
+  const { marks, fixed, recent, todayCreatures, gameRecord } = JSON.parse(raw)
   if (!marks || typeof marks !== 'object' || Array.isArray(marks)) throw Error()
   for (const [key, value] of Object.entries(marks)) {
     const max = journalMax(journalKey(key)) ?? 4
@@ -32,12 +36,14 @@ export function readJournal(raw: string | null): Journal {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > limit) throw Error()
   }
   const today = readToday(todayCreatures)
-  return { marks: normalizeFurnitureMarks(marks), fixed: keys(fixed), recent: keys(recent), ...(today && { todayCreatures: today }) }
+  return { marks: normalizeFurnitureMarks(marks), fixed: keys(fixed), recent: keys(recent),
+    ...(today && { todayCreatures: today }), ...(gameRecord !== undefined && { gameRecord: readGameRecord(gameRecord) }) }
 }
 
 export function useJournal(notify: (message: string) => void) {
   const warning = ref('')
   const marks = shallowRef<Marks>({})
+  const gameRecord = shallowRef<GameRecord>()
   const fixed = shallowRef<string[]>([])
   const recent = shallowRef<string[]>([])
   const resetting = ref(false)
@@ -52,6 +58,7 @@ export function useJournal(notify: (message: string) => void) {
     }
     const data = store.read()
     marks.value = data.marks
+    gameRecord.value = data.gameRecord
     fixed.value = data.fixed
     recent.value = data.recent
     loaded = true
@@ -212,6 +219,7 @@ export function useJournal(notify: (message: string) => void) {
             marks: {}, fixed: all ? [] : current.fixed, recent: all ? [] : current.recent,
           }), () => store.revision() === journalRev)
           marks.value = next.marks
+          gameRecord.value = next.gameRecord
           fixed.value = next.fixed
           recent.value = next.recent
           publish()
@@ -231,11 +239,48 @@ export function useJournal(notify: (message: string) => void) {
       } finally { resetting.value = false }
     }
     return {
-      count: Object.values(previewMarks).filter(value => value > 0).length,
+      count: Object.values(previewMarks).filter(value => value > 0).length +
+        Object.values(gameRecord.value?.extras.groups ?? {}).reduce((sum, ids) => sum + ids.length, 0),
       cancel() { if (!closed) { closed = true; log('cancelled') } },
       confirm: all => trackRecordTask(commit(all)),
     }
   }
 
-  return { ready, journalReady: initialized, marks, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset }
+  // 只在确认过的预览上精确替换。与云备份合并、截图录入分开，保留今日统计。
+  async function applyGame(preview: SyncPreview, allowed: () => boolean) {
+    if (!loaded || resetting.value) throw Error('手账暂不可写')
+    const unchanged = () => JSON.stringify(readLocalProfile()) === JSON.stringify(preview.previous)
+    const { nick, uid, starCode } = preview.profile
+    const profile = { nick, starCode, uid, recognizedNick: nick, reviewed: true }
+    let changed = false
+    resetting.value = true
+    try {
+      const next = await store.update(current => {
+        if (!allowed() || marks.value !== preview.marks || gameRecord.value !== preview.record || !unchanged())
+          throw new RecordCancelled()
+        if (preview.identity.length) {
+          saveProfile(profile)
+          changed = true
+        }
+        const extras = preview.extras.next
+        return { ...current, marks: preview.next, gameRecord: Object.keys(extras).length ? { uid, extras } : undefined }
+      })
+      marks.value = next.marks
+      gameRecord.value = next.gameRecord
+      warning.value = ''
+    } catch (error) {
+      if (error instanceof RecordCancelled) throw Error('预览已失效，请重新同步')
+      if (changed) {
+        try {
+          if (JSON.stringify(readLocalProfile()) !== JSON.stringify(profile)) throw Error()
+          saveProfile(preview.previous)
+        } catch { throw Error('同步失败，个人信息未能恢复，请核对设置') }
+      }
+      throw Error('同步保存失败，请核对本机记录')
+    } finally {
+      resetting.value = false
+      if (changed) window.dispatchEvent(new Event('shop-profile'))
+    }
+  }
+  return { ready, journalReady: initialized, marks, gameRecord, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset, applyGame }
 }

@@ -1,0 +1,90 @@
+import type { Profile } from './shop-publish.ts'
+import type { Item } from './catalog-core.ts'
+import { cropPeriod, shopPeriod } from '../offline/functions/period.ts'
+
+export const channels = { crops: '菜价', shop: '格连商店商品', consignments: '寄售架物品' }
+export type Channel = keyof typeof channels
+export type Settings = Record<Channel, boolean>
+export type Slot = { key: string; itemId: number; quantity: number; price: number; state: number; shiny: boolean }
+export type World = {
+  profile: Omit<Profile, 'starCode'> & { starCode?: string }; visiting: boolean; gather: boolean | null; goods: [number, number][]
+  prices: [number, number][] | null; slots: Slot[] | null
+}
+export type WorldReceipt = { ids: string[] } | { error: string }
+export type Request = { channel: Channel | 'sold'; id: string; body: Record<string, unknown> }
+type Lookup = (section: Channel, id: string) => { price?: number | null } | undefined
+type Receipt = { key: string; id: string }
+export type History = { day: string; sent: Receipt[] }
+export function publicationProfile(world: World) {
+  const { uid, nick, starCode = '' } = world.profile
+  if (!/^\d{1,20}$/.test(uid) || !nick.trim()) throw 'profile'
+  if (world.visiting || starCode === '') return { uid, nick }
+  if (!/^[A-Z0-9]{8}$/.test(starCode)) throw 'code'
+  return { uid, nick, starCode }
+}
+export function readSettings(raw: string | null): Settings {
+  const saved = JSON.parse(raw ?? '{}')
+  return { crops: saved.crops !== false, shop: saved.shop !== false, consignments: saved.consignments !== false }
+}
+export function history(raw: string | null, now: number): History {
+  const day = shopPeriod(now).period
+  if (!raw) return { day, sent: [] }
+  const prev = JSON.parse(raw)
+  if (!Array.isArray(prev?.sent) || !prev.sent.every((x: Receipt) => typeof x?.key === 'string' && typeof x.id === 'string')) throw Error('回执记录损坏')
+  return prev.day === day ? prev : { day, sent: [] }
+}
+export function uploads(world: World, items: Item[], lookup: Lookup, now: number, cache: History, enabled = readSettings(null)) {
+  const profile = publicationProfile(world)
+  const { uid } = profile
+  const period = shopPeriod(now).period, crop = cropPeriod(now).period
+  const todo: { request: Request; keys: string[] }[] = []
+  const seen = new Map(cache.sent.map(x => [x.key, x.id]))
+  const seeds = new Map(items.filter(i => i.kind === 'crops' && i.fruitId && i.seedId).map(i => [i.fruitId!, i.seedId!]))
+  const quotes = new Map<number, number>()
+  const ambiguous = new Set<number>()
+  for (const [fruit, price] of world.prices ?? []) {
+    const id = seeds.get(fruit)
+    if (!id || !lookup('crops', String(id)) || price <= 0) continue
+    if (quotes.has(id) && quotes.get(id) !== price) ambiguous.add(id)
+    quotes.set(id, price)
+  }
+  const entries = [...quotes].filter(([id]) => !ambiguous.has(id)).map(([cropId, price]) => ({ cropId, price }))
+  // 个人备忘折扣与店内正常货位可能同编号。先核对正常价格，再按编号去重，不看剩余数量。
+  const goods = [...new Set(world.goods.filter(([id,price]) =>
+    price > 0 && lookup('shop', String(id))?.price === price).map(([id]) => id))].sort((a,b) => a-b)
+  function add(channel: Request['channel'], body: Request['body'], keys: string[], id = '') {
+    if (!enabled[channel === 'sold' ? 'consignments' : channel]) return
+    if (keys.length && keys.every(key => !seen.has(key))) todo.push({ request: { channel, body, id }, keys })
+  }
+  if (entries.length) add('crops', { period: crop, entries, confirmReplace: !world.visiting },
+    [JSON.stringify([uid, crop, entries])])
+  if (goods.length) add('shop', { period, items: goods.map(itemId => ({ itemId, inside: true })) },
+    [JSON.stringify([uid, period, goods])])
+  const live = new Map<string, Slot>()
+  const creatures = new Map<string, Slot>()
+  const species = new Set(items.filter(i => i.kind === 'creatures').map(i => Number(i.id)))
+  for (const slot of world.slots ?? []) {
+    const key = [uid,slot.key,slot.itemId,slot.price].join('/')
+    const id = seen.get(key)
+    if (slot.state === 2 && slot.quantity === 0 && id) {
+      // Only retire a matching receipt issued to this toolbox, never infer a sale from an absent rack.
+      add('sold', { period }, ['sold/' + id], id)
+    }
+    if (slot.state !== 1 || slot.quantity <= 0 || slot.price <= 0 || slot.itemId <= 0 || !lookup('consignments', String(slot.itemId)) || seen.has(key)) continue
+    const group = species.has(slot.itemId) ? creatures : live
+    group.set(key,slot)
+  }
+  // 生物货位只有物种和焕彩状态，未提供个体体长与星级。分组核对回执，单个分组未通过时不影响其他货位。
+  for (const group of [live, creatures]) {
+    const rows = [...group]
+    for (let i = 0; i < rows.length; i += 30) {
+      const batch = rows.slice(i,i+30)
+      add('consignments', { period, entries: batch.map(([,s]) => ({
+        itemId: s.itemId, quantityMin: s.quantity, quantityMax: s.quantity, priceMin: s.price, priceMax: s.price,
+        shiny: s.shiny,
+      })) }, batch.map(([key]) => key))
+    }
+  }
+  const parts = todo.map(({request: {channel, body, id}}) => ({ channel, ...body, ...(id ? {id} : {}) }))
+  return { body: { profile, parts }, todo, entries, goods, available: world.slots?.filter(s => s.state === 1 && s.quantity > 0).length }
+}

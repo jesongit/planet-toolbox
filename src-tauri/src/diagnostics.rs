@@ -328,17 +328,90 @@ impl ImportantRun {
     }
 }
 
-// WebView events carry only fixed action codes, never journal data or profile fields.
+// Only aggregate coverage counts, never names, IDs or mark values.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct SyncCoverage {
+    verified: u32,
+    outside: u32,
+    missing: u32,
+    unresolved: u32,
+}
 #[tauri::command]
-pub(crate) fn journal_event(run_id: u64, action: &str, elapsed_ms: u64) {
-    metrics().record_journal(run_id, action, elapsed_ms);
+pub(crate) fn journal_event(run_id: u64, action: &str, elapsed_ms: u64, coverage: Option<SyncCoverage>) {
+    metrics().record_journal_detail(run_id, action, elapsed_ms, coverage);
 }
 impl Metrics {
+    #[cfg(test)]
     fn record_journal(&self, run_id: u64, action: &str, elapsed_ms: u64) {
+        self.record_journal_detail(run_id, action, elapsed_ms, None);
+    }
+    fn record_journal_detail(&self, run_id: u64, action: &str, elapsed_ms: u64, coverage: Option<SyncCoverage>) {
         if !self.active.load(Acquire) {
             return;
         }
         let (stage, event) = match action {
+            "enhanced_master_load" | "enhanced_master_enable" | "enhanced_master_disable" => ("enhanced_master", "start"),
+            "enhanced_master_restore" | "enhanced_master_saved" => ("enhanced_master", "applied"),
+            "enhanced_master_off" | "enhanced_master_restored" => ("enhanced_master", "complete"),
+            "enhanced_master_read_failed" | "enhanced_master_write_failed" => ("enhanced_master", "failed"),
+            "enhanced_grant_start" | "enhanced_grant_enable" | "enhanced_grant_daily"
+            | "enhanced_grant_retry" => ("tracking_access", "start"),
+            "enhanced_grant_allowed" => ("tracking_access", "complete"),
+            "enhanced_grant_denied" | "enhanced_grant_expired" | "enhanced_grant_unbound"
+            | "enhanced_grant_boundary" | "enhanced_grant_timeout" | "enhanced_grant_network"
+            | "enhanced_grant_failed" => ("tracking_access", "stop"),
+            "enhanced_track_scan" | "enhanced_track_on" => ("tracking", "start"),
+            "enhanced_track_preferences" | "enhanced_track_alert" | "enhanced_track_map_changed"
+            | "enhanced_track_gold_on" | "enhanced_track_gold_off" | "enhanced_track_gold_hit"
+            | "enhanced_track_owner_uid" | "enhanced_track_owner_named" | "enhanced_track_owner_code" => ("tracking", "applied"),
+            "enhanced_track_owner_missing" => ("tracking", "stop"),
+            "enhanced_track_sent" | "enhanced_track_unchanged" | "enhanced_track_suppressed"
+            | "enhanced_track_skipped" | "enhanced_track_off" | "enhanced_track_individual_seen" => ("tracking", "complete"),
+            "enhanced_account_mismatch" => ("enhanced", "stop"),
+            "enhanced_qq_verify" | "enhanced_qq_preview" => ("qq", "start"),
+            "enhanced_qq_verified" | "enhanced_qq_offline" | "enhanced_qq_unchanged"
+            | "enhanced_qq_saved" | "enhanced_qq_unbound" => ("qq", "complete"),
+            "enhanced_qq_pending" | "enhanced_qq_compared" | "enhanced_qq_sync_post"
+            | "enhanced_qq_extras" | "enhanced_qq_marks_only" => ("qq", "applied"),
+            "enhanced_qq_conflict" | "enhanced_qq_invalid_binding" => ("qq", "stop"),
+            "enhanced_qq_prompt" | "enhanced_qq_toggle" | "enhanced_qq_due" => ("qq", "start"),
+            "enhanced_qq_encode" | "enhanced_qq_bind_post" | "enhanced_qq_issued"
+            | "enhanced_qq_copied" | "enhanced_qq_notify_post" => ("qq", "applied"),
+            "enhanced_qq_user_confirmed" | "enhanced_qq_on" | "enhanced_qq_off"
+            | "enhanced_qq_sent" | "enhanced_qq_account_changed" => ("qq", "complete"),
+            "enhanced_qq_copy_failed" | "enhanced_qq_save_failed" => ("qq", "failed"),
+            "enhanced_qq_cancelled" | "enhanced_qq_expired" | "enhanced_qq_listener_failed"
+            | "enhanced_qq_uid" | "enhanced_qq_profile" | "enhanced_qq_journal"
+            | "enhanced_qq_changed" | "enhanced_qq_storage" | "enhanced_qq_disabled" | "enhanced_qq_busy"
+            | "enhanced_qq_invalid_request" | "enhanced_qq_invalid_backup" | "enhanced_qq_outdated_bot"
+            | "enhanced_qq_payload_too_large" | "enhanced_qq_unsupported_media_type"
+            | "enhanced_qq_not_found" | "enhanced_qq_method_not_allowed"
+            | "enhanced_qq_recipient_unavailable" | "enhanced_qq_rate_limited"
+            | "enhanced_qq_codes_exhausted" | "enhanced_qq_bot_offline"
+            | "enhanced_qq_network" | "enhanced_qq_request_timeout" | "enhanced_qq_timeout"
+            | "enhanced_qq_internal_error" | "enhanced_qq_send_failed"
+            | "enhanced_qq_send_timeout" | "enhanced_qq_unknown" => ("qq", "stop"),
+            "enhanced_prompt" | "enhanced_sync" | "enhanced_poll" => ("enhanced", "start"),
+            "enhanced_ready" | "enhanced_disabled" | "enhanced_saved" | "enhanced_done"
+            | "enhanced_unchanged" | "enhanced_preferences" => ("enhanced", "complete"),
+            "enhanced_notice_progress" | "enhanced_notice_result" | "enhanced_notice_failed"
+            | "enhanced_notice_unchanged" | "enhanced_notice_world" | "enhanced_notice_deferred"
+            => ("enhanced_notice", "applied"),
+            "enhanced_preview" | "enhanced_confirm" | "enhanced_home" | "enhanced_visit"
+            | "enhanced_sync_visit" | "enhanced_sync_home"
+            | "enhanced_score_verified" | "enhanced_score_missing"
+            | "enhanced_groups_verified" | "enhanced_groups_missing"
+            | "enhanced_scope_verified" | "enhanced_scope_missing"
+            | "enhanced_missing_code" | "enhanced_crops" | "enhanced_shop" | "enhanced_consignments"
+            | "enhanced_read_manual" | "enhanced_read_start" | "enhanced_read_switch"
+            | "enhanced_read_timer" | "enhanced_read_retry" | "enhanced_watch_stable"
+            | "enhanced_world_post" | "enhanced_world_relay" | "enhanced_sold" | "enhanced_received" | "enhanced_skipped" => ("enhanced", "applied"),
+            "enhanced_cancelled" | "enhanced_changed" | "enhanced_incomplete" | "enhanced_busy"
+            | "enhanced_layout" | "enhanced_profile" | "enhanced_multiple"
+            | "enhanced_access" | "enhanced_missing" | "enhanced_code" | "enhanced_world"
+            | "enhanced_invalid" | "enhanced_timeout" | "enhanced_limited" | "enhanced_unknown"
+            | "enhanced_network" | "enhanced_conflict" | "enhanced_loading" | "enhanced_failed"
+            | "enhanced_storage" | "enhanced_unavailable" => ("enhanced", "stop"),
             "settings_personal" | "settings_general" | "settings_shortcuts" | "settings_about" => {
                 ("settings", "complete")
             }
@@ -374,13 +447,15 @@ impl Metrics {
             "saved" => ("reset", "complete"),
             _ => return,
         };
-        self.record_step(
-            &self.journal_events,
-            event,
-            json!({
-                "run_id":run_id,"stage":stage,"event":event,"reason":action,"elapsed_ms":elapsed_ms
-            }),
-        );
+        let mut entry = json!({
+            "run_id":run_id,"stage":stage,"event":event,"reason":action,"elapsed_ms":elapsed_ms
+        });
+        if action == "enhanced_preview" {
+            if let Some(counts) = coverage {
+                entry["coverage"] = json!(counts);
+            }
+        }
+        self.record_step(&self.journal_events, event, entry);
     }
 }
 

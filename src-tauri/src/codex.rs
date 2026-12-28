@@ -120,6 +120,10 @@ impl CaptureState {
 pub fn register(app: &AppHandle) {
     #[cfg(windows)]
     {
+        let reminder = app.clone();
+        win::island::on_due(move |deadline| {
+            let _ = reminder.emit_to("main", "fertilizer-due", deadline);
+        });
         let app = app.clone();
         win::on_confirm(move |deadline| {
             app.emit_to("main", "fertilizer-confirmed", deadline)

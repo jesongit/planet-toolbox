@@ -80,6 +80,208 @@ fn alt_w_log_keeps_outcomes_and_stop_reasons_without_recognized_text() {
 }
 
 #[test]
+fn enhanced_preview_records_only_aggregate_coverage() {
+    let replay = |m: &Metrics| {
+        for action in ["enhanced_preview", "enhanced_saved"] {
+            let coverage = SyncCoverage { verified: 12, outside: 4, missing: 2, unresolved: 1 };
+            m.record_journal_detail(3, action, 24, Some(coverage));
+        }
+    };
+    let disabled = Metrics::default();
+    replay(&disabled);
+    assert_eq!(disabled.drain(), json!({}));
+    let events = event_log("journal", replay);
+    assert_eq!(events[0]["coverage"],json!({"verified":12,"outside":4,"missing":2,"unresolved":1}));
+    assert!(events[1].get("coverage").is_none());
+}
+
+#[test]
+fn enhanced_trace_only_includes_known_stages() {
+    let replay = |m: &Metrics| {
+        for stage in ["prompt","cancelled","sync","preview","confirm","saved","poll","shop","timeout","private",
+            "notice_progress","notice_result","notice_failed","notice_unchanged","notice_world","notice_deferred","notice_private",
+            "world_post","crops","received","consignments","invalid","sold","unavailable",
+            "read_start","watch_stable","read_switch","read_timer","read_retry","read_manual"] {
+            m.record_journal(12, &format!("enhanced_{stage}"), 20);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(),json!({}));
+    let events = event_log("journal",replay);
+    assert_eq!(events.len(),28);
+    assert_eq!(events[23]["reason"], "enhanced_watch_stable");
+    assert_eq!(events[24]["reason"], "enhanced_read_switch");
+    assert_eq!(events[25]["reason"], "enhanced_read_timer");
+    assert_eq!(events[15]["reason"], "enhanced_world_post");
+    assert_eq!(events[17]["reason"], "enhanced_received");
+    assert_eq!(events[21]["reason"], "enhanced_unavailable");
+    assert_eq!(events[21]["event"], "stop");
+    assert_eq!(events[9]["stage"], "enhanced_notice");
+    assert_eq!(events[11]["reason"], "enhanced_notice_failed");
+    assert_eq!(events[14]["reason"], "enhanced_notice_deferred");
+    assert!(!json!(events).to_string().contains("private"));
+    assert_eq!(events[8]["reason"],"enhanced_timeout");
+    assert_eq!(events[8]["run_id"],12);
+    assert_eq!(events[8]["event"],"stop");
+}
+
+#[test]
+fn master_preference_log_never_includes_account_or_storage_values() {
+    let replay = |m: &Metrics| {
+        for reason in [
+            "load", "off", "enable", "saved", "disable", "read_failed", "write_failed",
+            "restore", "restored", "001234567", "key_xingjian.toolbox",
+        ] {
+            m.record_journal(91, &format!("enhanced_master_{reason}"), 12);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 9);
+    assert!(rows.iter().all(|r| r["stage"] == "enhanced_master" && r["run_id"] == 91));
+    assert_eq!(rows[3]["event"], "applied");
+    assert_eq!(rows[5]["event"], "failed");
+    assert_eq!(rows[6]["event"], "failed");
+    assert_eq!(rows[8]["event"], "complete");
+}
+
+#[test]
+fn tracking_access_only_records_fixed_decisions() {
+    let replay = |m: &Metrics| {
+        for (i, result) in ["allowed", "denied", "expired", "unbound", "boundary", "timeout", "network", "failed"]
+            .into_iter().enumerate()
+        {
+            let event = ["start", "enable", "daily", "retry"][i % 4];
+            for reason in [event, result, "uid_001234567", "device_SECRET", "until_1234"] {
+                m.record_journal(100 + i as u64, &format!("enhanced_grant_{reason}"), 15);
+            }
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 16);
+    assert_eq!(rows[2]["reason"], "enhanced_grant_enable");
+    for (i, pair) in rows.chunks_exact(2).enumerate() {
+        assert!(pair.iter().all(|r| r["stage"] == "tracking_access" && r["run_id"] == 100 + i as u64));
+        assert_eq!(pair[0]["event"], "start");
+        assert_eq!(pair[1]["event"], if i == 0 { "complete" } else { "stop" });
+    }
+}
+
+#[test]
+fn visit_sync_and_tracking_record_only_fixed_event_names() {
+    let replay = |m: &Metrics| {
+        for reason in ["sync_home", "sync_visit", "track_gold_on", "track_gold_hit",
+            "track_owner_named", "track_owner_uid", "track_gold_off", "track_owner_missing",
+            "track_owner_code", "world_relay", "track_owner_001234567", "track_owner_Nickname", "sync_visit_PRIVATE1"] {
+            m.record_journal(84, &format!("enhanced_{reason}"), 6);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let events = event_log("journal", replay);
+    assert_eq!(events.len(), 10);
+    assert_eq!(events[1]["stage"], "enhanced");
+    assert_eq!(events[3]["reason"], "enhanced_track_gold_hit");
+    assert_eq!(events[4]["stage"], "tracking");
+    assert_eq!(events[7]["event"], "stop");
+    assert_eq!(events[8]["reason"], "enhanced_track_owner_code");
+    assert_eq!(events[9]["reason"], "enhanced_world_relay");
+    assert!(events.iter().all(|event| event["run_id"] == 84));
+}
+
+#[test]
+fn collection_feedback_has_no_ids_or_scores() {
+    let replay = |m: &Metrics| {
+        for stage in ["score_verified", "score_missing", "groups_verified", "groups_missing",
+            "qq_extras", "qq_marks_only", "qq_outdated_bot", "score_12345", "qq_titles_12345",
+            "scope_verified", "scope_missing"] {
+            m.record_journal(68, &format!("enhanced_{stage}"), 12);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[0]["stage"], "enhanced");
+    assert_eq!(rows[4]["stage"], "qq");
+    assert_eq!(rows[6]["event"], "stop");
+    assert_eq!(rows[8]["reason"], "enhanced_scope_missing");
+    assert!(!json!(rows).to_string().contains("12345"));
+}
+
+#[test]
+fn tracking_and_binding_log_only_fixed_outcomes() {
+    let replay = |m: &Metrics| {
+        for stage in ["qq_verify","qq_offline","qq_sync_post","qq_conflict","qq_invalid_binding",
+            "track_scan","track_alert","track_sent","track_off","track_map_changed","track_individual_seen",
+            "track_individual_seen_41001","track_001234567","qq_device"] {
+            m.record_journal(52, &format!("enhanced_{stage}"), 5);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 11);
+    assert_eq!(rows[3]["event"], "stop");
+    assert_eq!(rows[4]["reason"], "enhanced_qq_invalid_binding");
+    assert_eq!(rows[5]["stage"], "tracking");
+    assert_eq!(rows[7]["event"], "complete");
+    assert_eq!(rows[9]["reason"], "enhanced_track_map_changed");
+    assert_eq!(rows[10]["reason"], "enhanced_track_individual_seen");
+    assert_eq!(rows[10]["event"], "complete");
+    assert!(!json!(rows).to_string().contains("41001"));
+}
+
+#[test]
+fn qq_journal_separates_issuance_confirmation_and_notification_without_private_fields() {
+    let replay = |m: &Metrics| {
+        for (run, steps) in [
+            (31, "prompt encode bind_post issued copied user_confirmed"),
+            (32, "toggle on"),
+            (33, "due notify_post sent"),
+            (34, "due notify_post send_timeout"),
+            (35, "prompt cancelled"),
+            (36, "prompt uid"),
+            (37, "prompt encode bind_post rate_limited"),
+            (38, "due notify_post recipient_unavailable"),
+            (39, "prompt encode bind_post issued expired"),
+        ] {
+            for (index, step) in steps.split_whitespace().enumerate() {
+                m.record_journal(run, &format!("enhanced_qq_{step}"), index as u64 * 5);
+            }
+        }
+        for extra in ["001234567", "0042", "/xgbd", "token", "sent_private"] {
+            m.record_journal(40, &format!("enhanced_qq_{extra}"), 10);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 30);
+    assert!(rows.iter().all(|r| r["stage"] == "qq" && r["run_id"] != 40
+        && r.as_object().unwrap().len() == 6));
+    assert_eq!(rows[3]["event"], "applied");
+    assert_eq!(rows[5]["event"], "complete");
+    assert_eq!(rows[5]["elapsed_ms"], 25);
+    assert_eq!(rows[10]["reason"], "enhanced_qq_sent");
+    assert_eq!(rows[13]["event"], "stop");
+    assert_eq!(rows[13]["reason"], "enhanced_qq_send_timeout");
+    assert_eq!(rows[15]["reason"], "enhanced_qq_cancelled");
+    assert_eq!(rows[24]["reason"], "enhanced_qq_recipient_unavailable");
+    assert_eq!(rows.last().unwrap()["reason"], "enhanced_qq_expired");
+}
+
+#[test]
 fn journal_logs_only_known_actions_when_enabled() {
     let events = event_log("journal", |m| {
         m.record_journal(1, "radiant_filter", 0);

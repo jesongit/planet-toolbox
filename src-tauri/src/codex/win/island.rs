@@ -66,6 +66,8 @@ pub(crate) enum Notice {
     General,
     Enhanced,
     Sync,
+    Qq,
+    Tracking,
     Market,
     Visit,
     Gather,
@@ -83,6 +85,8 @@ impl Notice {
             Self::General => "星笺",
             Self::Enhanced => "增强辅助",
             Self::Sync => "数据同步",
+            Self::Qq => "QQ 群",
+            Self::Tracking => "生物追踪",
             Self::Market => "行情上传",
             Self::Visit => "星空码拜访",
             Self::Gather => "自动同意采集",
@@ -95,13 +99,20 @@ impl Notice {
             Self::Food => "体力补给",
         }
     }
+    fn enhanced_priority(self) -> usize {
+        match self {
+            Self::Sync => 0,
+            Self::Market => 2,
+            _ => 1,
+        }
+    }
     pub(crate) fn notify(self, text: &str, ms: u32) {
         self.show(notice_anchor(), text, ms);
     }
     fn panel(self, body: &str) -> status::Status {
         let (summary, detail) = body.trim().split_once('\n').unwrap_or((body.trim(), ""));
         let source = match self {
-            Self::General | Self::Enhanced | Self::Sync | Self::Market => None,
+            Self::General | Self::Enhanced | Self::Sync | Self::Qq | Self::Tracking | Self::Market => None,
             Self::Recognition | Self::Continuous | Self::Screenshot => Some(0),
             Self::Cooking => Some(1),
             Self::Shop => Some(2),
@@ -181,10 +192,12 @@ struct State {
     enabled: bool,
     dark: bool,
     deadline: Option<u64>,
+    last_due: Option<u64>,
     message: Option<Message>,
     // Background reports must never replace an in-flight capture token or task.
     enhanced: Option<Message>,
-    pending_enhanced: Option<Message>,
+    // Keep only the latest progress or receipt at each priority.
+    pending_enhanced: [Option<(Message, bool)>; 3],
 }
 #[derive(PartialEq, Clone)]
 struct View {
@@ -270,9 +283,15 @@ thread_local! {
  static STATE:RefCell<State>=RefCell::default();
  static VIEW:RefCell<Option<View>>=const{RefCell::new(None)};
  static WINDOW:Cell<HWND>=const{Cell::new(null_mut())};
+ static DUE:OnceCell<Box<dyn Fn(u64)>>=const{OnceCell::new()};
  static CONFIRM:OnceCell<Box<dyn Fn(u64)->bool>>=const{OnceCell::new()};
  static HIDDEN:Cell<bool>=const{Cell::new(false)};
  static EXCLUDED:Cell<bool>=const{Cell::new(false)};
+}
+pub(crate) fn on_due(handler: impl Fn(u64) + 'static) {
+    DUE.with(|slot| {
+        slot.get_or_init(|| Box::new(handler));
+    });
 }
 pub fn on_confirm(handler: impl Fn(u64) -> bool + 'static) {
     CONFIRM.with(|slot| {
@@ -337,15 +356,23 @@ fn fertilizer(deadline: Option<u64>, now: u64) -> String {
 }
 impl State {
     fn for_display(&mut self, now: Instant, task_active: bool) -> Self {
-        for slot in [&mut self.message, &mut self.enhanced, &mut self.pending_enhanced] {
+        for slot in [&mut self.message, &mut self.enhanced] {
             if slot.as_ref().is_some_and(|m| now >= m.until) {
                 *slot = None;
             }
         }
         let free = !self.continuous && !task_active && self.message.is_none();
-        if free && !self.sync_before_market() {
-            if let Some(mut result) = self.pending_enhanced.take() {
-                result.until = now + std::time::Duration::from_millis(pace::ENHANCED_RESULT_MS);
+        for (priority, slot) in self.pending_enhanced.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(|(m, _)| now >= m.until) {
+                *slot = None;
+            }
+            if !free || self.enhanced.as_ref().is_some_and(|m| m.kind.enhanced_priority() < priority) {
+                continue;
+            }
+            if let Some((mut result, progress)) = slot.take() {
+                if !progress {
+                    result.until = now + std::time::Duration::from_millis(pace::ENHANCED_RESULT_MS);
+                }
                 self.enhanced = Some(result);
             }
         }
@@ -358,9 +385,8 @@ impl State {
         view
     }
 
-    fn sync_before_market(&self) -> bool {
-        matches!(self.enhanced.as_ref().map(|m| m.kind), Some(Notice::Sync))
-            && matches!(self.pending_enhanced.as_ref().map(|m| m.kind), Some(Notice::Market))
+    fn has_enhanced(&self) -> bool {
+        self.enhanced.is_some() || self.pending_enhanced.iter().any(Option::is_some)
     }
 
     fn today(&self, now: u64) -> &[Creature] {
@@ -418,7 +444,7 @@ fn change(update: impl FnOnce(&mut State)) -> Result<(), String> {
     let mut next = STATE.with_borrow(Clone::clone);
     update(&mut next);
     if next.continuous || next.enabled || next.deadline.is_some() || next.message.is_some()
-        || next.enhanced.is_some() || next.pending_enhanced.is_some() {
+        || next.has_enhanced() {
         unsafe {
             ensure()?;
         }
@@ -431,27 +457,28 @@ fn change(update: impl FnOnce(&mut State)) -> Result<(), String> {
 pub(crate) fn enhanced_notice(
     window: WebviewWindow, feature: String, message: String, progress: bool,
 ) -> &'static str {
-    if window.label() != "main" || !report_enhanced(&feature, &message, progress) {
+    if window.label() != "main" {
         "failed"
-    } else if !progress && STATE.with_borrow(|s| s.pending_enhanced.is_some()) {
-        "deferred"
     } else {
-        "accepted"
+        report_enhanced(&feature, &message, progress)
     }
 }
 
-fn report_enhanced(feature: &str, message: &str, progress: bool) -> bool {
+fn report_enhanced(feature: &str, message: &str, progress: bool) -> &'static str {
     let kind = match feature {
         "enhanced" => Notice::Enhanced,
         "sync" => Notice::Sync,
+        "qq" => Notice::Qq,
+        "tracking" => Notice::Tracking,
         "market" => Notice::Market,
-        _ => return false,
+        _ => return "failed",
     };
     let body = message.trim().replace(['\0', '\r'], "");
     if body.is_empty() || body.chars().count() > 512 {
-        return false;
+        return "failed";
     }
-    change(|s| {
+    let priority = kind.enhanced_priority();
+    if change(|s| {
         let lifetime = if progress { pace::ENHANCED_PROGRESS_MS } else { pace::ENHANCED_WAIT_MS };
         let report = Message {
             kind,
@@ -460,13 +487,14 @@ fn report_enhanced(feature: &str, message: &str, progress: bool) -> bool {
             anchor: notice_anchor(),
             token: None,
         };
-        if progress {
-            s.pending_enhanced = None;
-            s.enhanced = Some(report);
-        } else {
-            s.pending_enhanced = Some(report);
-        }
-    }).is_ok()
+        s.pending_enhanced[priority] = Some((report, progress));
+    }).is_err() {
+        "failed"
+    } else if STATE.with_borrow(|s| s.pending_enhanced[priority].is_some()) {
+        "deferred"
+    } else {
+        "accepted"
+    }
 }
 
 #[tauri::command]
@@ -844,11 +872,21 @@ unsafe fn refresh() {
     let s = STATE.with_borrow_mut(|s| s.for_display(Instant::now(), task_active));
     let now = now_ms();
     let due = s.deadline.filter(|&t| t <= now);
+    // Deliver once even if there is no game monitor or a task delays the local prompt.
+    // Confirmation still owns the deadline. Re-applying it must not repeat a group message.
+    if let Some(end) = due.filter(|&end| s.last_due != Some(end)) {
+        STATE.with_borrow_mut(|s| s.last_due = Some(end));
+        DUE.with(|slot| {
+            if let Some(emit) = slot.get() {
+                emit(end);
+            }
+        });
+    }
     if due.is_none() {
         important::close();
     }
     if !s.continuous && !s.enabled && due.is_none() && s.message.is_none()
-        && s.enhanced.is_none() && s.pending_enhanced.is_none() {
+        && !s.has_enhanced() {
         if s.deadline.is_none() {
             close()
         } else {
@@ -1243,23 +1281,65 @@ mod tests {
         }
     }
     #[test]
+    fn fertilizer_due_fires_once_without_a_game_or_local_confirmation() {
+        TEST_SCREEN.set(Some(null_mut()));
+        let events = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let received = events.clone();
+        on_due(move |deadline| received.borrow_mut().push(deadline));
+        fertilizer_set(Some(now_ms() + 60_000)).unwrap();
+        fertilizer_set(None).unwrap();
+        assert!(events.borrow().is_empty());
+        fertilizer_set(Some(1)).unwrap();
+        assert_eq!(*events.borrow(), [1]);
+        assert!(!important::visible());
+        assert!(STATE.with_borrow(|s| !s.enabled && s.deadline == Some(1)));
+        fertilizer_set(Some(1)).unwrap();
+        unsafe { refresh() }
+        assert_eq!(*events.borrow(), [1]);
+
+        TEST_SCREEN.set(Some(unsafe {
+            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+        }));
+        assert!(continuous(true));
+        fertilizer_set(Some(2)).unwrap();
+        assert_eq!(*events.borrow(), [1, 2]);
+        assert!(!important::visible());
+        assert!(continuous(false));
+        assert!(important::visible());
+        assert_eq!(*events.borrow(), [1, 2]);
+        fertilizer_set(None).unwrap();
+        assert!(!important::visible());
+        assert!(WINDOW.get().is_null());
+    }
+    #[test]
     fn enhanced_reports_leave_capture_continuous_and_tasks_in_control() {
         TEST_SCREEN.set(Some(unsafe {
             MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
         }));
-        assert!(!report_enhanced("unknown", "invalid", false));
-        assert!(!report_enhanced("sync", " ", false));
-        assert!(report_enhanced("enhanced", "已开启", false));
+        assert_eq!(report_enhanced("unknown", "invalid", false), "failed");
+        assert_eq!(report_enhanced("tracking", "已开启", false), "accepted");
+        assert_eq!(VIEW.with_borrow(|v| v.as_ref().unwrap().panel.name), "生物追踪");
+        assert_eq!(report_enhanced("sync", " ", false), "failed");
+        assert_eq!(report_enhanced("enhanced", "已开启", false), "accepted");
         let panel = || VIEW.with_borrow(|v| v.as_ref().unwrap().panel.clone());
         assert_eq!(panel().name, "增强辅助");
-        assert!(report_enhanced("sync", "正在读取", true));
+        assert_eq!(report_enhanced("sync", "正在读取", true), "accepted");
+        assert_eq!(panel().name, "数据同步");
+        assert_eq!(report_enhanced("qq", "正在发送", true), "deferred");
         assert_eq!(panel().name, "数据同步");
         capture_progress(notice_anchor(), 41, "正在识别");
-        assert!(report_enhanced("market", "已确认 2 批\n菜价 3 · 商品 18", false));
+        assert_eq!(report_enhanced("qq", "发送超时", false), "deferred");
+        assert_eq!(report_enhanced("market", "正在上传", true), "deferred");
         assert_eq!(token(), Some(41));
         assert_eq!(panel().name, "手动识别");
         dismiss_capture(41);
         assert_eq!(panel().name, "数据同步");
+        STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
+        unsafe { refresh() }
+        assert_eq!(panel().name, "QQ 群");
+        assert_eq!(panel().summary, "发送超时");
+        assert_eq!(report_enhanced("market", "已确认 2 批\n菜价 3 · 商品 18", false), "deferred");
+        assert_eq!(panel().name, "QQ 群");
         STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
         unsafe { refresh() }
         assert_eq!(panel().name, "行情上传");
@@ -1267,10 +1347,14 @@ mod tests {
         let mut snapshot = STATE.with_borrow(Clone::clone);
         assert!(snapshot.for_display(Instant::now(), true).message.is_none());
         assert!(continuous(true));
-        assert!(report_enhanced("market", "请核对发布结果", false));
+        assert_eq!(report_enhanced("qq", "已取消绑定", false), "deferred");
+        assert_eq!(report_enhanced("market", "请核对发布结果", false), "deferred");
         assert_eq!(panel().name, "持续录入");
         assert!(panel().detail.is_empty());
         assert!(continuous(false));
+        assert_eq!(panel().summary, "已取消绑定");
+        STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
+        unsafe { refresh() }
         assert_eq!(panel().summary, "请核对发布结果");
         STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
         unsafe { refresh() }

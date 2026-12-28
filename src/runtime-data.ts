@@ -4,6 +4,25 @@ import type { prepare } from './data/prepare.ts'
 
 export type Snapshot = { sequence: number; schemaVersion: string; files: Record<string, unknown> }
 export let { items, journal, recognition, market, atlas } = development
+export const collectionNames = new Map<string, string>()
+
+// 只取已有签名资料中的确切映射。头像、称号等内部编号不套用同号商品名称。
+function indexCollections(files: Snapshot['files']) {
+  collectionNames.clear()
+  for (const file of ['furniture', 'furniture-sets', 'appearance-sets']) {
+    const rows = files['items/' + file + '.json']
+    if (!Array.isArray(rows)) continue
+    for (const row of rows) {
+      const card = file === 'furniture'
+      const id = card ? row?.cardId : row?.id
+      const name = card ? row?.cardName : row?.name
+      if (!Number.isSafeInteger(id) || !id || typeof name !== 'string' || !name) continue
+      const key = (card ? 'design-cards:' : 'suites:') + id
+      const prior = collectionNames.get(key)
+      collectionNames.set(key, prior !== undefined && prior !== name ? '' : name)
+    }
+  }
+}
 
 async function convert(files: Snapshot['files']) {
   let worker: Worker
@@ -41,6 +60,7 @@ export async function prepareData(snapshot: Snapshot, activate: boolean): Promis
     const { data, ids } = await convert(files)
     if (!activate) return
     await invoke('planet_images', { sequence, ids })
+    indexCollections(files)
     ;({ items, journal, recognition, market, atlas } = data)
   } finally {
     if (activate) activating = false

@@ -26,8 +26,10 @@ function reviewNickname(useRecognition = false) {
 }
 function persist(value: LocalProfile) {
   try {
+    const changedUid = personal.value?.uid !== value.uid
     saveProfile(value)
     personal.value = value
+    if (changedUid) window.dispatchEvent(new Event('shop-profile'))
     problem.value = value.nick && value.starCode && value.uid ? profileError(value) : ''
     return true
   } catch {

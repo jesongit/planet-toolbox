@@ -62,14 +62,25 @@ const request: BackupRequest = async (command, args) => {
   catch (reason) { throw Error(typeof reason === 'string' ? reason : '手账备份请求失败，请稍后重试') }
 }
 
-export async function uploadBackup(marks: Marks, personal: Profile, send = request, canUpload = () => true) {
+// Bot 覆盖预览与 v6 编码使用同一份有效标记。绑定 QQ 群不读取手账。
+export function sharedMarks(marks: Marks) {
+  const normalized = normalizeFurnitureMarks(marks)
+  const result: Marks = {}
+  for (const { key, max } of recordable) {
+    const level = normalized[key]
+    if (Number.isInteger(level) && level > 0 && level <= max) result[key] = level
+  }
+  return result
+}
+
+export async function encodeJournal(marks: Marks, personal: Profile) {
   const profile = backupProfile(personal)
   const backup: JournalBackup = { version: JOURNAL_VERSION, collected: {}, creatureStars: {}, cookingStars: {},
     scope: sharedGroups, mergeOnly: partial, profile }
-  const normalized = normalizeFurnitureMarks(marks)
-  for (const { key, id, kind, max, group } of recordable) {
+  const normalized = sharedMarks(marks)
+  for (const { key, id, kind, group } of recordable) {
     const level = normalized[key]
-    if (!Number.isInteger(level) || level < 1 || level > max) continue
+    if (!level) continue
     const ids = backup.collected[group] ??= []
     if (kind === 'achievements') {
       for (let tier = 1; tier <= level; tier++) ids.push(`${id}-${tier}`)
@@ -82,10 +93,15 @@ export async function uploadBackup(marks: Marks, personal: Profile, send = reque
     backup.mergeOnly = []
   }
   const token = await encodeBackup(backup)
+  return { uid: profile.uid, token }
+}
+
+export async function uploadBackup(marks: Marks, personal: Profile, send = request, canUpload = () => true) {
+  const { uid: expected, token } = await encodeJournal(marks, personal)
   if (!canUpload()) throw Error('本机资料已变化，请重新确认上传。')
   const uid = await send('upload_journal_backup', { token })
-  if (uid !== profile.uid) throw Error('服务返回的 UID 不一致，无法确认上传结果。')
-  return profile.uid
+  if (uid !== expected) throw Error('服务返回的 UID 不一致，无法确认上传结果。')
+  return expected
 }
 
 export async function readMarks(input: string, send = request) {

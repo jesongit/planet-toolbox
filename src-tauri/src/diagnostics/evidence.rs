@@ -16,6 +16,8 @@ pub(super) fn retain_incidents(sample: &mut Value) -> bool {
                         reason,
                         "manual_stop"
                             | "cancelled"
+                            | "enhanced_qq_cancelled"
+                            | "enhanced_qq_disabled"
                             | "complete"
                             | "completed"
                             | "visible_rows_complete"

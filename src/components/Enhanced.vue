@@ -1,0 +1,553 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, proxyRefs, ref, shallowRef, watch as observe } from 'vue'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { items, journalKey } from '../model'
+import { journal } from '../runtime-data'
+import { readLocalProfile } from '../shop-publish'
+import { journalTrace } from '../journal-actions'
+import { marketSchedule } from '../enhanced-schedule'
+import { enhancedNotices } from '../enhanced-notice'
+import { masterEnabled, switchMaster, type MasterAction } from '../enhanced-master'
+import { useQqGroup } from '../qq-group'
+import { useTracking } from './useTracking'
+import { useTrackingAccess } from './useTrackingAccess'
+import { update } from '../updates'
+import { syncPreview, type GameJournal, type SyncPreview } from '../enhanced-sync'
+import type { GameRecord } from '../collection-extras'
+import CollectionChanges from './CollectionChanges.vue'
+import { channels, history, readSettings, uploads, type Channel, type World, type WorldReceipt, type Request } from '../enhanced-market'
+import type { Marks, useJournal } from './useJournal'
+
+const props = defineProps<{ resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; deadline: number | null; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
+const notices = enhancedNotices(args => invoke('enhanced_notice', args))
+const prefsKey = 'xingjian.toolbox.enhanced.v1'
+const receiptsKey = prefsKey + '.receipts'
+const prefs = ref(readSettings(null))
+const choices = ref(readSettings(null))
+const session = ref(0)
+const prompt = ref<HTMLDialogElement>()
+const dialog = ref<HTMLDialogElement>()
+const preview = shallowRef<SyncPreview>()
+const switching = ref(false), saving = ref(false), reading = ref(false), polling = ref(false)
+const status = ref(''), report = ref(''), host = ref(''), warning = ref('')
+const labels = computed(() => (Object.keys(channels) as Channel[]).filter(k => prefs.value[k]).map(k => channels[k]))
+const errors: Record<string,string> = {
+  disabled: '已关闭增强辅助', missing: '未找到游戏', access: '无法只读访问游戏', multiple: '请只运行一个游戏客户端',
+  busy: '正在读取', loading: '等待游戏加载', layout: '当前游戏版本的结构不匹配', incomplete: '本次读取不完整',
+  profile: '无法确认玩家身份', world: '等待房主与场景一致', code: '请先在游戏打开我的星空码', changed: '数据有变化，请重试',
+  invalid: '这批商品或报价未被接受', limited: '发布过于频繁，请稍后再试', conflict: '星笺已有不同报价',
+  unavailable: '行情接口不可用，请检查 Bot 版本', network: '无法连接 Bot', timeout: '请求超时，请核对市场', unknown: '未确认发布结果，请核对市场', storage: '本机记录不可用',
+  invalid_binding: '群绑定已失效，请重新绑定', account_mismatch: '游戏账号与绑定 UID 不一致，增强辅助已停用',
+}
+let disposed = false, restored = false
+const qqDialog = ref<HTMLDialogElement>()
+const botDialog = ref<HTMLDialogElement>()
+const qq = proxyRefs(useQqGroup({
+  session: () => valid(session.value) ? session.value : 0,
+  deadline: () => props.deadline,
+  marks: () => props.marks,
+  gameRecord: () => props.gameRecord,
+  canShare: () => props.canShare,
+  resetting: () => props.resetting,
+  items,
+  bind: args => invoke('enhanced_qq_bind', args),
+  cancelBind: args => invoke('enhanced_qq_cancel', args),
+  verify: args => invoke('enhanced_qq_status', args),
+  preview: args => invoke('enhanced_qq_preview', args),
+  sync: args => invoke('enhanced_qq_sync', args),
+  notify: args => invoke('enhanced_qq_notify', args),
+  show: notices.show,
+}))
+const access = proxyRefs(useTrackingAccess({
+  account: () => qq.binding?.uid ?? '',
+  offline: () => !!qq.binding?.offline,
+  request: uid => invoke('enhanced_qq_access', { uid }),
+  invalid: qq.invalid,
+  show: notices.show,
+  revoked: () => track.turnOff(true),
+  // 启动时两项验证可先后完成。手动开启后才首次获权则仍须用户主动开启追踪。
+  granted: () => { if (!restored && (session.value || switching.value)) track.turnOff(false) },
+}))
+const track = proxyRefs(useTracking({
+  items, show: notices.show, notify: qq.notify, notifyError: qq.notifyError, failure,
+  account: () => qq.binding?.uid ?? '',
+  authorized: () => access.allowed, currentAccess: access.current, rejected: access.rejected,
+  session: () => valid(session.value) ? session.value : 0,
+  schedule: () => schedule(0),
+  read: session => invoke('enhanced_track', { session }),
+}))
+observe(() => qq.comparison, draft => {
+  if (draft) botDialog.value?.showModal()
+  else botDialog.value?.close()
+}, { flush: 'post' })
+observe(() => qq.draft, draft => {
+  if (draft) qqDialog.value?.showModal()
+  else qqDialog.value?.close()
+}, { flush: 'post' })
+let stopDue: (() => void) | undefined
+onMounted(async () => {
+  if (!isTauri()) return
+  void startBinding()
+  try {
+    const stop = await listen<number>('fertilizer-due', e => { void qq.due(e.payload) })
+    if (disposed) stop()
+    else stopDue = stop
+  } catch { if (!disposed) qq.listenerFailed() }
+})
+let syncLog = journalTrace(), switchLog = journalTrace()
+async function startBinding() {
+  const initial = readLocalProfile()?.uid
+  await qq.start()
+  if (disposed || !initial || initial !== qq.verified() || qq.draft || session.value || switching.value) return
+  switchLog = journalTrace()
+  switchLog('enhanced_master_load')
+  try {
+    if (!masterEnabled(initial)) return switchLog('enhanced_master_off')
+  } catch {
+    switchLog('enhanced_master_read_failed')
+    status.value = '读取总开关设置失败，已保持关闭'
+    notices.show(switchLog, 'enhanced', status.value)
+    return
+  }
+  await setEnabled('restore')
+}
+const watch = marketSchedule(
+  () => invoke<boolean>('enhanced_watch',{session:session.value}),
+  reason => poll(reason),
+  () => !valid(session.value) || polling.value || reading.value || !!preview.value || props.resetting || track.scanning,
+  () => journalTrace()('enhanced_watch_stable'),
+  () => track.active ? track.settings.interval * 1000 : 5000,
+  track.scan,
+)
+function disable() {
+  restored = false
+  watch.stop()
+  track.reset()
+  prompt.value?.close()
+  dialog.value?.close()
+  preview.value = undefined
+  status.value = host.value = report.value = ''
+  if (!session.value) return
+  session.value = 0
+  void invoke('enhanced_switch', { enabled:false }).catch(() => journalTrace()('enhanced_failed'))
+}
+observe(() => qq.binding?.uid, uid => { if (!uid) disable() }, { flush: 'sync' })
+observe(() => access.allowed, () => {
+  if (session.value && track.settings.enabled) schedule(0)
+}, { flush: 'sync' })
+try { prefs.value = readSettings(localStorage.getItem(prefsKey)) }
+catch { warning.value = '读取上传设置失败，已暂停自动上传'; prefs.value = { crops:false, shop:false, consignments:false } }
+
+function failure(e: unknown, log: ReturnType<typeof journalTrace>) {
+  if (qq.invalid(e) || e === 'account_mismatch') {
+    disable()
+    notices.show(log, 'enhanced', qq.status = errors[String(e)] ?? errors.invalid_binding)
+  }
+  const code = typeof e === 'string' && Object.hasOwn(errors,e) ? e : 'failed'
+  log(`enhanced_${code}`)
+  return errors[code] ?? (e instanceof Error ? e.message : '操作失败，请稍后重试')
+}
+function schedule(delay: number) {
+  if (!session.value || disposed || (!labels.value.length && !track.active)) watch.stop()
+  else watch.start(delay)
+}
+function preference(key: Channel) {
+  if (!session.value || switching.value) return
+  const log = journalTrace()
+  const next = { ...prefs.value, [key]: !prefs.value[key] }
+  try {
+    localStorage.setItem(prefsKey, JSON.stringify(next))
+    prefs.value = next
+    warning.value = ''
+    notices.show(log, 'enhanced', channels[key] + (next[key] ? '自动上传已开启' : '自动上传已关闭'))
+    log('enhanced_preferences')
+    if (next[key] || !labels.value.length) schedule(0)
+  } catch {
+    warning.value = failure('storage', log)
+    notices.show(log, 'enhanced', '上传设置未保存\n' + warning.value)
+  }
+}
+function toggle() {
+  switchLog = journalTrace()
+  if (session.value) return setEnabled('disable')
+  choices.value = {...prefs.value}
+  switchLog('enhanced_prompt')
+  prompt.value?.showModal()
+}
+function cancelPrompt() {
+  prompt.value?.close()
+  notices.show(switchLog, 'enhanced', '已取消开启')
+  switchLog('enhanced_cancelled')
+}
+async function setEnabled(action: MasterAction) {
+  const enabled = action !== 'disable'
+  const restoring = action === 'restore'
+  restored = restoring
+  switchLog(restoring ? 'enhanced_master_restore' : enabled ? 'enhanced_master_enable' : 'enhanced_master_disable')
+  prompt.value?.close()
+  switching.value = true
+  watch.stop()
+  try {
+    const uid = qq.binding?.uid ?? ''
+    if (enabled && (!uid || qq.verified() !== uid)) throw 'invalid_binding'
+    if (action === 'enable' && (Object.keys(channels) as Channel[]).some(k => choices.value[k] !== prefs.value[k])) {
+      try { localStorage.setItem(prefsKey, JSON.stringify(choices.value)) }
+      catch { throw 'storage' }
+      prefs.value = {...choices.value}
+      warning.value = ''
+      switchLog('enhanced_preferences')
+    }
+    const { id, saved } = await switchMaster(action, uid, () => !disposed && qq.verified() === uid,
+      on => invoke<number>('enhanced_switch', { enabled:on, uid }))
+    // 自动恢复已随绑定发起启动检查。手动开启先暂停旧权限，普通功能无需等 Bot 回复。
+    if (action === 'enable') void access.checkOnEnable()
+    session.value = id
+    status.value = report.value = host.value = ''
+    notices.reset()
+    if (!saved) {
+      switchLog('enhanced_master_write_failed')
+      status.value = enabled ? '本次已开启，总开关设置未保存' : '本次已关闭，总开关设置未保存，重启后请核对'
+    } else if (!restoring) switchLog('enhanced_master_saved')
+    const summary = enabled
+      ? (restoring ? '已恢复上次设置，增强辅助已开启' : '已开启') + '\n' + (labels.value.length ? '自动上传 ' + labels.value.join('、') : '自动上传已关闭')
+      : '已关闭，停止读取游戏内存'
+    notices.show(switchLog, 'enhanced', status.value || summary)
+    if (restoring) switchLog('enhanced_master_restored')
+    switchLog(enabled ? 'enhanced_ready' : 'enhanced_disabled')
+    if (enabled) schedule(0)
+    else track.reset()
+  } catch (e) {
+    restored = false
+    if (!enabled) disable()
+    status.value = failure(e, switchLog)
+    notices.show(switchLog, 'enhanced', (restoring ? '自动恢复失败\n' : '切换失败\n') + status.value)
+  }
+  finally { switching.value = false }
+}
+function valid(id: number): boolean {
+  return !!id && !disposed && !switching.value && session.value === id && !update.installing && !!qq.verified()
+}
+async function sync() {
+  const id = session.value
+  if (!valid(id) || reading.value || props.resetting) return
+  reading.value = true
+  syncLog = journalTrace()
+  syncLog('enhanced_sync')
+  status.value = '正在读取个人信息和手账…'
+  notices.show(syncLog, 'sync', status.value, true)
+  try {
+    const game = await invoke<GameJournal>('enhanced_read', { session:id, sync:true, tracking:false, market:false })
+    if (!valid(id)) throw 'disabled'
+    if (game.profile.uid !== qq.verified()) throw 'account_mismatch'
+    const before = readLocalProfile()
+    if (!before) throw 'storage'
+    syncLog(game.visiting ? 'enhanced_sync_visit' : 'enhanced_sync_home')
+    preview.value = syncPreview(game, before, props.marks, items, journal.codexAliases, journalKey, props.gameRecord)
+    status.value = ''
+    syncLog(preview.value.extras.score === undefined ? 'enhanced_score_missing' : 'enhanced_score_verified')
+    syncLog(preview.value.extras.missing.length ? 'enhanced_groups_missing' : 'enhanced_groups_verified')
+    syncLog(preview.value.extras.outfitSize ? 'enhanced_scope_verified' : 'enhanced_scope_missing')
+    syncLog('enhanced_preview', preview.value.counts)
+    await nextTick()
+    dialog.value?.showModal()
+    const draft = preview.value
+    const count = draft.total
+    const summary = [`已核实 ${draft.counts.verified + draft.extras.verified} 项`, draft.lowered && '降级 ' + draft.lowered,
+      draft.cleared && '清除 ' + draft.cleared, draft.skipped.length && '未确认 ' + draft.skipped.length].filter(Boolean).join(' · ')
+    notices.show(syncLog, 'sync', (draft.visiting ? '本人手账 · ' : '') + (count ? `${count} 项变更，等待确认` : '无变更') + '\n' + summary +
+      (draft.extras.score === undefined ? ' · 收藏值未读到' : ''))
+  } catch (e) {
+    if (valid(id)) {
+      status.value = failure(e,syncLog)
+      notices.show(syncLog, 'sync', '读取未完成\n' + status.value)
+    } else syncLog('enhanced_cancelled')
+  }
+  finally { reading.value = false }
+}
+function cancel() {
+  if (saving.value) return
+  preview.value = undefined
+  dialog.value?.close()
+  status.value = '已取消，未写入'
+  notices.show(syncLog, 'sync', status.value)
+  syncLog('enhanced_cancelled')
+}
+async function save() {
+  const draft = preview.value, id = session.value
+  if (!draft || saving.value || !valid(id)) return
+  saving.value = true
+  syncLog('enhanced_confirm')
+  notices.show(syncLog, 'sync', '正在保存到本机', true)
+  try {
+    await props.applyGame(draft, () => valid(id))
+    status.value = `已同步 ${draft.total} 项` + (draft.extras.score === undefined ? '，保留原收藏值' : '，万象收藏值 ' + draft.extras.score)
+    notices.show(syncLog, 'sync', '已保存到本机\n' + status.value)
+    syncLog('enhanced_saved')
+  } catch (e) {
+    status.value = failure(e,syncLog)
+    notices.show(syncLog, 'sync', '未能保存\n' + status.value)
+  }
+  finally { saving.value = false; preview.value = undefined; dialog.value?.close() }
+}
+
+async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
+  const manual = reason === 'manual'
+  const id = session.value
+  if (!valid(id) || (!labels.value.length && !track.active) || polling.value || reading.value || preview.value || props.resetting) return false
+  let captured = false
+  polling.value = true
+  const log = journalTrace()
+  log('enhanced_poll')
+  log(`enhanced_read_${reason}`)
+  if (manual) notices.show(log, 'market', '正在检查行情', true)
+  const current = () => valid(id) && (!!labels.value.length || track.active)
+  try {
+    const tracking = track.active && access.current()
+    if (!tracking && !labels.value.length) throw 'disabled'
+    const world = await invoke<World>('enhanced_read',{session:id,sync:false,tracking,market:!!labels.value.length})
+    if (!current()) throw 'disabled'
+    if (!world.visiting && world.profile.uid !== qq.verified()) throw 'account_mismatch'
+    captured = true
+    const { profile, visiting, gather } = world
+    log(visiting ? 'enhanced_visit' : 'enhanced_home')
+    if (tracking && track.active) await track.scan(visiting ? { uid:profile.uid, nick:profile.nick } : profile, reason === 'switch')
+    if (!current()) throw 'disabled'
+    if (!labels.value.length) {
+      log('enhanced_done')
+      return true
+    }
+    const { marketItem } = await import('../market-directory')
+    const now = Date.now()
+    const cache = history(localStorage.getItem(receiptsKey),now)
+    const { body, todo, goods, entries, available } = uploads(world,items,marketItem,now,cache,prefs.value)
+    host.value = [visiting ? '拜访' : '本岛', profile.nick, profile.uid, !visiting && profile.starCode,
+      visiting && gather !== null ? (gather ? '采集已开' : '采集未开') : ''].filter(Boolean).join(' · ')
+    const info = [prefs.value.crops && (world.prices ? '菜价 ' + entries.length : '菜价未读到'),
+      prefs.value.shop && '商品 ' + goods.length, prefs.value.consignments && ('在售 ' + (available ?? '未读到'))].filter(Boolean)
+    const confirmed: Request[] = []
+    const failures: string[] = []
+    if (todo.length) {
+      if (!current() || !labels.value.length) throw 'disabled'
+      if (!reading.value && !preview.value) notices.startUpload(log, world, manual)
+      // 整个世界一次提交。先持久化待核对记录，超时或退出后不自动重复上架。
+      const pending = todo.map(({keys}) => keys.map(key => ({key,id:''})))
+      const original = cache.sent.length
+      cache.sent.push(...pending.flat())
+      localStorage.setItem(receiptsKey,JSON.stringify(cache))
+      log('enhanced_world_relay')
+      let results: WorldReceipt[]
+      try {
+        results = await invoke<WorldReceipt[]>('enhanced_publish',{session:id, body})
+      } catch (e) {
+        if (e !== 'unknown' && e !== 'timeout') {
+          cache.sent.length = original
+          localStorage.setItem(receiptsKey,JSON.stringify(cache))
+        }
+        throw e
+      }
+      cache.sent.length = original
+      todo.forEach(({request},i) => {
+        log(`enhanced_${request.channel}`)
+        const outcome = results[i] ?? {error:'unknown'}
+        if ('error' in outcome) {
+          const channel = request.channel === 'sold' ? '寄售售罄' : channels[request.channel]
+          failures.push(channel + ' · ' + failure(outcome.error,log))
+          if (outcome.error === 'unknown' || outcome.error === 'timeout') cache.sent.push(...pending[i])
+          return
+        }
+        pending[i].forEach((entry,j) => entry.id = outcome.ids[j] ?? '')
+        cache.sent.push(...pending[i])
+        confirmed.push(request)
+        log('enhanced_received')
+      })
+      localStorage.setItem(receiptsKey,JSON.stringify(cache))
+    }
+    if (!current()) throw 'disabled'
+    const sent = confirmed.length
+    const missing = [
+      prefs.value.crops && !world.prices && '菜价未读到',
+      prefs.value.consignments && !world.slots && '寄售架未读到',
+    ].filter((x): x is string => !!x)
+    notices.finish(log, { world, manual, confirmed, failures, missing })
+    report.value = [...info, sent ? (failures.length ? '部分已确认' : '上传已确认') : failures.length ? '' : '无新增上传', ...failures].filter(Boolean).join(' · ')
+    log(failures.length ? 'enhanced_failed' : sent ? 'enhanced_done' : 'enhanced_unchanged')
+  } catch (e) {
+    if (!valid(id)) { log('enhanced_cancelled'); return false }
+    if (access.rejected(e)) { log('enhanced_cancelled'); return false }
+    const message = failure(e,log)
+    if (current()) {
+      report.value = message
+      host.value = ''
+      if (track.active && !captured) {
+        if (track.status !== message) notices.show(log, 'tracking', '等待扫描 · ' + message)
+        track.status = message
+      } else notices.failed(log, message, manual)
+    }
+  } finally { polling.value = false }
+  return captured
+}
+onUnmounted(() => {
+  disposed = true
+  stopDue?.()
+  watch.stop()
+  if (session.value) void invoke('enhanced_switch',{enabled:false}).catch(() => {})
+})
+</script>
+<template>
+  <section aria-label="增强辅助">
+    <div class="panel">
+      <div class="binding">
+        <span v-if="qq.binding">UID {{ qq.binding.uid }}</span>
+        <button class="soft" :disabled="switching || resetting || reading || qq.comparing || qq.sending" @click="qq.open">
+          {{ qq.binding ? '重新绑定 QQ 群' : '绑定 QQ 群' }}
+        </button>
+      </div>
+      <p v-if="qq.status" class="qq-status" role="status">{{ qq.status }}</p>
+      <template v-if="qq.binding">
+        <p v-if="qq.binding.offline" role="status">离线验证有效至 {{ new Date(qq.binding.until).toLocaleString('zh-CN', {hour12:false}) }}</p>
+        <button class="toggle" role="switch" :aria-checked="!!session" :disabled="switching || !isTauri() || saving || qq.sending" @click="toggle">增强辅助总开关<span /></button>
+        <div class="sync-buttons">
+          <button class="primary" :disabled="!session || reading || switching || resetting || qq.comparing || track.scanning" @click="sync">{{ reading ? '正在读取…' : '从游戏同步' }}</button>
+          <button class="soft" :disabled="!session || reading || switching || resetting || qq.comparing || qq.sending" @click="qq.compare">{{ qq.comparing ? '正在对比…' : '同步到 Bot' }}</button>
+        </div>
+        <p v-if="status" role="status">{{ status }}</p>
+        <button class="toggle" role="switch" :disabled="!session || switching || !qq.listening"
+          :aria-checked="!!session && qq.listening && qq.binding.fertilizer" @click="qq.toggle">QQ 群肥料提醒<span /></button>
+        <p v-if="!qq.listening" role="alert">群提醒服务连接失败，请重启工具箱</p>
+        <button v-for="(label,key) in channels" :key="key" class="toggle" role="switch" :disabled="!session || switching"
+          :aria-checked="!!session && prefs[key]" @click="preference(key)">自动上传{{ label }}<span /></button>
+        <p v-if="warning" role="alert">{{ warning }}</p>
+        <button v-if="access.allowed" class="toggle" role="switch" :disabled="!session || switching" :aria-checked="!!session && track.settings.enabled"
+          @click="track.set({ enabled: !track.settings.enabled })">生物追踪<span /></button>
+        <template v-if="access.allowed && session && track.settings.enabled">
+          <label class="interval">扫描间隔<span><input type="number" min="1" max="3600" step="1" :value="track.settings.interval"
+            :disabled="switching" @change="track.editInterval" /> 秒</span></label>
+          <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.rainbow"
+            @click="track.set({ rainbow: !track.settings.rainbow })">焕彩提醒<span /></button>
+          <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.gold"
+            @click="track.set({ gold: !track.settings.gold })">金色提醒<span /></button>
+          <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.journal"
+            @click="track.set({ journal: !track.settings.journal })">图鉴提醒（新图鉴、升星）<span /></button>
+        </template>
+        <p v-if="access.allowed && track.status" role="status">{{ track.status }}</p>
+        <template v-if="session && labels.length">
+          <p v-if="host">{{ host }}</p>
+          <p v-if="report" role="status">{{ report }}</p>
+          <button class="soft" :disabled="polling || reading || track.scanning || switching" @click="watch.manual(() => poll('manual'))">{{ polling ? '核对中…' : '立即检查行情' }}</button>
+        </template>
+      </template>
+    </div>
+    <dialog ref="qqDialog" aria-labelledby="qq-title" @cancel.prevent="qq.cancel">
+      <template v-if="qq.draft">
+        <strong id="qq-title">绑定 QQ 群</strong>
+        <template v-if="!qq.command">
+          <p>向群机器人（bot.posase.net）提交 UID {{ qq.draft.uid }} 和本机绑定凭据，不上传手账。</p>
+          <p>认领后，机器人会在最后绑定的群里 @ 你，群友都能看到提醒。</p>
+          <p v-if="qq.binding" class="danger">重新绑定会停用增强辅助。</p>
+          <div class="actions">
+            <button autofocus class="soft" @click="qq.cancel">取消</button>
+            <button class="primary" :disabled="qq.pending" @click="qq.issue">{{ qq.pending ? '申请中…' : '获取绑定指令' }}</button>
+          </div>
+        </template>
+        <template v-else>
+          <p>在希望接收提醒的 QQ 群发送下方指令。临时码 {{ new Date(qq.expires).toLocaleTimeString('zh-CN', {hour12:false}) }} 到期，只能认领一次。</p>
+          <div class="binding"><code>{{ qq.command }}</code><button class="soft" @click="qq.copy">复制指令</button></div>
+          <p class="danger">只用自己申请的码，勿转发。</p>
+          <p role="status">{{ qq.hint || '等待群内认领，验证通过后自动解锁。' }}</p>
+          <div class="actions"><button class="soft" @click="qq.cancel">取消绑定</button></div>
+        </template>
+      </template>
+    </dialog>
+    <dialog ref="botDialog" aria-labelledby="bot-title" @cancel.prevent="qq.cancelComparison">
+      <template v-if="qq.comparison">
+        <strong id="bot-title">确认同步到 Bot</strong>
+        <p>将用本机名片和手账覆盖 Bot 对应记录。额外解锁项只追加，群友可查询同步后的资料。</p>
+        <p>新增 {{ qq.comparison.added }} · 提升 {{ qq.comparison.raised }} · 降级 {{ qq.comparison.lowered }} · 清除 {{ qq.comparison.cleared }}</p>
+        <p v-if="qq.comparison.lowered || qq.comparison.cleared" class="danger">降级与清除会覆盖 Bot 原有进度。</p>
+        <div class="changes" tabindex="0">
+          <CollectionChanges :data="qq.comparison.extras" bot />
+          <p v-for="x in qq.comparison.identity" :key="x.name" :class="{danger:!x.to}">{{ x.name }}　{{ x.from || '未填写' }} → {{ x.to || '清空' }}</p>
+          <p v-for="x in qq.comparison.changes" :key="x.key" :class="{danger:x.loss}">{{ x.name }}　{{ x.from }} → {{ x.to }}</p>
+        </div>
+        <div class="actions"><button autofocus class="soft" :disabled="qq.sending" @click="qq.cancelComparison">取消</button>
+          <button class="primary" :disabled="qq.sending" @click="qq.sync">{{ qq.sending ? '同步中…' : '确认覆盖 Bot' }}</button></div>
+      </template>
+    </dialog>
+    <dialog ref="prompt" aria-labelledby="enhanced-title" @cancel.prevent="cancelPrompt">
+      <strong id="enhanced-title">重要提醒</strong>
+      <p class="danger">开启后会读取游戏进程内存，可能导致封号，请慎用。</p>
+      <p>Bot 会按房主 UID 从群资料补全缺失的星空码。上传到星布谷星笺后，房主昵称、UID、可用的星空码和行情会公开。知道 UID 的人可能读取对应的云端手账。</p>
+      <p>总开关会记住你的选择。下次启动时，同一账号通过绑定验证后会自动开启。</p>
+      <p>选择经 Bot 自动上传的内容。</p>
+      <p v-if="qq.binding?.fertilizer && qq.listening">将恢复 QQ 群肥料提醒，到期时群友可见。</p>
+      <p v-if="access.allowed">生物追踪提醒会在 QQ 群公开房主昵称、UID、可用的星空码、生物名称和大致方位。{{ track.active ? '本次将恢复追踪。' : '' }}</p>
+      <div class="choices">
+        <label v-for="(label,key) in channels" :key="key"><input type="checkbox" v-model="choices[key]" />{{ label }}</label>
+      </div>
+      <div class="actions"><button autofocus class="soft" @click="cancelPrompt">取消</button><button class="primary" @click="setEnabled('enable')">知晓风险并开启</button></div>
+    </dialog>
+    <dialog ref="dialog" aria-labelledby="game-preview" @cancel.prevent="cancel">
+      <template v-if="preview">
+        <strong id="game-preview">{{ preview.visiting ? '确认同步本人手账到本机' : '确认同步到本机' }}</strong>
+        <p>{{ preview.profile.nick }} · UID {{ preview.profile.uid }}<template v-if="!preview.visiting"> · {{ preview.profile.starCode }}</template></p>
+        <p v-if="preview.visiting">{{ preview.profile.starCode ? '星空码沿用本机记录 ' + preview.profile.starCode : '星空码未填写，本次保持为空' }}</p>
+        <p v-if="preview.previous.uid && preview.previous.uid !== preview.profile.uid" class="danger">将切换账号，并覆盖本机已核实的手账进度。</p>
+        <p>已核实 {{ preview.counts.verified + preview.extras.verified }} 项</p>
+        <p>新增 {{ preview.added }} · 提升 {{ preview.raised }} · 降级 {{ preview.lowered }} · 清除 {{ preview.cleared }}</p>
+        <div class="changes" tabindex="0">
+          <CollectionChanges :data="preview.extras" />
+          <p v-for="x in preview.identity" :key="x.name">{{ x.name }}　{{ x.from }} → {{ x.to }}</p>
+          <p v-for="x in preview.changes" :key="x.key" :class="{danger:x.loss}">{{ x.name }}　{{ x.from }} → {{ x.to }}</p>
+          <p v-if="!preview.total">{{ preview.counts.verified || preview.extras.verified || preview.extras.score !== undefined ? '已核实的记录均一致' : '没有可核实的记录' }}</p>
+          <details v-if="preview.skipped.length"><summary>未确认 {{ preview.skipped.length }} 项，保留原记录</summary>
+            <p v-for="group in preview.skippedGroups" :key="group.reason">{{ group.reason }}（{{ group.names.length }}）<br>{{ group.names.join('、') }}</p>
+          </details>
+          <details v-if="preview.absentGroups.length">
+            <summary>无记录 {{ preview.counts.outside + preview.counts.missing }} 项，不作变更</summary>
+            <p>本地没有标记，游戏也没有返回对应进度。</p>
+            <details v-for="group in preview.absentGroups" :key="group.reason">
+              <summary>{{ group.reason }}（{{ group.names.length }}）</summary>
+              <p>{{ group.names.join('、') }}</p>
+            </details>
+          </details>
+        </div>
+        <div class="actions"><button autofocus class="soft" :disabled="saving" @click="cancel">取消</button>
+          <button class="primary" :disabled="saving || !preview.total" @click="save">{{ saving ? '保存中…' : '按读取结果覆盖' }}</button></div>
+      </template>
+    </dialog>
+  </section>
+</template>
+<style scoped>
+.choices { display:flex; flex-wrap:wrap; gap:4px 12px; margin:6px 0 10px }
+.choices label { display:flex; align-items:center; gap:4px; min-height:28px; cursor:pointer }
+.choices input { accent-color:var(--blue-book); margin:0 }
+details { margin:6px 0 }
+details details { margin-left:8px }
+.panel, dialog { color: var(--ink); font-size: 13px; background: var(--paper-card); border: 1px solid var(--line-strong); border-radius: 16px; padding: 10px 14px }
+.panel { display: grid; gap: 6px }
+.sync-buttons { display:grid; grid-template-columns:1fr 1fr; gap:6px }
+.interval { display:flex; align-items:center; justify-content:space-between }
+.interval input { width:70px; padding:3px 6px; border-radius:7px; border:1px solid var(--line-strong); background:var(--paper-card); color:var(--ink); font:inherit }
+.binding { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+.binding button { flex:1 }
+.binding span { color:var(--ink-2); font-variant-numeric:tabular-nums }
+.binding code { background:var(--blue-soft); color:var(--blue-ink); border-radius:8px; padding:5px 10px; font:700 18px Consolas,monospace; user-select:all }
+.qq-status { white-space:pre-line; color:var(--ink-2); margin:0 }
+.toggle, .actions { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.toggle { padding: 0; min-height: 28px }
+.toggle span { background:var(--line-strong); border-radius:16px; width:36px; padding:3px }
+.toggle span::after { content:''; display:block; border-radius:50%; background:white; width:14px; height:14px }
+[aria-checked=true] span { background:var(--blue-book) }
+[aria-checked=true] span::after { transform:translateX(16px) }
+.primary { background:var(--yellow); color:#493c2e; min-height:34px }
+p { margin:6px 0; overflow-wrap:anywhere; line-height:1.55 }
+dialog { width:min(380px, 91vw); max-height:90vh; overflow:auto }
+dialog::backdrop { background:#17203370 }
+strong { font-size:16px }
+.danger { color:var(--coral-ink); font-weight:700 }
+.actions { margin-top:12px }
+.actions button { flex:1 0 auto; min-height:34px }
+.changes { max-height:42vh; overflow:auto; border-block:1px solid var(--line-strong); padding:5px 0 }
+summary { cursor:pointer; color:var(--ink-2) }
+</style>

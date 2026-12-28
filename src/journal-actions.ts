@@ -3,6 +3,7 @@ import type { AtlasSort } from './atlas-sort.ts'
 import type { SettingsPage } from './settings-pages.ts'
 
 type JournalAction = 'radiant_filter' | 'preview' | 'cancelled' | 'atlas' | 'all' | 'busy'
+  | `enhanced_${string}`
   | `settings_${SettingsPage}`
   | `atlas_sort_${AtlasSort}` | 'atlas_quality_full' | 'atlas_quality_partial' | 'atlas_quality_missing'
   | 'badge_max' | 'badge_perfect' | 'badge_saved' | 'badge_unsaved' | 'badge_stale'
@@ -21,9 +22,9 @@ let sequence = 0
 export function journalTrace() {
   const runId = ++sequence
   const start = performance.now()
-  return (action: JournalAction) => {
+  return (action: JournalAction, coverage?: { verified:number; outside:number; missing:number; unresolved:number }) => {
     if (isTauri()) void invoke('journal_event', {
-      runId, action, elapsedMs: Math.floor(performance.now() - start),
+      runId, action, elapsedMs: Math.floor(performance.now() - start), ...(coverage && {coverage}),
     }).catch(() => {})
   }
 }

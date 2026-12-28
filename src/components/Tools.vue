@@ -9,11 +9,20 @@ import AutoCooking from './AutoCooking.vue'
 import ShopTools from './ShopTools.vue'
 import Experience from './Experience.vue'
 import Gather from './Gather.vue'
+import Enhanced from './Enhanced.vue'
+import type { Marks, useJournal } from './useJournal'
+import type { GameRecord } from '../collection-extras'
 import { features, useExperience } from '../experience'
 import { update } from '../updates'
 import { useCookingStatus } from '../cooking-status'
 
-const props = defineProps<{ visible: boolean; resetting: boolean }>()
+const enhancedAvailable = ref(false)
+const pages = computed(() => enhancedAvailable.value ? ['常规', '优化', '增强'] : ['常规', '优化'])
+onMounted(async () => {
+  if (isTauri()) enhancedAvailable.value = await invoke<boolean>('enhanced_available').catch(() => false)
+})
+const page = ref('常规')
+const props = defineProps<{ visible: boolean; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
 const emit = defineEmits<{ notify: [text: string] }>()
 const experience = useExperience(invoke)
 const cooking = useCookingStatus(invoke)
@@ -123,35 +132,48 @@ async function change(n: number | null) {
 </script>
 <template>
   <section class="utilities" aria-label="工具">
-    <h2>肥料发酵提醒</h2>
-    <div class="card">
-      <template v-if="state.deadline">
-        <div class="countdown">
-          <small>{{ due }} 提醒</small>
-          <strong>{{ seconds ? `${duration(Math.floor(seconds / 60))}:${digits(seconds % 60)}` : '肥料发酵好了' }}</strong>
-        </div>
-        <button class="action" :disabled="busy" @click="change(null)">{{ seconds ? '取消提醒' : '知道了' }}</button>
-      </template>
-      <template v-else>
-        <div class="picker" title="滚动滚轮、上下拖动或点击相邻数字">
-          <TimeWheel v-model="hours" unit="小时" :count="100" />小时
-          <TimeWheel v-model="minutes" unit="分钟" :count="60" />分钟
-        </div>
-        <button class="action" :disabled="busy || !hours && !minutes" @click="change(hours * 60 + minutes)">开始提醒</button>
-        <div v-if="state.recent.length" class="recent">最近
-          <button v-for="n in state.recent" :key="n" class="soft" :disabled="busy" :title="`立即开始 ${Math.floor(n / 60)} 小时 ${n % 60} 分钟提醒`" @click="change(n)">{{ duration(n) }}</button>
-        </div>
-      </template>
-      <p v-if="warning" role="alert">{{ warning }}</p>
+    <div class="subnav" role="group" aria-label="工具分类">
+      <button v-for="label in pages" :key="label" :aria-pressed="page === label" @click="page = label">{{ label }}</button>
     </div>
-    <AutoCooking v-if="visible" :cooking="cooking" />
-    <ShopTools />
-    <Gather v-if="visible" :experience="experience" />
-    <Experience :experience="experience" @notify="emit('notify', $event)" />
+    <div class="tool-content">
+      <div v-show="page === '常规'">
+        <h2>肥料发酵提醒</h2>
+        <div class="card">
+          <template v-if="state.deadline">
+            <div class="countdown">
+              <small>{{ due }} 提醒</small>
+              <strong>{{ seconds ? `${duration(Math.floor(seconds / 60))}:${digits(seconds % 60)}` : '肥料发酵好了' }}</strong>
+            </div>
+            <button class="action" :disabled="busy" @click="change(null)">{{ seconds ? '取消提醒' : '知道了' }}</button>
+          </template>
+          <template v-else>
+            <div class="picker" title="滚动滚轮、上下拖动或点击相邻数字">
+              <TimeWheel v-model="hours" unit="小时" :count="100" />小时
+              <TimeWheel v-model="minutes" unit="分钟" :count="60" />分钟
+            </div>
+            <button class="action" :disabled="busy || !hours && !minutes" @click="change(hours * 60 + minutes)">开始提醒</button>
+            <div v-if="state.recent.length" class="recent">最近
+              <button v-for="n in state.recent" :key="n" class="soft" :disabled="busy" :title="`立即开始 ${Math.floor(n / 60)} 小时 ${n % 60} 分钟提醒`" @click="change(n)">{{ duration(n) }}</button>
+            </div>
+          </template>
+          <p v-if="warning" role="alert">{{ warning }}</p>
+        </div>
+        <AutoCooking v-if="visible && page === '常规'" :cooking="cooking" />
+        <ShopTools />
+      </div>
+      <div v-show="page === '优化'">
+        <Gather v-if="visible && page === '优化'" :experience="experience" />
+        <Experience :experience="experience" @notify="emit('notify', $event)" />
+      </div>
+      <Enhanced v-if="enhancedAvailable" v-show="page === '增强'" :marks="marks" :apply-game="applyGame" :resetting="resetting"
+        :can-share="canShare" :game-record="gameRecord" :deadline="state.deadline" />
+    </div>
   </section>
 </template>
 <style scoped>
-.browse .utilities { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 0 3px 8px; }
+.browse .utilities { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+.subnav { flex-shrink: 0; }
+.tool-content { min-height: 0; overflow-y: auto; padding: 0 3px 8px; }
 h2 { font-size: 13px; margin: 5px 5px 4px; color: var(--ink-2); }
 .card { background: color-mix(in srgb, var(--paper-card) 90%, transparent); border: 1px solid var(--line-strong); border-radius: 16px; padding: 10px 14px; display: grid; gap: 10px; }
 .picker, .recent, .countdown { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--ink-2); font-size: 13px; }

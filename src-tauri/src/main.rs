@@ -4,6 +4,12 @@ mod codex;
 mod cooking;
 mod diagnostics;
 mod distributor;
+include!(concat!(env!("OUT_DIR"), "/registration.rs"));
+
+#[tauri::command]
+fn enhanced_available() -> bool {
+    cfg!(local_module)
+}
 mod experience;
 mod game_focus;
 mod images;
@@ -282,6 +288,31 @@ fn main() {
             experience::unlock::auto_unlock_valid,
             experience::unlock::auto_unlock_finish,
             market::read_market,
+            enhanced_available,
+            #[cfg(local_module)]
+            enhanced::enhanced_switch,
+            #[cfg(local_module)]
+            enhanced::enhanced_read,
+            #[cfg(local_module)]
+            enhanced::enhanced_watch,
+            #[cfg(local_module)]
+            enhanced::enhanced_track,
+            #[cfg(local_module)]
+            enhanced::enhanced_publish,
+            #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_bind,
+            #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_cancel,
+            #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_status,
+            #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_access,
+            #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_preview,
+            #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_sync,
+            #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_notify,
             nickname::recognize_nickname,
             shop_publish::publish_shop,
             visit::visit_planet,
