@@ -1,6 +1,6 @@
 import { ref, shallowRef } from 'vue'
 import { addCreatures, creatureIsland, creatureNames, readToday, type TodayCreatures } from '../today-creatures.ts'
-import { displayKey, journalKey, journalMax, normalizeFurnitureMarks, type Item } from '../catalog-core.ts'
+import { displayKey, journalKey, journalMax, normalizeFurnitureMarks, ratingBadge, type Item } from '../catalog-core.ts'
 import { dailyRecord, openRecord, RecordCancelled, reminderRecord, trackRecordTask } from '../records.ts'
 import { readDaily } from '../daily.ts'
 import { readReminder } from '../fertilizer.ts'
@@ -101,15 +101,30 @@ export function useJournal(notify: (message: string) => void) {
     })) notify(remove ? '已取消固定' : '已加入固定清单')
   }
 
-  async function record(item: Item, value: number) {
+  async function record(item: Item, value: number, source?: 'badge') {
     const previous = marks.value[item.key]
-    if (!await persist(({ marks, recent }) => {
-      // A click made before the long press finished saving never confirmed a downgrade.
-      if (item.kind === 'creatures' && marks[item.key] === 4 && previous !== 4 && value !== 4) throw new RecordCancelled()
+    const log = source === 'badge' ? journalTrace() : undefined
+    if (source === 'badge') {
+      log?.(item.kind === 'creatures' ? 'badge_max' : 'badge_perfect')
+      if (ratingBadge(item, previous)?.next !== value) {
+        log?.('badge_stale')
+        return false
+      }
+    } else if (value === 4 && (item.kind === 'creatures' || item.kind === 'cooking')) return false
+    let stale = false
+    const saved = await persist(({ marks, recent }) => {
+      // 仅处理点击时看到的徽章状态，避免排队中的重复点击覆盖刚保存的进度。
+      if ((source === 'badge' && marks[item.key] !== previous) ||
+          ((item.kind === 'creatures' || item.kind === 'cooking') && marks[item.key] === 4 && previous !== 4 && value !== 4)) {
+        stale = true
+        throw new RecordCancelled()
+      }
       if (value) marks[item.key] = value
       else delete marks[item.key]
       return { marks, recent: withRecent(item, recent) }
-    })) return false
+    })
+    log?.(saved ? 'badge_saved' : stale ? 'badge_stale' : 'badge_unsaved')
+    if (!saved) return false
     if (!item.targets) {
       const label = item.kind === 'creatures' && value === 4 ? '焕彩' : `${value} 星`
       notify(`${item.name} · ${value ? item.max === 1 ? '已标记' : label : '已清除'}`)

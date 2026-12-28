@@ -1,68 +1,78 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startHold } from '../src/components/radianceHold.ts'
+import { ratingBadge } from '../src/catalog-core.ts'
 
-function fixture(t) {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const icon = Object.assign(new EventTarget(), {
-    isConnected: true,
-    contains: node => node === icon,
-    setPointerCapture(id) { this.pointer = id },
-    hasPointerCapture(id) { return this.pointer === id },
-    releasePointerCapture() { delete this.pointer },
-  })
-  globalThis.window = new EventTarget()
-  globalThis.document = Object.assign(new EventTarget(), {
-    activeElement: icon, hasFocus: () => true, elementFromPoint: x => x < 42 ? icon : null,
-  })
-  t.after(() => { delete globalThis.window; delete globalThis.document })
-  const calls = []
-  const start = (input = { pointerId: 7, clientX: 10 }) => startHold({ currentTarget: icon, ...input },
-    () => calls.push('unlock'), () => calls.push('finish'))
-  const fire = (target, type, fields) => target.dispatchEvent(Object.assign(new Event(type), fields))
-  return { icon, calls, start, fire }
-}
-
-test('生物图标必须连续按满三秒，只触发一次并释放指针', t => {
-  const { icon, calls, start, fire } = fixture(t)
-  const stop = start()
-  t.mock.timers.tick(2999)
-  assert.deepEqual(calls, [])
-  t.mock.timers.tick(1)
-  fire(window, 'pointerup')
-  stop()
-  t.mock.timers.tick(3000)
-  assert.deepEqual(calls, ['finish', 'unlock'])
-  assert.equal(icon.pointer, undefined)
+const fish = { kind: 'creatures', key: 'creatures:41001', name: '三色锦鲤', max: 4 }
+const dish = { kind: 'cooking', key: 'cooking:2110024', name: '时鱼汤', max: 4 }
+const events = []
+let raw, fail
+globalThis.isTauri = true
+globalThis.window = { __TAURI_INTERNALS__: {
+  async invoke(cmd, args) {
+    if (cmd === 'journal_event') return events.push(args)
+    if (cmd === 'island_creatures') return
+    if (cmd === 'read_record') return args.name === 'journal' ? raw : null
+    assert.equal(cmd, 'write_record')
+    if (fail) throw Error('full')
+    assert.equal(args.expected, raw)
+    raw = args.data
+  },
+} }
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem() {} } })
+const { useJournal } = await import('../src/components/useJournal.ts')
+test.beforeEach(() => {
+  events.length = 0
+  raw = JSON.stringify({ marks: {}, recent: [], fixed: [] })
+  fail = false
 })
 
-test('拖出再移回、松手、失焦、取消、切换条目和窗口隐藏均终止本次长按', t => {
-  const { icon, calls, start, fire } = fixture(t)
-  for (const interrupt of [
-    () => { for (const clientX of [45, 10]) fire(window, 'pointermove', { pointerId: 7, buttons: 1, clientX }) },
-    ...['pointerup', 'pointercancel', 'scroll', 'blur', 'keydown', 'pointerdown'].map(type => () => fire(window, type)),
-    ...['lostpointercapture', 'pointerleave', 'blur'].map(type => () => fire(icon, type)),
-    () => fire(document, 'visibilitychange'), stop => stop(),
-  ]) {
-    const stop = start()
-    t.mock.timers.tick(2999)
-    interrupt(stop)
-    t.mock.timers.tick(3000)
-    assert.deepEqual(calls.splice(0), ['finish'])
+test('三星才显示 MAX 或完美，点击点亮，再点清除，预览和其他分类没有徽章', () => {
+  for (const [item, label] of [[fish, 'MAX'], [dish, '完美']]) {
+    for (const value of [undefined, 0, 1, 2, 3.5, 5]) assert.equal(ratingBadge(item, value), undefined)
+    assert.equal(ratingBadge({ ...item, max: 3 }, 3), undefined)
+    assert.deepEqual(ratingBadge(item, 3), { label, next: 4 })
+    assert.deepEqual(ratingBadge(item, 4), { label, next: 0 })
+  }
+  assert.equal(ratingBadge({ kind: 'achievements', max: 4 }, 3), undefined)
+})
+
+test('普通点星不能授予四星，徽章点击需核对三星状态，保存后重开可清除', async () => {
+  for (const item of [fish, dish]) {
+    const state = useJournal(() => {})
+    assert.ok(await state.ready)
+    assert.equal(await state.record(item, 4, 'badge'), false)
+    assert.ok(await state.record(item, 3))
+    assert.equal(await state.record(item, 4), false)
+    assert.ok(await state.record(item, 4, 'badge'))
+    const reopened = useJournal(() => {})
+    assert.ok(await reopened.ready)
+    assert.equal(reopened.marks.value[item.key], 4)
+    assert.ok(await reopened.record(item, 0, 'badge'))
+    assert.deepEqual(JSON.parse(raw).marks, {})
+  }
+  for (const [index, action] of ['badge_max', 'badge_perfect'].entries()) {
+    assert.deepEqual(events.slice(index * 6, index * 6 + 6).map(x => x.action),
+      [action, 'badge_stale', action, 'badge_saved', action, 'badge_saved'])
+  }
+  for (const [i, event] of events.entries()) {
+    assert.deepEqual(Object.keys(event).sort(), ['action', 'elapsedMs', 'runId'])
+    assert.equal(event.runId, events[i - i % 2].runId)
   }
 })
 
-test('按键重复不重启计时，提前松开和计时到期失去焦点不解锁', t => {
-  const { calls, start, fire } = fixture(t)
-  start({ key: ' ' })
-  t.mock.timers.tick(2500)
-  fire(window, 'keydown', { key: ' ', repeat: true })
-  t.mock.timers.tick(500)
-  start({ key: 'Enter' })
-  fire(window, 'keyup')
-  t.mock.timers.tick(3000)
-  start({ key: 'Enter' })
-  document.activeElement = null
-  t.mock.timers.tick(3000)
-  assert.deepEqual(calls, ['finish', 'unlock', 'finish', 'finish'])
+test('排队期间状态变化或保存失败不会授予四星，日志区分过期和未保存', async () => {
+  const state = useJournal(() => {})
+  assert.ok(await state.ready)
+  assert.ok(await state.record(dish, 3))
+  const change = state.record(dish, 1)
+  const click = state.record(dish, 4, 'badge')
+  assert.ok(await change)
+  assert.equal(await click, false)
+  assert.equal(state.marks.value[dish.key], 1)
+  assert.ok(await state.record(dish, 3))
+  fail = true
+  assert.equal(await state.record(dish, 4, 'badge'), false)
+  assert.equal(state.marks.value[dish.key], 3)
+  assert.equal(JSON.parse(raw).marks[dish.key], 3)
+  assert.deepEqual(events.map(x => x.action), ['badge_perfect', 'badge_stale', 'badge_perfect', 'badge_unsaved'])
 })

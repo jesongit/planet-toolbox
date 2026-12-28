@@ -137,11 +137,10 @@ function selectResult(event: MouseEvent, card: Item, position: number) {
   index.value = position
   if (recent.value[0] !== card.key) void remember(card)
 }
-function mark(item: Item, value: number, fromIcon = false) {
+function mark(item: Item, value: number) {
   if (!item.max || value > item.max || value === valueOf(item)) return
-  if (item.kind === 'creatures' && value === 4 && !fromIcon) return
   record(item, value)
-  if (!fromIcon) focusSearch()
+  focusSearch()
 }
 
 type GdiPolicy = { enabled: boolean; forced: boolean; readable: boolean }
@@ -487,7 +486,8 @@ onUnmounted(() => {
               </div>
               <div v-else class="row-head" :class="{ secondary: part }">
                 <div class="entry">
-                  <ItemIcon v-if="!part || item.kind === 'creatures'" :item="item" :value="valueOf(item)" @mark="index = page * pageSize + i; mark(item, $event, true)" />
+                  <ItemIcon v-if="!part || item.kind === 'creatures' || item.kind === 'cooking'" :item="item" :value="valueOf(item)"
+                    @badge="index = page * pageSize + i; record(item, $event, 'badge')" />
                   <span class="copy" :class="{ creature: item.kind === 'creatures' }">
                     <strong><em v-if="tab === 'quick'">{{ labelOf(item) }}</em>{{ part ? '' : item.name }}<span v-if="item.friend?.birthday" class="birthday">生日 {{ item.friend.birthday }}</span></strong>
                     <template v-if="item.creature">

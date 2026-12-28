@@ -186,6 +186,38 @@ fn important_log_merges_waits_and_keeps_confirmation_or_stop() {
 }
 
 #[test]
+fn badge_logs_link_clicks_to_save_outcomes_only_when_enabled() {
+    let steps = [
+        (1, "badge_max", "start", 0),
+        (1, "badge_saved", "complete", 12),
+        (2, "badge_perfect", "start", 0),
+        (2, "badge_unsaved", "stop", 20),
+        (3, "badge_max", "start", 0),
+        (3, "badge_stale", "stop", 1),
+    ];
+    let replay = |m: &Metrics| {
+        for (id, reason, _, elapsed) in steps {
+            m.record_journal(id, reason, elapsed);
+        }
+        m.record_journal(4, "badge_max_private", 0);
+        m.record_journal(4, "badge_unknown", 1);
+    };
+    let disabled = Metrics::default();
+    replay(&disabled);
+    assert_eq!(disabled.drain(), json!({}));
+
+    let events = event_log("journal", replay);
+    assert_eq!(events.len(), steps.len());
+    for (row, (id, reason, event, elapsed)) in events.iter().zip(steps) {
+        assert_eq!(row["stage"], "badge");
+        assert_eq!(row["run_id"], id);
+        assert_eq!(row["reason"], reason);
+        assert_eq!(row["event"], event);
+        assert_eq!(row["elapsed_ms"], elapsed);
+    }
+}
+
+#[test]
 fn shop_logging_is_opt_in_and_preserves_stop_events() {
     let metrics = Metrics::default();
     let run = ShopRun::with_metrics(&metrics);

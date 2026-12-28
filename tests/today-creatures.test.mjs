@@ -20,6 +20,7 @@ globalThis.window = Object.assign(events, {
   clearTimeout() { timer = undefined },
   __TAURI_INTERNALS__: {
     async invoke(command, args) {
+      if (command === 'journal_event') return
       if (command === 'island_creatures') {
         if (failIsland) throw Error('island')
         updates.push(structuredClone(args))
@@ -52,7 +53,7 @@ test.beforeEach(t => {
   t.mock.method(Date, 'now', () => now)
 })
 
-test('今日只统计右侧自动录入，手动、长按、Alt+W 和同步均不计入，重开恢复', async t => {
+test('今日只统计右侧自动录入，点星、点击 MAX、Alt+W 和同步均不计入，重开恢复', async t => {
   const state = open(t)
   assert.ok(await state.ready)
   assert.deepEqual(updates, [{ day, entries: [] }])
@@ -60,7 +61,7 @@ test('今日只统计右侧自动录入，手动、长按、Alt+W 和同步均�
   assert.ok(await state.record(fish, 2))
   assert.ok(await state.restore({ [key]: 3, [other]: 1 }, true, undefined, 'manual-capture'))
   assert.deepEqual(updates, [{ day, entries: [] }])
-  assert.ok(await state.record(fish, 4))
+  assert.ok(await state.record(fish, 4, 'badge'))
   assert.equal(JSON.parse(raw).todayCreatures, undefined)
   const count = updates.length
   assert.ok(await state.record(fish, 1))
@@ -72,7 +73,7 @@ test('今日只统计右侧自动录入，手动、长按、Alt+W 和同步均�
   assert.ok(await state.restore({ [key]: 1, [other]: 4 }, true, () => true, { radiantKey: other }))
   const expected = { day, entries: [rainbow(4), grass(1)] }
   assert.ok(await state.restore({ [key]: 3, [other]: 4 }, true, undefined, 'manual-capture'))
-  assert.ok(await state.record(fish, 4))
+  assert.ok(await state.record(fish, 4, 'badge'))
   assert.deepEqual(updates.at(-1), expected)
   assert.ok(await state.restore({ [key]: 4 }, true, undefined, 'uid-sync'))
   assert.ok(await state.restore({}, true, undefined, 'manual-capture', [key, other]))

@@ -20,9 +20,9 @@ test('本机焕彩按 4 保存，重开保留其他进度、固定和最近，�
   const messages = []
   const state = useJournal(text => messages.push(text))
   assert.equal(await state.ready, true)
-  const longPress = state.record(fish, 4)
+  const badgeClick = state.record(fish, 4, 'badge')
   const staleClick = state.record(fish, 1)
-  assert.equal(await longPress, true)
+  assert.equal(await badgeClick, true)
   assert.equal(await staleClick, false)
   assert.deepEqual(messages, ['三色锦鲤 · 焕彩'])
   const reopened = useJournal(() => {})

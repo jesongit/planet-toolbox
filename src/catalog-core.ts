@@ -48,6 +48,12 @@ export type Item = {
   slots?: RecipeSlot[]
 }
 
+export function ratingBadge(item: Item, value?: number) {
+  if (item.max !== 4 || (value !== 3 && value !== 4)) return
+  const label = item.kind === 'creatures' ? 'MAX' : item.kind === 'cooking' ? '完美' : undefined
+  if (label) return { label, next: value === 3 ? 4 : 0 }
+}
+
 const limits: Record<string, Record<string, number>> = journal.limits
 export function journalMax(key: string): number | undefined {
   const separator = key.indexOf(':')

@@ -357,6 +357,9 @@ impl Metrics {
             | "atlas_quality_partial"
             | "atlas_quality_missing" => ("browse", "complete"),
             "hybrids_empty" => ("browse", "stop"),
+            "badge_max" | "badge_perfect" => ("badge", "start"),
+            "badge_saved" => ("badge", "complete"),
+            "badge_unsaved" | "badge_stale" => ("badge", "stop"),
             "preview" => ("reset", "start"),
             "atlas" | "all" => ("reset", "confirmed"),
             "daily" | "reminder" | "schedule" | "journal" => ("reset", "applied"),
