@@ -16,6 +16,7 @@ const FLAG: &str = "toolbox-debug.enabled";
 const MAGIC: &[u8] = b"toolbox.debug.v1\n";
 const LIMIT: u64 = 2 * 1024 * 1024;
 const SLOTS: [&str; 3] = ["toolbox-0.jsonl", "toolbox-1.jsonl", "toolbox-2.jsonl"];
+const INCIDENTS: [&str; 2] = ["incidents-0.jsonl", "incidents-1.jsonl"];
 fn refuse() -> io::Error {
     ErrorKind::PermissionDenied.into()
 }
@@ -182,26 +183,31 @@ fn rotation_is_bounded_and_recovers_incomplete_line() {
 pub(super) struct Logs {
     dir: Directory,
     index: usize,
+    incident: usize,
     limit: u64,
 }
 impl Logs {
     pub(super) fn new(root: &Path) -> io::Result<Self> {
         let dir = Directory::new(root)?;
+        Ok(Self {
+            index: Self::latest(&dir, &SLOTS)?,
+            incident: Self::latest(&dir, &INCIDENTS)?,
+            dir,
+            limit: LIMIT,
+        })
+    }
+    fn latest(dir: &Directory, names: &[&str]) -> io::Result<usize> {
         let mut latest = None::<(SystemTime, usize)>;
-        for (idx, name) in SLOTS.iter().enumerate() {
+        for (idx, name) in names.iter().enumerate() {
             if let Some(file) = optional(leaf(&dir.path.join(name), FILE_GENERIC_READ, false))? {
                 let modified = file.metadata()?.modified()?;
                 latest = latest.max(Some((modified, idx)));
             }
         }
-        Ok(Self {
-            dir,
-            index: latest.map_or(0, |(_, idx)| idx),
-            limit: LIMIT,
-        })
+        Ok(latest.map_or(0, |(_, idx)| idx))
     }
-    fn slot(&self) -> io::Result<File> {
-        let path = self.dir.path.join(SLOTS[self.index]);
+    fn slot(dir: &Directory, name: &str) -> io::Result<File> {
+        let path = dir.path.join(name);
         let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
         match optional(leaf(&path, access, false))? {
             Some(f) => Ok(f),
@@ -209,14 +215,34 @@ impl Logs {
         }
     }
     pub(super) fn write(&mut self, line: &[u8], sync: bool) -> io::Result<()> {
-        if line.len() as u64 > self.limit {
+        Self::append(&self.dir, &SLOTS, &mut self.index, self.limit, line, sync)
+    }
+    pub(super) fn write_incident(&mut self, line: &[u8], sync: bool) -> io::Result<()> {
+        Self::append(
+            &self.dir,
+            &INCIDENTS,
+            &mut self.incident,
+            self.limit,
+            line,
+            sync,
+        )
+    }
+    fn append(
+        dir: &Directory,
+        names: &[&str],
+        index: &mut usize,
+        limit: u64,
+        line: &[u8],
+        sync: bool,
+    ) -> io::Result<()> {
+        if line.len() as u64 > limit {
             return Err(refuse());
         }
-        let mut file = self.slot()?;
+        let mut file = Self::slot(dir, names[*index])?;
         let length = file.seek(SeekFrom::End(0))?;
-        if length > self.limit - line.len() as u64 {
-            self.index = (self.index + 1) % SLOTS.len();
-            file = self.slot()?;
+        if length > limit - line.len() as u64 {
+            *index = (*index + 1) % names.len();
+            file = Self::slot(dir, names[*index])?;
             file.set_len(0)?;
         } else if length > 0 {
             // Recover the current slot if the previous process died mid-write.
@@ -238,4 +264,35 @@ impl Logs {
         }
         Ok(())
     }
+}
+
+#[test]
+fn incident_slots_rotate_independently_and_reject_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("logs");
+    let mut logs = Logs::new(temp.path()).unwrap();
+    logs.limit = 12;
+    logs.write(b"{}\n", false).unwrap();
+    for i in 0..40 {
+        logs.write_incident(format!("{{\"n\":{i}}}\n").as_bytes(), true)
+            .unwrap();
+    }
+    let mut numbers = INCIDENTS.map(|name| {
+        let bytes = fs::read(path.join(name)).unwrap();
+        assert!(bytes.len() <= 12);
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["n"]
+            .as_u64()
+            .unwrap()
+    });
+    numbers.sort();
+    assert_eq!(numbers, [38, 39]);
+    assert_eq!(fs::read(path.join(SLOTS[0])).unwrap(), b"{}\n");
+    assert!(logs.write_incident(&[0; 13], true).is_err());
+    drop(logs);
+    let victim = temp.path().join("keep");
+    fs::write(&victim, b"keep").unwrap();
+    fs::remove_file(path.join(INCIDENTS[0])).unwrap();
+    fs::hard_link(&victim, path.join(INCIDENTS[0])).unwrap();
+    assert!(Logs::new(temp.path()).is_err());
+    assert_eq!(fs::read(victim).unwrap(), b"keep");
 }

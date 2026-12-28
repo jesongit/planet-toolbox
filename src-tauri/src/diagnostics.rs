@@ -1,4 +1,5 @@
 //! Local diagnostics. Producers publish only typed measurements, never strings or frames.
+mod evidence;
 pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
@@ -857,11 +858,15 @@ impl Writer {
         let now = Instant::now();
         let elapsed = now.duration_since(self.previous).as_millis();
         self.previous = now;
-        let mut line = serde_json::to_vec(
-            &json!({"event":kind,"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),"version":env!("CARGO_PKG_VERSION"),"elapsed_ms":elapsed,"cpu_percent":cpu,"working_set_mib":memory,"resolution":(dimensions!=0).then_some([dimensions>>32,dimensions&0xffff_ffff]),"enabled":enabled,"actions":metrics.drain()}),
-        )?;
+        let mut sample = json!({"event":kind,"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),"version":env!("CARGO_PKG_VERSION"),"elapsed_ms":elapsed,"cpu_percent":cpu,"working_set_mib":memory,"resolution":(dimensions!=0).then_some([dimensions>>32,dimensions&0xffff_ffff]),"enabled":enabled,"actions":metrics.drain()});
+        let mut line = serde_json::to_vec(&sample)?;
         line.push(b'\n');
         self.storage.write(&line, kind == "stop")?;
+        if evidence::retain_incidents(&mut sample) {
+            let mut incident = serde_json::to_vec(&sample)?;
+            incident.push(b'\n');
+            self.storage.write_incident(&incident, kind == "stop")?;
+        }
         let mut s = status.lock().unwrap();
         s.cpu = cpu;
         s.memory = memory;
