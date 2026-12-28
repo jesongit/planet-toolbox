@@ -1,6 +1,6 @@
 import { flowerRecipeGroups } from '../offline/lib/flower-recipes.ts'
+import { qualityName } from '../src/data/quality.ts'
 
-const quality = rank => ['白色', '蓝色', '紫色', '金色', '焕彩'][rank]
 const joined = (...parts) => [...new Set(parts.filter(Boolean))].join(' · ')
 const line = (title, text) => text && `${title}　${text}`
 
@@ -21,7 +21,7 @@ function cropVariant(crop, v) {
   const growth = crop.codexGrowth
   const extra = growth && `${growth.maturityDays}天成熟 · 收获 ${growth.harvestRounds} 茬`
   return {
-    id: v.plantId, codexId: v.fruitId, name: v.fruitName || v.plantName, icon: v.icon, en: crop.en,
+    id: v.plantId, codexId: v.fruitId, seedId: crop.seedId, name: v.fruitName || v.plantName, icon: v.icon, en: crop.en,
     aliases: [v.fruitId, crop.seedId, v.rankCode === 'normal' && '常规'], extra,
     info: [joined(crop.seedName, v.form, v.rank), extra, line('种子来源', crop.source),
       joined(...v.mutation.split(',')), v.plantName],
@@ -48,8 +48,8 @@ function flowerEntries(flowers, materials) {
     const extra = route || line('配对参考', children.get(f.plantId)?.[0]) || f.budName
     return {
       id: f.plantId, codexId: f.materialId, name: f.materialName, icon: materials[f.materialId]?.icon || f.icon,
-      aliases: [f.materialId, f.budId, f.plantName, f.source], extra,
-      info: [joined(line('品质', quality(f.flowerQualityRank)), source || (f.harvestNote && '靠近花朵按 F 采集')),
+      aliases: [f.materialId, f.budId, f.plantName, f.source, line('品质', qualityName(f.flowerQualityRank))], extra, qualityRank: f.flowerQualityRank,
+      info: [source || (f.harvestNote && '靠近花朵按 F 采集'),
         route, offspring, (route || offspring) && '杂交路线来自玩家资料，待同版实测', f.budName],
     }
   })
@@ -65,10 +65,11 @@ function gatheringEntries(garden, codex) {
     (x.source && !['树木', '灌木', '野草'].includes(x.category)))).map(x => {
     const major = ['树木', '灌木'].includes(x.category) ? '环境植物' :
       ['野草', '野果与蘑菇'].includes(x.category) ? '采摘材料' : '杂物'
-    const extra = joined(major, x.category, quality(formal.get(x.id)?.materialQualityRank))
+    const qualityRank = formal.get(x.id)?.materialQualityRank
+    const extra = joined(major, x.category)
     const desc = x.desc?.replace(/\n/g, '')
     const summary = x.source.length > 24 && desc && desc.length <= 24 ? desc : x.source
-    return { id: x.id, name: x.name, icon: x.icon, en: x.en, aliases: [x.tag], extra,
+    return { id: x.id, name: x.name, icon: x.icon, en: x.en, aliases: [x.tag, qualityName(qualityRank)], extra, qualityRank,
       section: major !== '杂物' ? 'plants' : undefined,
       info: [summary, extra, x.source, chains.get(x.id), desc] }
   })

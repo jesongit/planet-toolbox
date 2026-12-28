@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildCatalog } from '../src/data/catalog.mjs'
+import { qualityName, validQualityRank } from '../src/data/quality.ts'
 
 function fixture() {
   const official = [
@@ -42,7 +43,25 @@ test('生物维持套组顺序，保留同名识别候选及对应分区，星�
   assert.equal(journal.limits.creatures[2], 4)
   assert.equal(journal.limits.achievements[12], 2)
   assert.equal(items.rows.find(x => x.key === 'achievements:12').extra, undefined)
-  assert.match(items.rows.at(-1).extra, /蓝色/)
+  assert.match(items.rows.at(-1).words, /蓝色/)
+  assert.doesNotMatch(items.rows.at(-1).extra, /蓝色/)
+})
+
+test('生物卡片显示限定地区，保留星屿特产和搜索原文，空地区不从栖息地推断', () => {
+  const files = fixture()
+  const conditions = { habitat: '内陆河流', method: '钓鱼；河域钓取', season: '全年', region: '禾夏H83区星屿特产', time: '全天', weather: '任意天气' }
+  Object.assign(files['creatures/species.json'][0], { name: '三色锦鲤', category: '河鱼', ...conditions })
+  files['items/furniture.json'][0].region = '塔法'
+  const { items, recognition } = buildCatalog(files)
+  const [other, koi] = items.rows
+  assert.deepEqual(koi.creature, { region: '禾夏H83区', source: '钓鱼 · 内陆河流 · 星屿特产', limits: '' })
+  assert.deepEqual(other.creature, { region: undefined, source: '', limits: '' })
+  assert.equal(koi.extra, '钓鱼；河域钓取 · 全年')
+  assert.deepEqual(koi.info, ['内陆河流 · 全天 · 任意天气', koi.extra, '河鱼 · 禾夏H83区星屿特产'])
+  assert.deepEqual(recognition.slice(0, 2), [['creatures:2', '大鱼'], ['creatures:1', '三色锦鲤']])
+  assert.ok(items.rows.filter(x => x.kind !== 'creatures').every(x => !('creature' in x)))
+  files['creatures/species.json'][0].region = '  '
+  assert.equal(buildCatalog(files).items.rows[1].creature.region, undefined)
 })
 
 test('植物展示果实和花材名，本机使用植株 ID，分享用正式收录 ID', () => {
@@ -53,12 +72,62 @@ test('植物展示果实和花材名，本机使用植株 ID，分享用正式�
   assert.equal(items.rows.find(x => x.key === 'flowers:8').icon, `http://planetimg.localhost/${'f'.repeat(64)}`)
 })
 
+test('基础品质按物种、果实和花材编号取值，不改变手账、搜索及识别顺序', () => {
+  const files = fixture()
+  const before = buildCatalog(files)
+  files['economy/market.json'].push(
+    { kind: 'creature', id: 1, shiny: true, qualityRank: 0 },
+    { kind: 'item', id: 1, qualityRank: 3 },
+    { kind: 'item', id: 2, qualityRank: 3 },
+    { kind: 'item', id: 7, qualityRank: 0 },
+    { kind: 'item', id: 70, qualityRank: 2 },
+    { kind: 'item', id: 80, qualityRank: 3 },
+    { kind: 'creature', id: 10, qualityRank: 2 },
+  )
+  const { items, journal, recognition } = buildCatalog(files)
+  const ranks = new Map(items.rows.map(row => [row.key, row.qualityRank]))
+  assert.equal(ranks.get('creatures:1'), 0)
+  assert.equal(ranks.get('creatures:2'), undefined)
+  assert.equal(ranks.get('crops:7'), 2)
+  assert.equal(ranks.get('flowers:8'), 3)
+  assert.equal(ranks.get('other:10'), 1)
+  assert.deepEqual(journal, before.journal)
+  assert.deepEqual(recognition, before.recognition)
+  const withoutQuality = ({ qualityRank, ...rest }) => rest
+  assert.deepEqual(items.rows.map(withoutQuality), before.items.rows.map(withoutQuality))
+})
+
+test('优先使用原始品质，保留白色与焕彩，未知值不猜测', () => {
+  const files = fixture()
+  files['items/furniture.json'][0].qualityRank = 4
+  files['items/furniture.json'][1].qualityRank = 5
+  files['items/appearance.json'].push({ id: 20, name: '短袖', category: '服装', qualityRank: 2 })
+  files['cooking/recipes.json'].push({ id: 21, name: '花茶', qualityRank: 1, ingredients: [], exactIngredients: [] })
+  files['plants/flowers.json'][0].qualityRank = 0
+  files['economy/market.json'].push({ kind: 'item', id: 80, qualityRank: 3 })
+  const { items } = buildCatalog(files)
+  const ranks = new Map(items.rows.map(row => [row.key, row.qualityRank]))
+  assert.equal(ranks.get('furniture:3'), 4)
+  assert.equal(ranks.get('furniture:4'), undefined)
+  assert.equal(ranks.get('appearance:20'), 2)
+  assert.equal(ranks.get('cooking:21'), 1)
+  assert.equal(ranks.get('flowers:8'), 0)
+  assert.deepEqual([0, 1, 2, 3, 4].map(qualityName), ['白色', '蓝色', '紫色', '金色', '焕彩'])
+  for (const value of [undefined, null, false, '0', -1, 2.5, 5, NaN]) {
+    assert.equal(validQualityRank(value), undefined)
+    assert.equal(qualityName(value), undefined)
+  }
+})
+
 test('同名家具核对正式收录、英文名和图片，候选冲突时不合并', () => {
   const files = fixture()
   const { journal } = buildCatalog(files)
   assert.deepEqual(journal.furnitureAliases, { 'furniture:4': 'furniture:3' })
   assert.deepEqual(journal.categoryAliases, ['furniture:4'])
   assert.deepEqual(journal.limits.furniture, { 3: 1, 4: 0, 5: 1 })
+  const rows = buildCatalog(files).items.rows
+  assert.equal(rows.find(x=>x.key==='furniture:5').outsideCodex,true)
+  assert.ok(!rows.find(x=>x.key==='furniture:3').outsideCodex)
   files['items/furniture.json'][1].en = 'Another chair'
   assert.deepEqual(buildCatalog(files).journal.furnitureAliases, {})
   files['items/furniture.json'][1].en = 'Chair'

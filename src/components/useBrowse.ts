@@ -1,4 +1,5 @@
 import { computed, ref, watch, type Ref } from 'vue'
+import { atlasSorts, sortAtlas, type AtlasSort } from '../atlas-sort.ts'
 import { displayKey, groupOffers, quickCards, pinsFirst, type Item } from '../catalog-core.ts'
 import type { Preferences } from '../preferences.ts'
 import { useMarket } from '../market.ts'
@@ -66,6 +67,8 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
     const kind = tab.value === 'atlas' ? book.value : tab.value
     return displayItems.value.filter(item => sectionOf(item) === kind)
   })
+  const sorts = computed(() => tab.value === 'atlas' && source.value.length ? atlasSorts(source.value) : undefined)
+  const sort = ref<AtlasSort>('default')
   const rows = computed(() => {
     const result = filter.value === 'all' ? source.value : source.value.filter(item => {
       if (filter.value === 'marked') return valueOf(item) > 0
@@ -74,6 +77,7 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
       if (filter.value === 'radiant') return item.kind === 'creatures' && valueOf(item) === 4
       return isPartial(item, valueOf(item))
     })
+    if (tab.value === 'atlas') return pinsFirst(sortAtlas(result, sort.value, valueOf), fixed.value)
     // Only promote matches. Empty search and ordinary browsing keep their pin order.
     const priority = tab.value === 'quick' && !quick.value ? [...new Set([...recent.value, ...fixed.value])] : fixed.value
     const ordered = pinsFirst(result, priority)
@@ -101,7 +105,18 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   watch(filter, next => {
     if (next === 'radiant') journalTrace()('radiant_filter')
   })
-  watch([tab, channel, book], () => { filter.value = 'all' }, { flush: 'sync' })
-  return { navigate, islandView, hybridView, query, tab, book, channel, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+  watch(source, items => {
+    if (tab.value !== 'atlas' || !items.length || book.value === 'neighbors' || book.value === 'achievements') return
+    const known = items.filter(item => item.qualityRank !== undefined).length
+    journalTrace()(!known ? 'atlas_quality_missing' : known === items.length ? 'atlas_quality_full' : 'atlas_quality_partial')
+  })
+  watch([sort, book, tab], ([order, category, page], [, previousCategory, previousPage]) => {
+    if (page === 'atlas' && page === previousPage && category === previousCategory) journalTrace()(`atlas_sort_${order}`)
+  }, { flush: 'post' })
+  watch([tab, channel, book], () => {
+    filter.value = 'all'
+    sort.value = 'default'
+  }, { flush: 'sync' })
+  return { navigate, islandView, hybridView, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
     canFilter, refreshing, marketVisible, status, refresh, catalogStatus: catalog.status, retryCatalog: catalog.retry }
 }

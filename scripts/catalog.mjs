@@ -7,6 +7,9 @@ import { orderAtlas } from './atlas-order.mjs'
 import { friendInfo } from './friends.mjs'
 import { extraGroups } from './extras.mjs'
 import { buildDirectory } from './market-catalog.mjs'
+import consignments from '../offline/data/consignment-catalog.ts'
+import { creatureDetails } from '../src/data/creature.ts'
+import { marketQualities, validQualityRank } from '../src/data/quality.ts'
 
 const root = fileURLToPath(new URL('../offline/', import.meta.url))
 const output = fileURLToPath(new URL('../.catalog/', import.meta.url))
@@ -14,6 +17,7 @@ const read = name => JSON.parse(readFileSync(join(root, 'data', `${name}.json`),
 const groups = { creatures: '动物 生物', cooking: '菜谱', neighbors: '友邻', furniture: '家具', appearance: '外观',
   achievements: '成就', crops: '作物', flowers: '花卉', other: '其他 采集' }
 const market = buildDirectory(read)
+const marketRanks = marketQualities(consignments.items)
 const marketItems = Object.values(market).flatMap(group => Object.values(group))
 const rows = []
 const ingredients = read('recipe-ingredients')
@@ -106,9 +110,14 @@ for (const [kind, label] of Object.entries(groups)) {
       ...(x.aliases ?? []), ...(x.nameVariants ?? []).map(v => v.name)].filter(Boolean)
     if (kind === 'cooking') aliases.push(String(x.productId))
     const slots = kind === 'cooking' ? recipeOptions(x) : undefined
+    const marketRank = kind === 'creatures' ? marketRanks.creatures.get(x.id)
+      : ['crops', 'flowers', 'other'].includes(kind) ? marketRanks.items.get(x.codexId ?? x.id) : undefined
     if (friend) aliases.push(friend.birthday, '偏爱', ...friend.like.map(g => g.name), ...friend.likeTags)
     rows.push({ kind, friend, targets: x.targets, section, id, key: `${kind}:${id}`, name: x.name, icon, slots, info: info.length ? info : ['暂无来源'], extra: extra || undefined,
-      stamina: kind === 'cooking' ? prices.stamina[id] : undefined,
+      stamina: kind === 'cooking' ? prices.stamina[id] : undefined, qualityRank: validQualityRank(x.qualityRank ?? marketRank),
+      ...(kind === 'creatures' && { creature: creatureDetails(x) }),
+      ...(kind === 'cooking' && { productId: x.productId }),
+      ...(kind === 'crops' && { fruitId: x.codexId, seedId: x.seedId }),
       max: markLimit(kind, x),
       initials: syllables.map(s => s[0]).join(''), spelling: syllables.join(''), words: aliases.join(' ').toLowerCase() })
   }

@@ -339,9 +339,23 @@ impl Metrics {
             return;
         }
         let (stage, event) = match action {
-            "radiant_filter" | "hybrids_open" | "hybrids_filter" | "hybrids_all" => {
-                ("browse", "complete")
-            }
+            "radiant_filter"
+            | "hybrids_open"
+            | "hybrids_filter"
+            | "hybrids_all"
+            | "atlas_sort_default"
+            | "atlas_sort_quality_desc"
+            | "atlas_sort_quality_asc"
+            | "atlas_sort_name_asc"
+            | "atlas_sort_region"
+            | "atlas_sort_name_desc"
+            | "atlas_sort_progress_desc"
+            | "atlas_sort_progress_asc"
+            | "atlas_sort_stamina_desc"
+            | "atlas_sort_stamina_asc"
+            | "atlas_quality_full"
+            | "atlas_quality_partial"
+            | "atlas_quality_missing" => ("browse", "complete"),
             "hybrids_empty" => ("browse", "stop"),
             "preview" => ("reset", "start"),
             "atlas" | "all" => ("reset", "confirmed"),

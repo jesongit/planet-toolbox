@@ -134,6 +134,5 @@ article:has(.offers) { container-type: inline-size; }
 .row-head:has(~ .recipe-slots) { min-height: 46px; }
 .row-head:has(~ .recipe-slots) .copy { padding: 3px 0; }
 .copy.creature { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 7px; }
-.creature strong { order: 0; }
-.creature .extra { order: 1; }
-.creature small:not(.extra) { order: 2; flex-basis: 100%; }
+.copy.creature > em { margin: 0; white-space: normal; overflow-wrap: anywhere; }
+.copy.creature small { display: block; flex-basis: 100%; }

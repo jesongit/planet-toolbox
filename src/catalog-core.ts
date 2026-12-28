@@ -1,4 +1,5 @@
 import { journal } from './runtime-data.ts'
+import type { creatureDetails } from './data/creature.ts'
 
 type Ingredient = { itemId: number; name: string; source: string; candidate: boolean; price?: number; buyback?: number }
 export type RecipeSlot = {
@@ -20,6 +21,10 @@ export type Item = {
   nick?: string
   quotePrice?: string
   targets?: number[]
+  outsideCodex?: boolean
+  productId?: number
+  fruitId?: number
+  seedId?: number
   friend?: {
     birthday: string
     like: { id: number; name: string; affinity?: number }[]
@@ -36,6 +41,8 @@ export type Item = {
   info: string[]
   max: number
   icon: string
+  qualityRank?: number
+  creature?: ReturnType<typeof creatureDetails>
   options?: string[]
   stamina?: number
   slots?: RecipeSlot[]

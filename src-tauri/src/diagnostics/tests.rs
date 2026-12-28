@@ -113,6 +113,45 @@ fn journal_logs_only_known_actions_when_enabled() {
 }
 
 #[test]
+fn atlas_sort_and_quality_log_only_fixed_codes_when_enabled() {
+    let actions = [
+        "atlas_sort_default",
+        "atlas_sort_quality_desc",
+        "atlas_sort_quality_asc",
+        "atlas_sort_name_asc",
+        "atlas_sort_region",
+        "atlas_sort_name_desc",
+        "atlas_sort_progress_desc",
+        "atlas_sort_progress_asc",
+        "atlas_sort_stamina_desc",
+        "atlas_sort_stamina_asc",
+        "atlas_quality_full",
+        "atlas_quality_partial",
+        "atlas_quality_missing",
+    ];
+    let replay = |m: &Metrics| {
+        for (i, action) in actions.iter().enumerate() {
+            m.record_journal(i as u64 + 1, action, 5);
+        }
+        m.record_journal(99, "atlas_sort_name_asc_private", 0);
+        m.record_journal(99, "atlas_quality_private", 0);
+    };
+    let disabled = Metrics::default();
+    replay(&disabled);
+    assert_eq!(disabled.drain(), json!({}));
+
+    let events = event_log("journal", replay);
+    assert_eq!(events.len(), actions.len());
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event["stage"], "browse");
+        assert_eq!(event["event"], "complete");
+        assert_eq!(event["reason"], actions[i]);
+        assert_eq!(event["run_id"], i as u64 + 1);
+        assert_eq!(event["elapsed_ms"], 5);
+    }
+}
+
+#[test]
 fn important_log_merges_waits_and_keeps_confirmation_or_stop() {
     let replay = |m: &Metrics| {
         let mut run = ImportantRun::new();

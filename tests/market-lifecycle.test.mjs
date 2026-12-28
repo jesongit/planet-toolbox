@@ -224,3 +224,63 @@ test('已满星只在生物图鉴出现，包含三星与焕彩，切换分类�
   assert.equal(browse.filters.value.full, undefined)
   assert.equal(browse.filters.value.radiant, undefined)
 })
+
+test('图鉴排序配合筛选、固定和星级修改，切页重置，不影响搜索，诊断只发送固定码', async t => {
+  const { useBrowse } = await import('../src/components/useBrowse.ts')
+  const { displayItems } = await import('../src/model.ts')
+  const creatures = displayItems.filter(item => item.kind === 'creatures')
+  const [a, b, c] = creatures
+  const fixed = ref([c.key]), marks = ref({ [a.key]: 3, [b.key]: 4, [c.key]: 1 })
+  const { market: browse } = mount(t, null, visible => useBrowse({ fixed, recent: ref([]) },
+    item => marks.value[item.key] ?? 0, { minutes: 5 }, visible))
+  globalThis.isTauri = true
+  t.after(() => { delete globalThis.isTauri })
+  const events = []
+  window.__TAURI_INTERNALS__.invoke = async (command, payload) => {
+    if (command === 'journal_event') events.push(payload)
+  }
+  browse.navigate('atlas', 'creatures')
+  await settle()
+  assert.ok(browse.sorts.value.quality_asc)
+  assert.equal(browse.sorts.value.stamina_desc, undefined)
+  browse.sort.value = 'progress_desc'
+  browse.filter.value = 'marked'
+  await settle()
+  assert.deepEqual(browse.rows.value, [c, b, a])
+  marks.value[b.key] = 2
+  assert.deepEqual(browse.rows.value, [c, a, b])
+  browse.filter.value = 'radiant'
+  assert.deepEqual(browse.rows.value, [])
+  assert.equal(browse.sort.value, 'progress_desc')
+  assert.ok(browse.sorts.value.quality_asc)
+  browse.filter.value = 'all'
+  browse.sort.value = 'quality_desc'
+  await settle()
+  assert.equal(browse.rows.value[0], c)
+  assert.equal(browse.rows.value[1].qualityRank, 3)
+  assert.equal(browse.rows.value.at(-1).qualityRank, undefined)
+  browse.sort.value = 'default'
+  await settle()
+  assert.deepEqual(browse.rows.value.slice(0, 3), [c, a, b])
+  browse.navigate('atlas', 'cooking')
+  await settle()
+  assert.ok(browse.sorts.value.stamina_asc)
+  browse.sort.value = 'stamina_asc'
+  await settle()
+  browse.navigate('atlas', 'crops')
+  await settle()
+  assert.equal(browse.sort.value, 'default')
+  assert.equal(browse.sorts.value.stamina_asc, undefined)
+  browse.sort.value = 'name_desc'
+  await settle()
+  browse.query.value = '小麦'
+  await settle()
+  assert.equal(browse.sorts.value, undefined)
+  assert.equal(browse.sort.value, 'default')
+  assert.equal(browse.rows.value[0].name, '小麦')
+  assert.deepEqual(events.map(x => x.action), [
+    'atlas_quality_partial', 'atlas_sort_progress_desc', 'atlas_sort_quality_desc', 'atlas_sort_default',
+    'atlas_quality_missing', 'atlas_sort_stamina_asc', 'atlas_quality_full', 'atlas_sort_name_desc',
+  ])
+  for (const event of events) assert.deepEqual(Object.keys(event).sort(), ['action', 'elapsedMs', 'runId'])
+})

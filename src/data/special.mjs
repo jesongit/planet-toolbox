@@ -1,5 +1,6 @@
 import { giftGuideAffinity } from '../../offline/lib/neighbor-gift-affinity.ts'
 import { neighborGiftTags } from '../../offline/lib/neighbor-gift-tags.ts'
+import { validQualityRank } from './quality.ts'
 
 const tiers = { purple: '紫色', gold: '金色', green: '绿色', blue: '蓝色', red: '红色', yellow: '黄色' }
 const types = { NORMAL: '常规菜谱', INNATE: '初始自带', SECRET: '隐藏/秘制' }
@@ -66,7 +67,8 @@ function buildCooking(files, materials) {
     // 保留早期版本的搜索异名，不改变展示名、识别名称或手账键。
     const aliases = recipe.aliases ?? (name === '梦幻甜瓜莓梦汁' ? ['梦幻甜莓甜梦汁'] : [])
     const words = ['菜谱', recipe.en, type, extra, ...aliases, productId].filter(Boolean).join(' ').toLowerCase()
-    return { kind: 'cooking', id, key: `cooking:${id}`, name, icon: icon(recipe.image), slots, info, extra, stamina, max: 4, words }
+    return { kind: 'cooking', id, productId, key: `cooking:${id}`, name, icon: icon(recipe.image), slots, info, extra, stamina,
+      qualityRank: validQualityRank(recipe.qualityRank), max: 4, words }
   })
   return { cooking, rules, cookingBonuses: prices.proficiencyBonuses }
 }

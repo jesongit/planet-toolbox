@@ -19,13 +19,13 @@ const entries: Entry[] = catalog.rows.map(({slots: rawSlots, ...row}) => {
     return `${slot.label}　${names || '暂无候选'}`
   })
   const info = row.info.filter(line => !line.startsWith('不喜欢'))
-  const friend = (row as Item).friend
+  const friend = row.friend
   const dislikes = friend ? ['不喜欢 反感', ...friend.dislike.map(x => x.name), ...friend.dislikeTags].join(' ') : undefined
   const words = [row.words, ...info, ...(options ?? [])].join(' ').toLowerCase()
   const corrected = row.name.includes('茄') ? syllablesOf(row.name) : undefined
   return { ...row, words, slots, options, dislikes,
     initials: corrected?.map(s => s[0]).join('') ?? row.initials,
-    spelling: corrected?.join('') ?? row.spelling } as Entry
+    spelling: corrected?.join('') ?? row.spelling }
 })
 export const items: Item[] = entries
 export const displayItems = items.filter(item => displayKey(item.key) === item.key)

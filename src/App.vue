@@ -86,7 +86,7 @@ watch(prefs, value => {
 }, { deep: true })
 const { ready, journalReady, marks, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset } = useJournal(notify)
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
-const { navigate, islandView, hybridView, query, tab, book, channel, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+const { navigate, islandView, hybridView, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
 const settingsLoaded = ref(false)
 watch(tab, (next, previous) => {
@@ -113,7 +113,7 @@ function move(to: number) {
   index.value = Math.max(0, Math.min(to, rows.value.length - 1))
   nextTick(() => results.value?.querySelector('.selected')?.scrollIntoView({ block: 'nearest' }))
 }
-watch([rows, query, tab, book, channel, filter], ([next, ...params], [before, ...old]) => {
+watch([rows, query, tab, book, channel, filter, sort], ([next, ...params], [before, ...old]) => {
   if (params.some((value, i) => value !== old[i])) {
     move(0)
     results.value?.scrollTo(0, 0)
@@ -460,6 +460,9 @@ onUnmounted(() => {
           <span v-if="quick">{{ prefs.showRecent ? '固定优先 · 最近查看' : '仅显示固定' }}</span>
           <span v-else>{{ rows.length }} {{ tab === 'market' ? '种商品' : '项' }}</span>
           <div v-if="marketVisible" class="market-status" role="status" :title="status">{{ status }}</div>
+          <select v-if="sorts" v-model="sort" aria-label="图鉴排序" :class="{ active: sort !== 'default' }">
+            <option v-for="(label, id) in sorts" :key="id" :value="id">{{ label }}</option>
+          </select>
           <select v-if="canFilter" v-model="filter" aria-label="标记进度" :class="{ active: filter !== 'all' }">
             <option v-for="(label, id) in filters" :key="id" :value="id">{{ tab === 'atlas' && book === 'achievements' && id === 'partial' ? '未完成' : label }}</option>
           </select>
@@ -487,8 +490,15 @@ onUnmounted(() => {
                   <ItemIcon v-if="!part || item.kind === 'creatures'" :item="item" :value="valueOf(item)" @mark="index = page * pageSize + i; mark(item, $event, true)" />
                   <span class="copy" :class="{ creature: item.kind === 'creatures' }">
                     <strong><em v-if="tab === 'quick'">{{ labelOf(item) }}</em>{{ part ? '' : item.name }}<span v-if="item.friend?.birthday" class="birthday">生日 {{ item.friend.birthday }}</span></strong>
-                    <small v-if="!item.friend">{{ item.kind === 'cooking' ? item.info[0].split(' · ')[0] : item.info[0] }}</small>
-                    <small v-if="item.extra && !item.friend && !item.targets && !item.slots?.length" class="extra">{{ item.extra }}</small>
+                    <template v-if="item.creature">
+                      <em v-if="item.creature.region">{{ item.creature.region }}</em>
+                      <small v-if="item.creature.source">{{ item.creature.source }}</small>
+                      <small v-if="item.creature.limits" class="extra">{{ item.creature.limits }}</small>
+                    </template>
+                    <template v-else-if="!item.friend">
+                      <small>{{ item.kind === 'cooking' ? item.info[0].split(' · ')[0] : item.info[0] }}</small>
+                      <small v-if="item.extra && !item.targets && !item.slots?.length" class="extra">{{ item.extra }}</small>
+                    </template>
                   </span>
                 </div>
                 <MarkButtons v-if="item.max && !item.targets" :item="item" :value="valueOf(item)" @mark="index = page * pageSize + i; mark(item, $event)" />
