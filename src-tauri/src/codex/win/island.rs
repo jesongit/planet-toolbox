@@ -1,4 +1,4 @@
-//! One top-level window on the UI thread. Workers only publish successful reads.
+//! The island and important prompts share a UI thread, timer and game monitor.
 use super::*;
 use crate::codex::Recorded;
 use crate::{diagnostics::Feature, timing::island as pace};
@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+mod important;
 mod paint;
 mod status;
 pub(crate) use status::{Assist, Task};
@@ -63,6 +64,9 @@ fn activity(now: u64, reads: [u64; 6], source: Option<usize>) -> &'static str {
 #[derive(Clone, Copy)]
 pub(crate) enum Notice {
     General,
+    Enhanced,
+    Sync,
+    Market,
     Visit,
     Gather,
     Cooking,
@@ -77,6 +81,9 @@ impl Notice {
     fn title(self) -> &'static str {
         match self {
             Self::General => "星笺",
+            Self::Enhanced => "增强辅助",
+            Self::Sync => "数据同步",
+            Self::Market => "行情上传",
             Self::Visit => "星空码拜访",
             Self::Gather => "自动同意采集",
             Self::Cooking => "烹饪",
@@ -94,7 +101,7 @@ impl Notice {
     fn panel(self, body: &str) -> status::Status {
         let (summary, detail) = body.trim().split_once('\n').unwrap_or((body.trim(), ""));
         let source = match self {
-            Self::General => None,
+            Self::General | Self::Enhanced | Self::Sync | Self::Market => None,
             Self::Recognition | Self::Continuous | Self::Screenshot => Some(0),
             Self::Cooking => Some(1),
             Self::Shop => Some(2),
@@ -175,6 +182,9 @@ struct State {
     dark: bool,
     deadline: Option<u64>,
     message: Option<Message>,
+    // Background reports must never replace an in-flight capture token or task.
+    enhanced: Option<Message>,
+    pending_enhanced: Option<Message>,
 }
 #[derive(PartialEq, Clone)]
 struct View {
@@ -184,7 +194,6 @@ struct View {
     engine: &'static str,
     panel: status::Status,
     face: usize,
-    clickable: bool,
     dark: bool,
     dpi: i32,
     work: [i32; 4],
@@ -219,7 +228,7 @@ struct Motion {
     from: Frame,
     to: Frame,
     current: Frame,
-    // Retain the old body while it fades. Click authorization always comes from VIEW.
+    // Retain the old body while it fades.
     body: status::Status,
     roster: Roster,
     layout_width: i32,
@@ -327,6 +336,33 @@ fn fertilizer(deadline: Option<u64>, now: u64) -> String {
     }
 }
 impl State {
+    fn for_display(&mut self, now: Instant, task_active: bool) -> Self {
+        for slot in [&mut self.message, &mut self.enhanced, &mut self.pending_enhanced] {
+            if slot.as_ref().is_some_and(|m| now >= m.until) {
+                *slot = None;
+            }
+        }
+        let free = !self.continuous && !task_active && self.message.is_none();
+        if free && !self.sync_before_market() {
+            if let Some(mut result) = self.pending_enhanced.take() {
+                result.until = now + std::time::Duration::from_millis(pace::ENHANCED_RESULT_MS);
+                self.enhanced = Some(result);
+            }
+        }
+        // Only the copy sent to the renderer gets the fallback. Capture cancellation
+        // and continuous recording still own the original message slot exclusively.
+        let mut view = self.clone();
+        if free {
+            view.message = view.enhanced.take();
+        }
+        view
+    }
+
+    fn sync_before_market(&self) -> bool {
+        matches!(self.enhanced.as_ref().map(|m| m.kind), Some(Notice::Sync))
+            && matches!(self.pending_enhanced.as_ref().map(|m| m.kind), Some(Notice::Market))
+    }
+
     fn today(&self, now: u64) -> &[Creature] {
         if self.day == game_day(now) {
             &self.entries
@@ -343,12 +379,6 @@ impl State {
         dpi: i32,
         work: [i32; 4],
     ) -> View {
-        let due = self.deadline.is_some_and(|end| end <= now);
-        let clickable = due
-            && !self.continuous
-            && self.message.is_none()
-            && !matches!(status.source, Some(1..=4))
-            && !crate::visit::running();
         let panel = if self.continuous {
             let mut panel = Notice::Continuous.panel(&format!(
                 "本轮 {} 项 · 悬停查看 · Alt+W 退出",
@@ -368,12 +398,6 @@ impl State {
             panel
         } else if let Some(msg) = &self.message {
             msg.kind.panel(&msg.body)
-        } else if clickable {
-            status::Status {
-                name: "肥料",
-                summary: "发酵完成 · 点击确认".into(),
-                ..Default::default()
-            }
         } else {
             status
         };
@@ -384,7 +408,6 @@ impl State {
             fertilizer: fertilizer(self.deadline, now),
             panel,
             face: 0,
-            clickable,
             dark: self.dark,
             dpi,
             work,
@@ -394,7 +417,8 @@ impl State {
 fn change(update: impl FnOnce(&mut State)) -> Result<(), String> {
     let mut next = STATE.with_borrow(Clone::clone);
     update(&mut next);
-    if next.continuous || next.enabled || next.deadline.is_some() || next.message.is_some() {
+    if next.continuous || next.enabled || next.deadline.is_some() || next.message.is_some()
+        || next.enhanced.is_some() || next.pending_enhanced.is_some() {
         unsafe {
             ensure()?;
         }
@@ -403,6 +427,48 @@ fn change(update: impl FnOnce(&mut State)) -> Result<(), String> {
     unsafe { refresh() };
     Ok(())
 }
+#[tauri::command]
+pub(crate) fn enhanced_notice(
+    window: WebviewWindow, feature: String, message: String, progress: bool,
+) -> &'static str {
+    if window.label() != "main" || !report_enhanced(&feature, &message, progress) {
+        "failed"
+    } else if !progress && STATE.with_borrow(|s| s.pending_enhanced.is_some()) {
+        "deferred"
+    } else {
+        "accepted"
+    }
+}
+
+fn report_enhanced(feature: &str, message: &str, progress: bool) -> bool {
+    let kind = match feature {
+        "enhanced" => Notice::Enhanced,
+        "sync" => Notice::Sync,
+        "market" => Notice::Market,
+        _ => return false,
+    };
+    let body = message.trim().replace(['\0', '\r'], "");
+    if body.is_empty() || body.chars().count() > 512 {
+        return false;
+    }
+    change(|s| {
+        let lifetime = if progress { pace::ENHANCED_PROGRESS_MS } else { pace::ENHANCED_WAIT_MS };
+        let report = Message {
+            kind,
+            body,
+            until: Instant::now() + std::time::Duration::from_millis(lifetime),
+            anchor: notice_anchor(),
+            token: None,
+        };
+        if progress {
+            s.pending_enhanced = None;
+            s.enhanced = Some(report);
+        } else {
+            s.pending_enhanced = Some(report);
+        }
+    }).is_ok()
+}
+
 #[tauri::command]
 pub(crate) fn island_set(window: WebviewWindow, enabled: bool, dark: bool) -> Result<(), String> {
     if window.label() != "main" {
@@ -439,7 +505,11 @@ pub(crate) fn island_creatures(
     })
 }
 pub fn fertilizer_set(deadline: Option<u64>) -> Result<(), String> {
-    change(|s| s.deadline = deadline)
+    let previous = STATE.with_borrow(|s| s.deadline);
+    if previous != deadline {
+        important::schedule(previous, deadline);
+    }
+    change(|s| s.deadline = deadline).inspect_err(|_| important::stop("timer_failed"))
 }
 pub(crate) fn capture_history(entries: Arc<[Recorded]>) {
     HOVER.set(None);
@@ -504,24 +574,10 @@ pub(super) fn dismiss_capture(id: u32) {
 pub(super) fn dismiss() {
     let _ = change(|s| s.message = None);
 }
-fn confirm() {
-    let Some(end) = STATE.with_borrow(|s| s.deadline) else {
-        return;
-    };
-    if end <= now_ms()
-        && VIEW.with_borrow(|v| v.as_ref().is_some_and(|v| v.clickable))
-        && CONFIRM.with(|cb| cb.get().is_some_and(|emit| emit(end)))
-    {
-        let _ = change(|s| {
-            if s.deadline == Some(end) {
-                s.deadline = None
-            }
-        });
-    }
-}
 pub(super) struct Hidden;
 pub(super) unsafe fn hide_for_capture() -> Hidden {
     HIDDEN.set(true);
+    important::hide();
     let hwnd = WINDOW.get();
     if !hwnd.is_null() && !(EXCLUDED.get() && STATE.with_borrow(|s| s.continuous)) {
         ShowWindow(hwnd, SW_HIDE);
@@ -535,10 +591,12 @@ impl Drop for Hidden {
     }
 }
 pub(crate) fn shutdown() {
+    important::stop("shutdown");
     STATE.set(State::default());
     unsafe { close() }
 }
 unsafe fn close() {
+    important::close();
     let hwnd = WINDOW.replace(null_mut());
     MOTION.set(None);
     VIEW.set(None);
@@ -552,17 +610,30 @@ unsafe fn ensure() -> Result<(), String> {
     if !WINDOW.get().is_null() {
         return Ok(());
     }
+    let hwnd = create_overlay(w!("PlanetToolboxIsland"), Some(proc), WS_EX_TRANSPARENT)?;
+    if SetTimer(hwnd, 1, pace::REFRESH_MS, None) == 0 {
+        DestroyWindow(hwnd);
+        return Err("无法启动顶部悬浮窗".into());
+    }
+    EXCLUDED.set(exclude(hwnd));
+    WINDOW.set(hwnd);
+    Ok(())
+}
+unsafe fn exclude(hwnd: HWND) -> bool {
+    supports_exclusion() && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+}
+unsafe fn create_overlay(name: *const u16, procedure: WNDPROC, style: u32) -> Result<HWND, String> {
     let class = WNDCLASSW {
-        lpszClassName: w!("PlanetToolboxIsland"),
+        lpszClassName: name,
         hInstance: GetModuleHandleW(null()),
-        lpfnWndProc: Some(proc),
+        lpfnWndProc: procedure,
         ..Default::default()
     };
     if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
         return Err("无法注册顶部悬浮窗".into());
     }
     let hwnd = CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | style,
         class.lpszClassName,
         w!("星笺"),
         WS_POPUP,
@@ -578,16 +649,11 @@ unsafe fn ensure() -> Result<(), String> {
     if hwnd.is_null() {
         return Err("无法创建顶部悬浮窗".into());
     }
-    if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0
-        || SetTimer(hwnd, 1, pace::REFRESH_MS, None) == 0
-    {
+    if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
         DestroyWindow(hwnd);
-        return Err("无法启动顶部悬浮窗".into());
+        return Err("无法设置悬浮窗".into());
     }
-    EXCLUDED
-        .set(supports_exclusion() && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0);
-    WINDOW.set(hwnd);
-    Ok(())
+    Ok(hwnd)
 }
 thread_local! {
     static GAME:Cell<HWND>=const{Cell::new(null_mut())};
@@ -774,18 +840,15 @@ unsafe fn refresh() {
     if hwnd.is_null() || HIDDEN.get() {
         return;
     }
-    let s = STATE.with_borrow_mut(|s| {
-        if s.message
-            .as_ref()
-            .is_some_and(|m| Instant::now() >= m.until)
-        {
-            s.message = None
-        }
-        s.clone()
-    });
+    let (status, task_active) = status::current();
+    let s = STATE.with_borrow_mut(|s| s.for_display(Instant::now(), task_active));
     let now = now_ms();
-    let due = s.deadline.is_some_and(|t| t <= now);
-    if !s.continuous && !s.enabled && !due && s.message.is_none() {
+    let due = s.deadline.filter(|&t| t <= now);
+    if due.is_none() {
+        important::close();
+    }
+    if !s.continuous && !s.enabled && due.is_none() && s.message.is_none()
+        && s.enhanced.is_none() && s.pending_enhanced.is_none() {
         if s.deadline.is_none() {
             close()
         } else {
@@ -793,16 +856,12 @@ unsafe fn refresh() {
         }
         return;
     }
-    // Never leave an unexcludable persistent overlay over a game capture.
-    if !s.continuous && !EXCLUDED.get() && !due && s.message.is_none() && game_foreground() {
-        hide_unbound(hwnd);
-        return;
-    }
-    let Some(monitor) = target_monitor(s.message.as_ref()) else {
-        hide_unbound(hwnd);
-        return;
-    };
-    let Some(info) = monitor_info(monitor) else {
+    let Some((monitor, info)) =
+        target_monitor(s.message.as_ref()).and_then(|m| monitor_info(m).map(|info| (m, info)))
+    else {
+        if due.is_some() {
+            important::wait("game_not_visible");
+        }
         hide_unbound(hwnd);
         return;
     };
@@ -813,6 +872,27 @@ unsafe fn refresh() {
     } else {
         96
     };
+    if let Some(end) = due {
+        // A clickable window obstructs game input. Do not interrupt an ongoing task.
+        if s.continuous || task_active || crate::visit::running() {
+            important::wait("task_active");
+        } else {
+            important::show(
+                important::Prompt::Fertilizer(end),
+                info.rcMonitor,
+                dpi,
+                s.dark,
+            );
+        }
+    }
+    // The island remains entirely click-through, including when the prompt is visible.
+    if !s.continuous
+        && s.message.is_none()
+        && (!s.enabled || (!EXCLUDED.get() && game_foreground()))
+    {
+        hide_unbound(hwnd);
+        return;
+    }
     let policy = reader::gdi_policy();
     let mut view = s.view(
         now,
@@ -825,7 +905,7 @@ unsafe fn refresh() {
                 v
             }
         }),
-        status::current(),
+        status,
         dpi,
         [r.left, r.top, r.right, r.bottom],
     );
@@ -868,7 +948,6 @@ unsafe fn refresh() {
                     || old.work != view.work
                     || old.panel != view.panel
                     || old.roster != view.roster
-                    || old.clickable != view.clickable
             })
         });
         let size = if layout {
@@ -890,20 +969,10 @@ unsafe fn refresh() {
         } else {
             None
         };
-        let clickable = view.clickable;
         let reset = VIEW.with_borrow(|v| {
             v.as_ref()
                 .is_none_or(|old| old.work != view.work || old.dpi != view.dpi)
         });
-        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let target = if clickable {
-            style & !WS_EX_TRANSPARENT
-        } else {
-            style | WS_EX_TRANSPARENT
-        };
-        if style != target {
-            SetWindowLongW(hwnd, GWL_EXSTYLE, target as i32);
-        }
         VIEW.set(Some(view.clone()));
         if let Some(size) = size {
             transition(hwnd, &view, size, reset);
@@ -917,20 +986,6 @@ unsafe fn refresh() {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }
-// Only the original reminder can acknowledge fertilizer. The list below it
-// must not enlarge the confirmation target, including during animation.
-fn over_list(y: i32) -> bool {
-    VIEW.with_borrow(|v| {
-        v.as_ref().is_some_and(|view| {
-            view.clickable
-                && MOTION.with_borrow(|slot| {
-                    slot.as_ref().is_some_and(|m| {
-                        y >= m.to.height - paint::roster_height(&view.roster, view.dpi)
-                    })
-                })
-        })
-    })
-}
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -941,22 +996,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if WINDOW.get() == hwnd => {
             refresh();
-            0
-        }
-        WM_NCHITTEST if WINDOW.get() == hwnd => {
-            let mut rect = RECT::default();
-            if GetWindowRect(hwnd, &mut rect) != 0
-                && over_list(((lp >> 16) as i16 as i32) - rect.top)
-            {
-                HTTRANSPARENT as LRESULT
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-        }
-        WM_LBUTTONUP if WINDOW.get() == hwnd => {
-            if !over_list((lp >> 16) as i16 as i32) {
-                confirm();
-            }
             0
         }
         WM_PAINT => {
@@ -1014,7 +1053,7 @@ mod tests {
             from: small,
             to: large,
             current: small,
-            body: status::current(),
+            body: status::current().0,
             roster: Default::default(),
             layout_width: large.width,
         };
@@ -1095,7 +1134,7 @@ mod tests {
         assert_eq!(running.panel.name, "烹饪");
         let due = render(&s, 38000, task.clone());
         assert_eq!(due.fertilizer, "已好");
-        assert!(!due.clickable);
+        assert_eq!(due.panel, task);
         s.message = Some(Message {
             kind: Notice::Recognition,
             body: "已更新\n第一项\n第二项".into(),
@@ -1106,9 +1145,9 @@ mod tests {
         let receipt = render(&s, 38000, task);
         assert_eq!(receipt.panel.summary, "已更新");
         assert_eq!(receipt.panel.detail, "第一项\n第二项");
-        assert!(!receipt.clickable);
+
         s.message = None;
-        assert!(render(&s, 38000, Default::default()).clickable);
+        assert!(render(&s, 38000, Default::default()).panel.name.is_empty());
     }
     #[test]
     fn game_tracks_moves_ignores_other_foreground_and_never_defaults_to_primary() {
@@ -1129,7 +1168,7 @@ mod tests {
         assert_eq!(choose_screen([other, game, other], resolve), None);
     }
     #[test]
-    fn one_window_keeps_timer_and_accepts_only_due_clicks() {
+    fn island_keeps_its_receipts_and_never_confirms_the_prompt() {
         let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
         TEST_SCREEN.set(Some(null_mut()));
         let confirmed = std::rc::Rc::new(Cell::new(None));
@@ -1184,16 +1223,14 @@ mod tests {
             assert_eq!(confirmed.get(), None);
             STATE.with_borrow_mut(|s| s.message.as_mut().unwrap().until = Instant::now());
             refresh();
-            assert_eq!(
-                GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & mask,
-                mask & !WS_EX_TRANSPARENT
-            );
+            assert_eq!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & mask, mask);
             assert_eq!(
                 SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0),
                 MA_NOACTIVATE as isize
             );
             SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
-            assert_eq!(confirmed.get(), Some(1));
+            assert_eq!(confirmed.get(), None);
+            fertilizer_set(None).unwrap();
             TEST_SCREEN.set(Some(null_mut()));
             refresh();
             assert!(VIEW.with_borrow(Option::is_none));
@@ -1204,6 +1241,41 @@ mod tests {
             change(|s| s.enabled = false).unwrap();
             assert_eq!(IsWindow(hwnd), 0);
         }
+    }
+    #[test]
+    fn enhanced_reports_leave_capture_continuous_and_tasks_in_control() {
+        TEST_SCREEN.set(Some(unsafe {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        }));
+        assert!(!report_enhanced("unknown", "invalid", false));
+        assert!(!report_enhanced("sync", " ", false));
+        assert!(report_enhanced("enhanced", "已开启", false));
+        let panel = || VIEW.with_borrow(|v| v.as_ref().unwrap().panel.clone());
+        assert_eq!(panel().name, "增强辅助");
+        assert!(report_enhanced("sync", "正在读取", true));
+        assert_eq!(panel().name, "数据同步");
+        capture_progress(notice_anchor(), 41, "正在识别");
+        assert!(report_enhanced("market", "已确认 2 批\n菜价 3 · 商品 18", false));
+        assert_eq!(token(), Some(41));
+        assert_eq!(panel().name, "手动识别");
+        dismiss_capture(41);
+        assert_eq!(panel().name, "数据同步");
+        STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
+        unsafe { refresh() }
+        assert_eq!(panel().name, "行情上传");
+        assert_eq!(panel().detail, "菜价 3 · 商品 18");
+        let mut snapshot = STATE.with_borrow(Clone::clone);
+        assert!(snapshot.for_display(Instant::now(), true).message.is_none());
+        assert!(continuous(true));
+        assert!(report_enhanced("market", "请核对发布结果", false));
+        assert_eq!(panel().name, "持续录入");
+        assert!(panel().detail.is_empty());
+        assert!(continuous(false));
+        assert_eq!(panel().summary, "请核对发布结果");
+        STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
+        unsafe { refresh() }
+        assert!(STATE.with_borrow(|s| s.enhanced.is_none()));
+        assert!(WINDOW.get().is_null());
     }
     #[test]
     fn continuous_status_outlives_results_even_with_idle_island_off() {
@@ -1247,7 +1319,7 @@ mod tests {
     fn closed_idle_setting_still_allows_receipts_and_rescheduling() {
         fertilizer_set(Some(1)).unwrap();
         fertilizer_set(Some(now_ms() + 40000)).unwrap();
-        confirm();
+        assert!(!important::visible());
         assert!(STATE.with_borrow(|s| s.deadline.unwrap() > now_ms()));
         fertilizer_set(None).unwrap();
         assert!(WINDOW.get().is_null());

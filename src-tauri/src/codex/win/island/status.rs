@@ -120,10 +120,9 @@ impl Feed {
         Status::default()
     }
 }
-pub(super) fn current() -> Status {
-    FEED.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .view(Instant::now())
+pub(super) fn current() -> (Status, bool) {
+    let feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
+    (feed.view(Instant::now()), feed.active.is_some())
 }
 #[cfg(test)]
 mod tests {

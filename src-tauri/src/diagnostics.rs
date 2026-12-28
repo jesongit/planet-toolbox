@@ -302,6 +302,32 @@ impl Metrics {
     }
 }
 
+// A reminder can wait on the same condition for many timer ticks. Keep only transitions.
+pub(crate) struct ImportantRun {
+    id: u64,
+    start: Instant,
+    last: Option<(&'static str, &'static str)>,
+}
+impl ImportantRun {
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, Relaxed), start: Instant::now(), last: None }
+    }
+    pub(crate) fn log(&mut self, event: &'static str, reason: &'static str) {
+        self.record(metrics(), event, reason);
+    }
+    fn record(&mut self, m: &Metrics, event: &'static str, reason: &'static str) {
+        if !m.active.load(Acquire) || self.last == Some((event, reason)) {
+            return;
+        }
+        self.last = Some((event, reason));
+        m.record_step(&m.important_events, event, json!({
+            "run_id": self.id, "stage": "fertilizer", "event": event,
+            "reason": reason, "elapsed_ms": self.start.elapsed().as_millis()
+        }));
+    }
+}
+
 // WebView events carry only fixed action codes, never journal data or profile fields.
 #[tauri::command]
 pub(crate) fn journal_event(run_id: u64, action: &str, elapsed_ms: u64) {
@@ -547,6 +573,7 @@ impl Default for Metrics {
             shop_events: Mutex::default(),
             capture_events: Mutex::default(),
             journal_events: Mutex::default(),
+            important_events: Mutex::default(),
             distribution: Mutex::default(),
             gather_events: Mutex::default(),
             ingredient_events: Mutex::default(),
@@ -567,6 +594,7 @@ struct Metrics {
     shop_events: Mutex<Vec<Value>>,
     capture_events: Mutex<Vec<Value>>,
     journal_events: Mutex<Vec<Value>>,
+    important_events: Mutex<Vec<Value>>,
     distribution: Mutex<Vec<Value>>,
     gather_events: Mutex<Vec<Value>>,
     ingredient_events: Mutex<Vec<Value>>,
@@ -766,6 +794,12 @@ impl Metrics {
         );
         if !journal.is_empty() {
             out["journal"]["events"] = Value::Array(journal);
+        }
+        let important = std::mem::take(
+            &mut *self.important_events.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        if !important.is_empty() {
+            out["important"]["events"] = Value::Array(important);
         }
         let gather =
             std::mem::take(&mut *self.gather_events.lock().unwrap_or_else(|e| e.into_inner()));

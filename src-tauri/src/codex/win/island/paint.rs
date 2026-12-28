@@ -980,10 +980,120 @@ pub(super) unsafe fn draw(
     canvas.present(dc, visible);
 }
 
+pub(super) fn important_size(dpi: i32) -> (i32, i32) {
+    (scaled(268, dpi), scaled(150, dpi))
+}
+fn button(dpi: i32) -> RECT {
+    let px = |v| scaled(v, dpi);
+    RECT {
+        left: px(22),
+        top: px(96),
+        right: px(246),
+        bottom: px(132),
+    }
+}
+// Distance to a rounded rectangle's edge, in device pixels. Negative inside.
+fn edge(r: &RECT, radius: f32, x: i32, y: i32) -> f32 {
+    let dx = radius - (x - r.left).min(r.right - 1 - x) as f32 - 0.5;
+    let dy = radius - (y - r.top).min(r.bottom - 1 - y) as f32 - 0.5;
+    dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius
+}
+pub(super) fn important_hit(dpi: i32, x: i32, y: i32) -> bool {
+    edge(&button(dpi), scaled(12, dpi) as f32, x, y) <= 0.
+}
+pub(super) unsafe fn important(dc: HDC, text: &str, dpi: i32, dark: bool, pressed: bool) {
+    let (width, height) = important_size(dpi);
+    let Some(mut canvas) = Surface::new(dc, width, height) else {
+        return;
+    };
+    let t = if dark { &NIGHT } else { &DAY };
+    let px = |v| scaled(v, dpi);
+    let card = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    let action = button(dpi);
+    let yellow = if pressed { 0xf2c641 } else { 0xf7d35e };
+    let pixels = canvas.pixels();
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let (x, y) = (i as i32 % width, i as i32 / width);
+        let outline = edge(&card, px(18) as f32, x, y) + px(1) as f32 + 0.5;
+        let fill = 0.5 - edge(&action, px(12) as f32, x, y);
+        *pixel = mix(mix(t.card, t.line, outline), yellow, fill);
+        let dx = (x - width / 2).abs();
+        let dy = (y - px(30)).abs();
+        if dx >= px(64) && dx < px(108) && dy < px(1) {
+            *pixel = t.line;
+        }
+        if (dx - px(60)).abs() + dy <= px(3) {
+            *pixel = t.muted;
+        }
+    }
+    avatar(pixels, width, px(102), px(60), px(30), 0);
+    let center = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+    let line = |size, weight, text: &str, color, rect| {
+        let _font = Font::select(canvas.dc, px(size), weight);
+        label(canvas.dc, text, color, rect, center);
+    };
+    line(
+        14,
+        600,
+        "重要提示",
+        t.blue,
+        RECT {
+            left: px(122),
+            top: px(14),
+            right: px(182),
+            bottom: px(46),
+        },
+    );
+    line(
+        22,
+        700,
+        text,
+        t.ink,
+        RECT {
+            left: px(12),
+            top: px(48),
+            right: width - px(12),
+            bottom: px(84),
+        },
+    );
+    line(15, 600, "确认", DAY.ink, action);
+    canvas.present(dc, width);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+    #[test]
+    fn important_card_fits_both_themes_and_button_matches_hit_region() {
+        unsafe {
+            for dpi in [96, 120, 144, 192] {
+                let (width, height) = important_size(dpi);
+                for dark in [false, true] {
+                    let mut canvas = Surface::new(null_mut(), width, height).unwrap();
+                    let text = "肥料发酵完成";
+                    important(canvas.dc, text, dpi, dark, false);
+                    GdiFlush();
+                    let _font = Font::select(canvas.dc, scaled(22, dpi), 700);
+                    assert!(extent(canvas.dc, text) < width - scaled(24, dpi));
+                    let pixels = canvas.pixels();
+                    let mut yellow = 0;
+                    for (i, p) in pixels.iter().enumerate() {
+                        if p & 0xffffff == 0xf7d35e {
+                            assert!(important_hit(dpi, i as i32 % width, i as i32 / width));
+                            yellow += 1;
+                        }
+                    }
+                    assert!(yellow > width * height / 8);
+                }
+            }
+        }
+    }
     #[test]
     fn gather_receipt_keeps_the_reason_and_confirmation_count() {
         let receipt = super::super::Notice::Gather.panel(
@@ -1470,7 +1580,7 @@ mod tests {
                     "提竿控线",
                     "根据线色自动拉扯",
                 ),
-                ("待机", "18:36", "已好", "肥料", "发酵完成 · 点击确认", ""),
+                ("待机", "18:36", "已好", "", "", ""),
                 (
                     "WGC",
                     "21:18",

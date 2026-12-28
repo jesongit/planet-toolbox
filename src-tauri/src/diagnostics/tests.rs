@@ -113,6 +113,40 @@ fn journal_logs_only_known_actions_when_enabled() {
 }
 
 #[test]
+fn important_log_merges_waits_and_keeps_confirmation_or_stop() {
+    let replay = |m: &Metrics| {
+        let mut run = ImportantRun::new();
+        run.record(m, "start", "scheduled");
+        for _ in 0..200 {
+            run.record(m, "waiting", "game_not_visible");
+        }
+        run.record(m, "waiting", "task_active");
+        run.record(m, "shown", "due");
+        run.record(m, "retry", "delivery_failed");
+        run.record(m, "complete", "confirmation_sent");
+        ImportantRun::new().record(m, "stop", "cleared");
+    };
+    let disabled = Metrics::default();
+    replay(&disabled);
+    assert_eq!(disabled.drain(), json!({}));
+    let events = event_log("important", replay);
+    assert_eq!(events.len(), 7);
+    for row in &events[..6] {
+        assert_eq!(row["run_id"], events[0]["run_id"]);
+        assert_eq!(row["stage"], "fertilizer");
+        assert!(row["elapsed_ms"].is_number());
+        assert_eq!(row.as_object().unwrap().len(), 6);
+    }
+    assert_eq!(events[1]["reason"], "game_not_visible");
+    assert_eq!(events[2]["reason"], "task_active");
+    assert_eq!(events[3]["event"], "shown");
+    assert_eq!(events[4]["reason"], "delivery_failed");
+    assert_eq!(events[5]["event"], "complete");
+    assert_ne!(events[6]["run_id"], events[0]["run_id"]);
+    assert_eq!(events[6]["reason"], "cleared");
+}
+
+#[test]
 fn shop_logging_is_opt_in_and_preserves_stop_events() {
     let metrics = Metrics::default();
     let run = ShopRun::with_metrics(&metrics);

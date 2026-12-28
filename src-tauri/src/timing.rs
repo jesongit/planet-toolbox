@@ -99,6 +99,9 @@ pub(crate) mod capture {
 }
 
 pub(crate) mod island {
+    pub(crate) const ENHANCED_RESULT_MS: u64 = 5500;
+    pub(crate) const ENHANCED_PROGRESS_MS: u64 = 15000;
+    pub(crate) const ENHANCED_WAIT_MS: u64 = 30000;
     pub(crate) const PAGE_MS: u64 = 5000;
     pub(crate) const REFRESH_MS: u32 = 125;
     pub(crate) const OPEN_MS: u32 = 260;
