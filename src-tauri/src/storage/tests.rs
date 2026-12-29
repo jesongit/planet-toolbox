@@ -17,6 +17,9 @@ fn only_the_profile_http_cache_is_counted_as_cache() {
         ("local/EBWebView/Default/Local Storage/leveldb/Cache", 13),
         ("local/EBWebView/Default/CacheStorage/entry", 11),
         ("local/logs/toolbox-0.jsonl", 3),
+        ("local/logs/incidents-0.jsonl", 5),
+        ("local/logs/runtime-0.jsonl", 7),
+        ("local/logs/runtime-1.jsonl", 11),
         ("roaming/records/journal.json", 5),
         ("roaming/records/daily.json", 4),
         ("roaming/Cache/unknown", 8),
@@ -31,7 +34,7 @@ fn only_the_profile_http_cache_is_counted_as_cache() {
     }
     let usage = measure(&local, &roaming, &updates, &planet, Some(&pictures));
     assert!(!usage.partial);
-    assert_eq!((usage.cache, usage.records, usage.logs), (7, 9, 3));
+    assert_eq!((usage.cache, usage.records, usage.logs), (7, 9, 26));
     let json = serde_json::to_value(&usage).unwrap();
     assert_eq!(json["codeCache"], 14);
     assert_eq!(json["planetImages"], 15);

@@ -516,6 +516,7 @@ pub(crate) fn enhanced_notice(
 
 fn report_enhanced(feature: &str, message: &str, progress: bool) -> &'static str {
     let kind = match feature {
+        "diagnostics" => Notice::General,
         "enhanced" => Notice::Enhanced,
         "sync" => Notice::Sync,
         "needs" => Notice::Needs,
@@ -1429,6 +1430,10 @@ mod tests {
             MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
         }));
         assert_eq!(report_enhanced("unknown", "invalid", false), "failed");
+        assert_eq!(report_enhanced("diagnostics", "正在打开日志目录", true), "accepted");
+        assert_eq!(report_enhanced("diagnostics", "已请求系统打开日志目录", false), "accepted");
+        assert_eq!(report_enhanced("diagnostics", "正在诊断运行环境", true), "accepted");
+        assert_eq!(report_enhanced("diagnostics", "环境诊断 · 获取模块列表失败 · Win32 5", false), "accepted");
         assert_eq!(report_enhanced("tracking", "已开启", false), "accepted");
         assert_eq!(Notice::Panel.title(), "插件窗口");
         assert_eq!(VIEW.with_borrow(|v| v.as_ref().unwrap().panel.name), "生物追踪");
@@ -1438,9 +1443,11 @@ mod tests {
         assert_eq!(panel().name, "增强辅助");
         assert_eq!(report_enhanced("sync", "正在读取", true), "accepted");
         assert_eq!(panel().name, "数据同步");
+        assert_eq!(report_enhanced("diagnostics", "无法打开日志目录", false), "deferred");
         assert_eq!(report_enhanced("qq", "正在发送", true), "deferred");
         assert_eq!(panel().name, "数据同步");
         capture_progress(notice_anchor(), 41, "正在识别");
+        assert_eq!(report_enhanced("diagnostics", "环境诊断失败，请重试", false), "deferred");
         assert_eq!(report_enhanced("qq", "发送超时", false), "deferred");
         assert_eq!(report_enhanced("market", "正在上传", true), "deferred");
         assert_eq!(token(), Some(41));
@@ -1460,6 +1467,7 @@ mod tests {
         let mut snapshot = STATE.with_borrow(Clone::clone);
         assert!(snapshot.for_display(Instant::now(), true).message.is_none());
         assert!(continuous(true));
+        assert_eq!(report_enhanced("diagnostics", "正在打开日志目录", true), "deferred");
         assert_eq!(report_enhanced("qq", "已取消绑定", false), "deferred");
         assert_eq!(report_enhanced("market", "请核对发布结果", false), "deferred");
         assert_eq!(panel().name, "持续录入");

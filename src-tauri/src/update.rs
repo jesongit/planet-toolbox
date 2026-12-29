@@ -6,6 +6,8 @@ use crate::distributor::DownloadNode;
 #[cfg(not(feature = "update-test"))]
 use crate::distributor::{http, Plan};
 pub use install::startup;
+#[cfg(windows)]
+pub(crate) use install::running_image;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};

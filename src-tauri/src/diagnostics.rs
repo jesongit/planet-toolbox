@@ -1,6 +1,9 @@
 //! Local diagnostics. Producers publish only typed measurements, never strings or frames.
+mod diagnosis;
+mod environment;
 mod evidence;
 mod feed;
+mod runtime;
 pub(crate) mod storage;
 pub(crate) use feed::{FeedFrame, FeedTrace};
 #[cfg(test)]
@@ -22,7 +25,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 #[cfg(test)]
-pub(crate) use tests::{reel_log, shop_log};
+pub(crate) use tests::{query_log, reel_log, shop_log};
 use windows_sys::Win32::{
     Foundation::FILETIME,
     System::{
@@ -113,7 +116,7 @@ impl Metrics {
         if !self.active.load(Acquire) {
             return;
         }
-        let terminal = |label: &str| matches!(label, "stop" | "complete");
+        let terminal = |label: &str| matches!(label, "stop" | "complete" | "failed");
         if events.len() >= 128 {
             if let Some(i) = events
                 .iter()
@@ -280,7 +283,72 @@ pub(crate) fn capture_event(
 ) {
     metrics().record_capture(run_id, round, elapsed, event, reason)
 }
+
+// A native query can fail before the UI knows which check ran. Never log the PID or path.
+#[derive(Clone, Copy)]
+pub(crate) struct GameQuery<'a> {
+    metrics: &'a Metrics,
+    id: u64,
+    stage: &'static str,
+    start: Instant,
+}
+impl GameQuery<'static> {
+    pub(crate) fn new(stage: &'static str) -> Self {
+        Self::with_metrics(metrics(), stage)
+    }
+}
+impl<'a> GameQuery<'a> {
+    fn with_metrics(metrics: &'a Metrics, stage: &'static str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = if stage == "game_access" {
+            metrics.diagnosis.next_attempt()
+        } else {
+            NEXT.fetch_add(1, Relaxed)
+        };
+        Self { metrics, id, stage, start: Instant::now() }
+    }
+    pub(crate) fn verified_image(self, pid: u32, path: &std::path::Path) {
+        if self.stage == "game_access" {
+            if let Some(log) = self.metrics.runtime.get() {
+                if log.observe_image(pid, path) {
+                    self.metrics.diagnosis.changed_image();
+                }
+            }
+        }
+    }
+    pub(crate) fn failed(self, step: &'static str, code: Option<u32>) {
+        self.metrics.record_game_query_error(self, step, code);
+    }
+}
 impl Metrics {
+    fn record_game_query_error(&self, query: GameQuery<'_>, step: &'static str, code: Option<u32>) {
+        if !matches!(query.stage, "game_folder" | "game_access") || !matches!((step, code),
+            ("open_query" | "query_path" | "process_snapshot" | "open_process"
+                | "module_snapshot" | "process_times", Some(_))
+            | ("image_mismatch" | "missing_parent", None)
+        ) {
+            return;
+        }
+        let elapsed = query.start.elapsed().as_millis() as u64;
+        let failure = (query.stage == "game_access").then(|| self.diagnosis.fail(query.id, step, code));
+        if let Some(log) = self.runtime.get() {
+            log.game_query_error(query, step, code, elapsed, failure);
+        }
+        if self.active.load(Acquire) {
+            let mut row = json!({
+                "run_id": query.id, "stage": query.stage, "event": "failed",
+                "reason": step, "elapsed_ms": elapsed,
+            });
+            if let Some(code) = code {
+                row["win32"] = json!(code);
+            }
+            if let Some(failure) = failure {
+                row["cause"] = json!(failure.cause);
+                row["consecutive"] = json!(failure.consecutive);
+            }
+            self.record_step(&self.journal_events, "failed", row);
+        }
+    }
     fn record_capture(
         &self,
         run_id: u32,
@@ -289,6 +357,11 @@ impl Metrics {
         event: &'static str,
         reason: &'static str,
     ) {
+        if reason.ends_with("_failed") || reason.ends_with("_timeout") {
+            if let Some(log) = self.runtime.get() {
+                log.record(run_id.into(), "alt_w", "failed", reason, elapsed.as_millis() as u64);
+            }
+        }
         if self.active.load(Acquire) {
             self.record_step(
                 &self.capture_events,
@@ -346,10 +419,10 @@ impl Metrics {
         self.record_journal_detail(run_id, action, elapsed_ms, None);
     }
     fn record_journal_detail(&self, run_id: u64, action: &str, elapsed_ms: u64, coverage: Option<SyncCoverage>) {
-        if !self.active.load(Acquire) {
-            return;
-        }
         let (stage, event) = match action {
+            "logs_open" => ("logs", "start"),
+            "logs_requested" => ("logs", "complete"),
+            "logs_open_failed" => ("logs", "failed"),
             "account_load" | "account_daily" | "account_reminder" => ("account", "start"),
             "account_migrated" | "account_saved_uid" | "account_player" => ("account", "applied"),
             "account_saved" | "account_loaded" => ("account", "complete"),
@@ -421,6 +494,12 @@ impl Metrics {
             | "enhanced_track_self_skipped"
             | "enhanced_track_skipped" | "enhanced_track_off" | "enhanced_track_individual_seen" => ("tracking", "complete"),
             "enhanced_account_changed" | "enhanced_journal_mismatch" => ("enhanced", "stop"),
+            "enhanced_sync_wait" | "enhanced_sync_resumed"
+            | "enhanced_market_wait" | "enhanced_market_resumed" => ("enhanced", "applied"),
+            "enhanced_sync_wait_timeout" | "enhanced_market_wait_timeout" => ("enhanced", "stop"),
+            "enhanced_history_open" => ("upload_history", "start"),
+            "enhanced_history_saved" | "enhanced_history_loaded" | "enhanced_history_empty" => ("upload_history", "complete"),
+            "enhanced_history_read_failed" | "enhanced_history_write_failed" => ("upload_history", "failed"),
             "enhanced_qq_verify" | "enhanced_qq_preview" => ("qq", "start"),
             "enhanced_qq_verified" | "enhanced_qq_offline" | "enhanced_qq_unchanged"
             | "enhanced_qq_saved" | "enhanced_qq_unbound" => ("qq", "complete"),
@@ -457,7 +536,7 @@ impl Metrics {
             | "enhanced_scope_verified" | "enhanced_scope_missing"
             | "enhanced_missing_code" | "enhanced_crops" | "enhanced_shop" | "enhanced_consignments"
             | "enhanced_read_manual" | "enhanced_read_start" | "enhanced_read_switch"
-            | "enhanced_read_timer" | "enhanced_read_retry" | "enhanced_watch_stable"
+            | "enhanced_read_timer" | "enhanced_read_retry" | "enhanced_watch_stable" | "enhanced_identity_fallback"
             | "enhanced_world_post" | "enhanced_world_relay" | "enhanced_sold" | "enhanced_received" | "enhanced_skipped" => ("enhanced", "applied"),
             "enhanced_cancelled" | "enhanced_changed" | "enhanced_incomplete" | "enhanced_busy"
             | "enhanced_layout" | "enhanced_profile" | "enhanced_multiple"
@@ -501,6 +580,17 @@ impl Metrics {
             "saved" => ("reset", "complete"),
             _ => return,
         };
+        // Only known action codes can reach either log. Never pass coverage or UI text to runtime.
+        let changed = self.diagnosis.observe(action);
+        if let Some(log) = self.runtime.get() {
+            if changed {
+                log.access_boundary(run_id, action, elapsed_ms);
+            }
+            log.journal(run_id, stage, event, action, elapsed_ms);
+        }
+        if !self.active.load(Acquire) {
+            return;
+        }
         let mut entry = json!({
             "run_id":run_id,"stage":stage,"event":event,"reason":action,"elapsed_ms":elapsed_ms
         });
@@ -715,6 +805,8 @@ impl WgcTrace {
 impl Default for Metrics {
     fn default() -> Self {
         Self {
+            runtime: OnceLock::new(),
+            diagnosis: Default::default(),
             wgc_events: Mutex::default(),
             reel_events: Mutex::default(),
             alt_events: Mutex::default(),
@@ -736,6 +828,8 @@ impl Default for Metrics {
     }
 }
 struct Metrics {
+    runtime: OnceLock<runtime::Log>,
+    diagnosis: diagnosis::Tracker,
     wgc_events: Mutex<Vec<(Feature, Value)>>,
     reel_events: Mutex<Vec<ReelEvent>>,
     alt_events: Mutex<Vec<AltEvent>>,
@@ -778,6 +872,11 @@ pub(crate) fn sent(f: Feature) {
     });
 }
 pub(crate) fn blocked(f: Feature, r: Reason) {
+    if matches!(r, Reason::Failed | Reason::Timeout | Reason::Input | Reason::ClickFailed | Reason::CaptureFailed | Reason::Init | Reason::Readback) {
+        if let Some(log) = metrics().runtime.get() {
+            log.record(0, Feature::LABELS[f as usize], "failed", Reason::LABELS[r as usize], 0);
+        }
+    }
     count(f, |c| {
         c.blocked[r as usize].fetch_add(1, Relaxed);
     });
@@ -1050,6 +1149,12 @@ impl Writer {
         let elapsed = now.duration_since(self.previous).as_millis();
         self.previous = now;
         let mut sample = json!({"event":kind,"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),"version":env!("CARGO_PKG_VERSION"),"elapsed_ms":elapsed,"cpu_percent":cpu,"working_set_mib":memory,"resolution":(dimensions!=0).then_some([dimensions>>32,dimensions&0xffff_ffff]),"enabled":enabled,"actions":metrics.drain()});
+        if let Some(env) = diagnosis::cached_environment(metrics) {
+            if kind == "start" || sample["actions"]["journal"]["events"].as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["stage"] == "game_access" || r["stage"] == "environment")) {
+                sample["environment"] = json!(env);
+            }
+        }
         let mut line = serde_json::to_vec(&sample)?;
         line.push(b'\n');
         self.storage.write(&line, kind == "stop")?;
@@ -1218,7 +1323,10 @@ pub(crate) fn init(app: &AppHandle) {
         .app_local_data_dir()
         .ok()
         .filter(|p| valid && p.file_name() == Some(id.as_ref()));
-    SERVICE.get_or_init(|| Mutex::new(Service::new(root, metrics().clone())));
+    SERVICE.get_or_init(|| {
+        metrics().runtime.get_or_init(|| runtime::Log::start(root.clone()));
+        Mutex::new(Service::new(root, metrics().clone()))
+    });
 }
 pub(crate) fn shutdown() {
     if let Some(service) = SERVICE.get() {
@@ -1226,12 +1334,21 @@ pub(crate) fn shutdown() {
         s.closed = true;
         s.stop();
     }
+    if let Some(log) = metrics().runtime.get() {
+        log.stop();
+    }
+}
+fn with_runtime_status(mut status: Status) -> Status {
+    if status.error.is_empty() && metrics().runtime.get().is_some_and(runtime::Log::failed) {
+        status.error = "运行日志写入失败，请检查磁盘空间和日志目录权限";
+    }
+    status
 }
 #[tauri::command]
 pub(crate) fn diagnostics_status() -> Status {
     SERVICE
         .get()
-        .map(|s| s.lock().unwrap().status())
+        .map(|s| with_runtime_status(s.lock().unwrap().status()))
         .unwrap_or(Status {
             error: MISSING,
             ..Default::default()
@@ -1241,19 +1358,47 @@ pub(crate) fn diagnostics_status() -> Status {
 pub(crate) fn diagnostics_set(enabled: bool) -> Status {
     SERVICE
         .get()
-        .map(|s| s.lock().unwrap().set(enabled))
+        .map(|s| with_runtime_status(s.lock().unwrap().set(enabled)))
         .unwrap_or(Status {
             error: MISSING,
             ..Default::default()
         })
 }
 #[tauri::command]
-pub(crate) fn diagnostics_open() -> Result<(), &'static str> {
-    let root = SERVICE
-        .get()
-        .and_then(|s| s.lock().unwrap().root.clone())
-        .ok_or(MISSING)?;
-    storage::open(&root).map_err(|_| "无法打开本地日志目录")
+pub(crate) async fn diagnostics_environment(
+    window: tauri::WebviewWindow,
+) -> Result<diagnosis::Report, &'static str> {
+    if window.label() != "main" {
+        return Err(MISSING);
+    }
+    tauri::async_runtime::spawn_blocking(|| diagnosis::inspect(metrics()))
+        .await
+        .map_err(|_| MISSING)
+}
+#[tauri::command]
+pub(crate) async fn diagnostics_open(window: tauri::WebviewWindow) -> Result<(), &'static str> {
+    if window.label() != "main" {
+        return Err(MISSING);
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        open_logs(metrics(), || {
+            let root = SERVICE.get().and_then(|s| s.lock().unwrap().root.clone()).ok_or(MISSING)?;
+            storage::open(&root).map_err(|_| "无法打开本地日志目录")
+        })
+    }).await.map_err(|_| MISSING)?
+}
+fn open_logs(m: &Metrics, open: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Relaxed);
+    let start = Instant::now();
+    m.record_journal_detail(id, "logs_open", 0, None);
+    if let Some(log) = m.runtime.get() {
+        log.flush();
+    }
+    let result = open();
+    let action = if result.is_ok() { "logs_requested" } else { "logs_open_failed" };
+    m.record_journal_detail(id, action, start.elapsed().as_millis() as u64, None);
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -1290,6 +1435,11 @@ impl Distribution {
         reason: &'static str,
         value: u64,
     ) {
+        if event == "stop" {
+            if let Some(log) = m.runtime.get() {
+                log.record(self.id, self.operation, event, reason, self.start.elapsed().as_millis() as u64);
+            }
+        }
         if m.active.load(Acquire) {
             let row = json!({
                 "run_id": self.id, "operation": self.operation,

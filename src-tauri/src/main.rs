@@ -291,6 +291,7 @@ fn main() {
             diagnostics::diagnostics_status,
             diagnostics::diagnostics_set,
             diagnostics::diagnostics_open,
+            diagnostics::diagnostics_environment,
             diagnostics::journal_event,
             experience::experience_status,
             experience::experience_configure,

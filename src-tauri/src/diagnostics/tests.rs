@@ -11,6 +11,309 @@ pub(super) fn read(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+#[test]
+fn runtime_retries_and_recovery_are_visible_without_debug_or_private_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Metrics::default();
+    let log = m.runtime.get_or_init(|| runtime::Log::start(Some(dir.path().to_owned())));
+    let path = dir.path().join("logs/runtime-0.jsonl");
+    m.record_journal(1, "enhanced_master_pending", 1);
+    for id in 32..=43 {
+        m.record_journal(id, "enhanced_poll", 0);
+        m.record_journal(id, "enhanced_read_retry", 0);
+        m.record_journal(id, "enhanced_access", 31);
+        m.record_journal(id, "enhanced_notice_unchanged", 34);
+    }
+    m.record_journal(44, "enhanced_ready", 45);
+    m.record_journal(45, "enhanced_access", 28);
+    m.record_journal(46, "settings_personal", 0);
+    m.record_journal(46, "enhanced_private_input", 1);
+    m.record_journal(46, "badge_max", 2);
+    m.record_journal_detail(46, "enhanced_preview", 3, Some(SyncCoverage {
+        verified: 123, missing: 2, outside: 0, unresolved: 0,
+    }));
+    assert_eq!(m.drain(), json!({}));
+    log.stop();
+    assert!(!log.failed());
+    assert!(!storage::marked(dir.path()).unwrap());
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    let rows = read(&path);
+    let reasons = rows.iter().map(|r| r["reason"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(reasons, [
+        "startup", "enhanced_master_pending", "enhanced_read_retry", "enhanced_access",
+        "enhanced_read_retry", "enhanced_access", "enhanced_ready", "enhanced_access", "shutdown",
+    ]);
+    assert_eq!(rows[3]["run_id"], 32);
+    assert_eq!(rows[3]["elapsed_ms"], 31);
+    assert_eq!(rows[3]["count"], 1);
+    assert_eq!(rows[5]["run_id"], 43);
+    assert_eq!(rows[5]["count"], 11);
+    assert_eq!(rows[7]["count"], 1);
+    for row in rows {
+        assert_eq!(row["version"], env!("CARGO_PKG_VERSION"));
+        assert!(row["unix_ms"].as_u64().unwrap() > 0);
+        if row["reason"] == "startup" {
+            assert!(row["environment"]["windows"].is_array());
+            assert!(row["environment"]["elevated"].is_boolean());
+        } else {
+            assert_eq!(row.as_object().unwrap().len(), 8);
+        }
+    }
+}
+
+#[test]
+fn runtime_keeps_only_fixed_game_query_stages_and_separates_windows_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut svc = service(dir.path());
+    let m = svc.metrics.clone();
+    let log = m.runtime.get_or_init(|| runtime::Log::start(Some(dir.path().to_owned())));
+    let query = || GameQuery::with_metrics(&m, "game_folder");
+    query().failed("open_query", Some(5));
+    query().failed("open_query", Some(87));
+    m.record_capture(7, 0, Duration::from_millis(80), "complete", "save_failed");
+    m.record_capture(8, 0, Duration::ZERO, "complete", "saved");
+    assert_eq!(m.drain(), json!({}));
+    assert!(svc.set(true).enabled);
+    let path_check = query();
+    path_check.failed("query_path", Some(122));
+    query().failed("private path", Some(1));
+    query().failed("image_mismatch", Some(5));
+    query().failed("query_path", None);
+    GameQuery::with_metrics(&m, "private path").failed("open_query", Some(5));
+    m.record_journal(1, "enhanced_access", 27);
+    assert!(!svc.set(false).enabled);
+    log.stop();
+    let rows = read(&dir.path().join("logs/runtime-0.jsonl"));
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[1]["win32"], 5);
+    assert_eq!(rows[2]["win32"], 87);
+    assert_eq!(rows[3]["reason"], "save_failed");
+    assert_eq!(rows[4]["reason"], "query_path");
+    assert_eq!(rows[4]["stage"], "game_folder");
+    assert_eq!(rows[4]["run_id"], path_check.id);
+    assert_eq!(rows[4]["win32"], 122);
+    assert_eq!(rows[5]["reason"], "enhanced_access");
+    assert!(rows[5].get("win32").is_none());
+    let debug = read(&dir.path().join("logs/toolbox-0.jsonl"));
+    let events = debug.iter().find_map(|r| r["actions"]["journal"]["events"].as_array()).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["win32"], 122);
+    assert_eq!(events[0]["run_id"], path_check.id);
+    assert_eq!(events[1]["reason"], "enhanced_access");
+}
+
+// Replay with the production writer, without touching the global service or its settings.
+pub(crate) fn query_log(replay: impl FnOnce(GameQuery<'_>)) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Metrics::default();
+    let log = m.runtime.get_or_init(|| runtime::Log::start(Some(dir.path().to_owned())));
+    replay(GameQuery::with_metrics(&m, "game_access"));
+    log.stop();
+    assert!(!log.failed());
+    assert_eq!(m.drain(), json!({}));
+    read(&dir.path().join("logs/runtime-0.jsonl"))
+        .into_iter()
+        .filter(|r| r["stage"] != "app")
+        .collect()
+}
+
+#[test]
+fn query_failure_survives_debug_progress_bursts_and_keeps_its_run_id() {
+    let events = event_log("journal", |m| {
+        let query = GameQuery::with_metrics(m, "game_access");
+        query.failed("open_process", Some(5));
+        for id in 1..=180 {
+            m.record_journal(id, "enhanced_poll", 0);
+        }
+        query.failed("missing_parent", None);
+    });
+    assert_eq!(events[0]["reason"], "open_process");
+    assert_eq!(events[0]["win32"], 5);
+    let last = events.last().unwrap();
+    assert_eq!(last["reason"], "missing_parent");
+    assert!(last.get("win32").is_none());
+    assert_eq!(events[0]["run_id"], last["run_id"]);
+}
+
+#[test]
+fn game_access_preserves_the_first_error_and_counts_only_matching_retries() {
+    let rows = query_log(|query| {
+        let attempt = || GameQuery::with_metrics(query.metrics, "game_access");
+        for _ in 0..12 {
+            attempt().failed("open_process", Some(5));
+        }
+        attempt().failed("open_process", Some(87));
+        attempt().failed("module_snapshot", Some(5));
+        attempt().failed("image_mismatch", None);
+    });
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["reason"], "open_process");
+    assert_eq!(rows[0]["count"], 1);
+    assert_eq!(rows[1]["win32"], 87);
+    assert_eq!(rows[2]["reason"], "module_snapshot");
+    assert_eq!(rows[3]["reason"], "image_mismatch");
+    assert!(rows[3].get("win32").is_none());
+    assert_eq!(rows[4]["count"], 11);
+    assert_eq!(rows[4]["reason"], "open_process");
+    assert_eq!(rows[4]["win32"], 5);
+    assert_eq!(rows[4]["consecutive"], 12);
+    assert_eq!(rows[4]["cause"], "access_denied");
+    assert!(rows.iter().all(|r| r["stage"] == "game_access"
+        && r["event"] == "failed" && r["run_id"].as_u64().unwrap() > 0));
+}
+
+#[test]
+fn environment_reports_the_current_run_without_debug_and_does_not_capture_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let m = Metrics::default();
+    let log = m.runtime.get_or_init(|| runtime::Log::start(Some(root.path().into())));
+    let report = || json!(diagnosis::inspect(&m));
+    let image = std::env::current_exe().unwrap();
+    let info = report();
+    assert_eq!(info["state"], "no_sample");
+    assert!(info["failure"].is_null() && info["gameVersion"].is_null());
+    assert_eq!(info["windows"], json!(environment::windows_version()));
+    assert_eq!(info["elevated"], json!(environment::elevated()));
+    use sha2::{Digest, Sha256};
+    let expected = format!("{:X}", Sha256::digest(fs::read(&image).unwrap()));
+    assert_eq!(info["build"], &expected[..12]);
+
+    // Only the fixture's version-resource numbers may reach the logs.
+    let path = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+    let version = environment::file_version(&path).unwrap();
+    for _ in 0..9 {
+        let query = GameQuery::with_metrics(&m, "game_access");
+        query.verified_image(123456789, &path);
+        query.failed("module_snapshot", Some(5));
+        m.record_journal(10, "enhanced_access", 22);
+    }
+    let denied = report();
+    assert_eq!(denied["gameVersion"], json!(version));
+    assert_eq!(denied["state"], "failed");
+    assert_eq!(denied["failure"]["cause"], "access_denied");
+    assert_eq!(denied["failure"]["step"], "module_snapshot");
+    assert_eq!(denied["failure"]["win32"], 5);
+    assert_eq!(denied["failure"]["consecutive"], 9);
+    assert!(denied["failure"]["unixMs"].is_u64());
+    assert_eq!(report(), denied);
+
+    let next = GameQuery::with_metrics(&m, "game_access");
+    next.verified_image(987654321, &root.path().join("private-path.exe"));
+    next.failed("module_snapshot", Some(5));
+    let unknown = report();
+    assert!(unknown["gameVersion"].is_null());
+    assert_eq!(unknown["failure"]["consecutive"], 1);
+    m.record_journal(11, "enhanced_ready", 99);
+    assert_eq!(report()["state"], "recovered");
+    assert!(report()["failure"].is_null());
+    m.record_journal(12, "enhanced_disabled", 1);
+    assert_eq!(report()["state"], "disabled");
+    assert_eq!(m.drain(), json!({}));
+    log.stop();
+    let rows = read(&root.path().join("logs/runtime-0.jsonl"));
+    assert_eq!(rows.iter().filter(|r| r["reason"] == "game_version").count(), 1);
+    assert!(rows.iter().any(|r| r["report"] == denied));
+    assert!(rows.iter().any(|r| r["reason"] == "access_recovered"));
+    assert!(rows.iter().any(|r| r["consecutive"] == 9 && r["count"] == 8
+        && r["cause"] == "access_denied" && r["environment"]["gameVersion"] == json!(version)));
+    for row in rows {
+        let data = row.to_string();
+        assert!(!data.contains("private-path") && !data.contains("cmd.exe") && !data.contains("System32"));
+        assert!(row.get("path").is_none() && row.get("pid").is_none());
+    }
+}
+
+#[test]
+fn environment_debug_records_the_result_and_resets_on_new_evidence() {
+    let events = event_log("journal", |m| {
+        let attempt = || GameQuery::with_metrics(m, "game_access");
+        let report = || json!(diagnosis::inspect(m));
+        attempt().failed("open_process", Some(5));
+        m.record_journal(1, "enhanced_qq_verified", 1);
+        assert_eq!(report()["failure"]["consecutive"], 1);
+        attempt().failed("open_process", Some(5));
+        assert_eq!(report()["failure"]["consecutive"], 2);
+        attempt().failed("open_process", Some(87));
+        assert_eq!(report()["failure"]["cause"], "invalid_parameter");
+        assert_eq!(report()["failure"]["consecutive"], 1);
+        let _other = attempt();
+        m.record_journal(2, "enhanced_missing", 1);
+        assert_eq!(report()["failure"]["cause"], "game_missing");
+        assert!(report()["failure"]["win32"].is_null());
+        m.record_journal(3, "enhanced_master_pending", 1);
+        assert_eq!(report()["state"], "no_sample");
+        attempt().failed("module_snapshot", Some(24));
+        assert_eq!(report()["failure"]["cause"], "snapshot_length");
+        m.record_journal(4, "enhanced_watch_stable", 2);
+        assert_eq!(report()["state"], "recovered");
+        attempt().failed("query_path", Some(122));
+        assert_eq!(report()["failure"]["cause"], "path_too_long");
+        attempt().failed("process_times", Some(12345));
+        assert_eq!(report()["failure"]["cause"], "system_error");
+    });
+    let checks: Vec<_> = events.iter().filter(|r| r["stage"] == "environment").collect();
+    assert!(!checks.is_empty());
+    for pair in checks.chunks_exact(2) {
+        assert_eq!(pair[0]["event"], "start");
+        assert_eq!(pair[1]["event"], "complete");
+        assert_eq!(pair[0]["run_id"], pair[1]["run_id"]);
+        assert!(pair[1]["report"]["build"].is_string());
+    }
+}
+
+#[test]
+fn open_logs_flushes_pending_errors_and_records_only_the_request_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut svc = service(dir.path());
+    let m = svc.metrics.clone();
+    let log = m.runtime.get_or_init(|| runtime::Log::start(Some(dir.path().to_owned())));
+    let path = dir.path().join("logs/runtime-0.jsonl");
+    m.record_journal(1, "enhanced_world", 10);
+    m.record_journal(2, "enhanced_identity_fallback", 11);
+    m.record_journal(3, "enhanced_world", 12);
+    assert!(open_logs(&m, || {
+        let rows = read(&path);
+        assert_eq!(rows.last().unwrap()["reason"], "logs_open");
+        assert_eq!(rows[3]["run_id"], 3);
+        Err("private path")
+    }).is_err());
+    assert!(svc.set(true).enabled);
+    assert!(open_logs(&m, || Ok(())).is_ok());
+    assert!(open_logs(&m, || Err("private path")).is_err());
+    assert!(!svc.set(false).enabled);
+    m.record_journal(12, "account_read_failed", 100);
+    log.stop();
+    let rows = read(&path);
+    assert_eq!(rows[5]["reason"], "logs_open_failed");
+    assert_eq!(rows[7]["reason"], "logs_requested");
+    assert_eq!(rows[10]["reason"], "account_read_failed");
+    assert!(!fs::read_to_string(&path).unwrap().contains("private"));
+    let debug = read(&dir.path().join("logs/toolbox-0.jsonl"));
+    let events = debug.iter().find_map(|r| r["actions"]["journal"]["events"].as_array()).unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["run_id"], events[1]["run_id"]);
+    assert_eq!(events[1]["reason"], "logs_requested");
+    assert_eq!(events[3]["reason"], "logs_open_failed");
+    assert!(!format!("{debug:?}").contains("private"));
+}
+
+#[test]
+fn unavailable_runtime_storage_does_not_block_debug_or_directory_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut svc = service(dir.path());
+    let bad_path = dir.path().join("not-a-directory");
+    fs::write(&bad_path, "keep").unwrap();
+    let m = svc.metrics.clone();
+    let log = m.runtime.get_or_init(|| runtime::Log::start(Some(bad_path.clone())));
+    log.flush();
+    assert!(log.failed());
+    assert!(svc.set(true).enabled);
+    assert!(open_logs(&svc.metrics, || Ok(())).is_ok());
+    assert!(!svc.set(false).enabled);
+    log.stop();
+    assert_eq!(fs::read_to_string(&bad_path).unwrap(), "keep");
+}
+
 pub(crate) fn reel_log(replay: impl FnOnce(ReelRun<'_>)) -> Vec<Value> {
     event_log("reel", |m| replay(ReelRun::with_metrics(m)))
 }
@@ -161,6 +464,43 @@ fn enhanced_trace_only_includes_known_stages() {
     assert_eq!(events[8]["reason"],"enhanced_timeout");
     assert_eq!(events[8]["run_id"],12);
     assert_eq!(events[8]["event"],"stop");
+}
+
+#[test]
+fn upload_history_and_sync_wait_are_opt_in_and_exclude_details() {
+    let replay = |m: &Metrics| {
+        for action in [
+            "history_open", "history_empty", "history_saved", "history_loaded",
+            "history_read_failed", "history_write_failed", "history_001234567", "history_水稻",
+            "sync_wait", "sync_resumed", "sync_wait_timeout", "sync_wait_private",
+            "market_wait", "market_resumed", "market_wait_timeout",
+        ] {
+            m.record_journal(35, &format!("enhanced_{action}"), 60);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 12);
+    assert!(rows.iter().all(|r| r["run_id"] == 35 && r["elapsed_ms"] == 60));
+    assert!(rows[..6].iter().all(|r| r["stage"] == "upload_history"));
+    assert_eq!(rows[0]["event"], "start");
+    assert_eq!(rows[1]["event"], "complete");
+    assert_eq!(rows[2]["reason"], "enhanced_history_saved");
+    assert_eq!(rows[3]["reason"], "enhanced_history_loaded");
+    assert_eq!(rows[4]["event"], "failed");
+    assert_eq!(rows[5]["event"], "failed");
+    assert_eq!(rows[6]["reason"], "enhanced_sync_wait");
+    assert_eq!(rows[7]["reason"], "enhanced_sync_resumed");
+    assert_eq!(rows[8]["event"], "stop");
+    assert_eq!(rows[9]["reason"], "enhanced_market_wait");
+    assert_eq!(rows[10]["reason"], "enhanced_market_resumed");
+    assert_eq!(rows[11]["event"], "stop");
+    let data = json!(rows).to_string();
+    for detail in ["001234567", "水稻", "private"] {
+        assert!(!data.contains(detail));
+    }
 }
 
 #[test]

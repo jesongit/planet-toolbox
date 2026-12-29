@@ -17,6 +17,8 @@ const MAGIC: &[u8] = b"toolbox.debug.v1\n";
 const LIMIT: u64 = 2 * 1024 * 1024;
 const SLOTS: [&str; 3] = ["toolbox-0.jsonl", "toolbox-1.jsonl", "toolbox-2.jsonl"];
 const INCIDENTS: [&str; 2] = ["incidents-0.jsonl", "incidents-1.jsonl"];
+const RUNTIME_LIMIT: u64 = 256 * 1024;
+const RUNTIME: [&str; 2] = ["runtime-0.jsonl", "runtime-1.jsonl"];
 fn refuse() -> io::Error {
     ErrorKind::PermissionDenied.into()
 }
@@ -264,6 +266,90 @@ impl Logs {
         }
         Ok(())
     }
+}
+
+// Keep startup and write failures independent of the opt-in Debug logs.
+pub(super) struct RuntimeLogs {
+    dir: Directory,
+    index: usize,
+}
+impl RuntimeLogs {
+    pub(super) fn new(root: &Path) -> io::Result<Self> {
+        let dir = Directory::new(root)?;
+        Ok(Self {
+            index: Logs::latest(&dir, &RUNTIME)?,
+            dir,
+        })
+    }
+    pub(super) fn write(&mut self, line: &[u8]) -> io::Result<()> {
+        Logs::append(
+            &self.dir,
+            &RUNTIME,
+            &mut self.index,
+            RUNTIME_LIMIT,
+            line,
+            false,
+        )
+    }
+}
+
+#[test]
+fn runtime_rotates_two_256_kib_slots_without_touching_debug() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("logs");
+    let mut debug = Logs::new(temp.path()).unwrap();
+    debug.write(b"1\n", false).unwrap();
+    debug.write_incident(b"2\n", false).unwrap();
+    let mut runtime = RuntimeLogs::new(temp.path()).unwrap();
+    let mut line = vec![b' '; 256 * 1024];
+    *line.last_mut().unwrap() = b'\n';
+    for n in b'3'..=b'6' {
+        line[0] = n;
+        runtime.write(&line).unwrap();
+    }
+    line.push(b'\n');
+    assert!(runtime.write(&line).is_err());
+    for (name, n) in RUNTIME.into_iter().zip([b'5', b'6']) {
+        let bytes = fs::read(path.join(name)).unwrap();
+        assert_eq!(bytes.len(), 256 * 1024);
+        assert_eq!(bytes[0], n);
+    }
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 4);
+    assert_eq!(fs::read(path.join(SLOTS[0])).unwrap(), b"1\n");
+    assert_eq!(fs::read(path.join(INCIDENTS[0])).unwrap(), b"2\n");
+    assert!(!marked(temp.path()).unwrap());
+}
+
+#[test]
+fn runtime_and_debug_reject_hard_links_independently() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("logs");
+    let victim = temp.path().join("keep");
+    fs::write(&victim, b"keep").unwrap();
+    // Windows denies creating links under a pinned directory. Install the fixture first.
+    fs::create_dir(&path).unwrap();
+    fs::hard_link(&victim, path.join(RUNTIME[0])).unwrap();
+    assert!(RuntimeLogs::new(temp.path()).is_err());
+    let mut runtime = RuntimeLogs {
+        dir: Directory::new(temp.path()).unwrap(),
+        index: 0,
+    };
+    assert_eq!(
+        runtime.write(b"{}\n").unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    drop(runtime);
+    let mut debug = Logs::new(temp.path()).unwrap();
+    debug.write(b"{}\n", false).unwrap();
+    debug.write_incident(b"{}\n", false).unwrap();
+    drop(debug);
+    fs::remove_file(path.join(RUNTIME[0])).unwrap();
+    fs::hard_link(&victim, path.join(SLOTS[1])).unwrap();
+    assert!(Logs::new(temp.path()).is_err());
+    let mut runtime = RuntimeLogs::new(temp.path()).unwrap();
+    runtime.write(b"{}\n").unwrap();
+    assert_eq!(fs::read(path.join(RUNTIME[0])).unwrap(), b"{}\n");
+    assert_eq!(fs::read(victim).unwrap(), b"keep");
 }
 
 #[test]

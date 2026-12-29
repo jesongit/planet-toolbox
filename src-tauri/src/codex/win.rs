@@ -55,31 +55,55 @@ fn game_name(path: &[u16]) -> bool {
 }
 
 unsafe fn process_info<T>(pid: u32, inspect: impl FnOnce(&[u16]) -> T) -> Option<T> {
+    query_process_info(pid, inspect).ok()
+}
+
+unsafe fn query_process_info<T>(
+    pid: u32,
+    inspect: impl FnOnce(&[u16]) -> T,
+) -> Result<T, (&'static str, u32)> {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if process.is_null() {
-        return None;
+        return Err(("open_query", GetLastError()));
     }
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
     let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+    // CloseHandle can change the thread's last error.
+    let error = (ok == 0).then(|| GetLastError());
     CloseHandle(process);
-    if ok == 0 {
-        return None;
+    if let Some(code) = error {
+        return Err(("query_path", code));
     }
-    Some(inspect(&path[..len as usize]))
+    Ok(inspect(&path[..len as usize]))
 }
 
 pub(crate) fn game_folder(pid: u32) -> Option<std::path::PathBuf> {
+    game_folder_for(pid, crate::diagnostics::GameQuery::new("game_folder"))
+}
+
+pub(crate) fn game_folder_for(
+    pid: u32,
+    query: crate::diagnostics::GameQuery<'_>,
+) -> Option<std::path::PathBuf> {
+    unsafe { query_process_info(pid, |raw| checked_game_folder(raw, |image| query.verified_image(pid, image))) }
+        .map_err(|(step, code)| (step, Some(code)))
+        .and_then(|result| result.map_err(|step| (step, None)))
+        .map_err(|(step, code)| query.failed(step, code))
+        .ok()
+}
+
+fn checked_game_folder(raw: &[u16], verified: impl FnOnce(&std::path::Path)) -> Result<std::path::PathBuf, &'static str> {
     use std::os::windows::ffi::OsStringExt;
-    let mut path = unsafe {
-        process_info(pid, |raw| {
-            game_name(raw).then(|| std::path::PathBuf::from(std::ffi::OsString::from_wide(raw)))
-        })??
-    };
-    path.pop().then_some(path)
+    if !game_name(raw) {
+        return Err("image_mismatch");
+    }
+    let mut path = std::path::PathBuf::from(std::ffi::OsString::from_wide(raw));
+    verified(&path);
+    path.pop().then_some(path).ok_or("missing_parent")
 }
 
 unsafe fn is_game(pid: u32) -> bool {
@@ -565,8 +589,29 @@ mod tests {
         unsafe {
             assert_eq!(process_info(std::process::id(), game_name), Some(false));
             assert_eq!(process_info(0, game_name), None);
+            let (step, code) = query_process_info(0, game_name).unwrap_err();
+            assert_eq!(step, "open_query");
+            assert_ne!(code, 0);
             assert!(!is_game(0));
         }
+    }
+
+    #[test]
+    fn game_folder_reports_system_errors_and_name_mismatches_separately() {
+        let rows = crate::diagnostics::query_log(|query| {
+            assert!(game_folder_for(0, query).is_none());
+            assert!(game_folder_for(std::process::id(), query).is_none());
+        });
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["reason"], "open_query");
+        assert!(rows[0]["win32"].as_u64().unwrap() > 0);
+        assert_eq!(rows[1]["reason"], "image_mismatch");
+        assert!(rows[1].get("win32").is_none());
+        assert!(rows.iter().all(|r| r.get("path").is_none() && r.get("pid").is_none()));
+        let path = r"D:\test\PetitPlanet.exe".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(checked_game_folder(&path, |image| {
+            assert_eq!(image, std::path::Path::new(r"D:\test\PetitPlanet.exe"));
+        }).unwrap(), std::path::Path::new(r"D:\test"));
     }
 
     #[test]

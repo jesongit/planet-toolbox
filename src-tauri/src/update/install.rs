@@ -262,7 +262,7 @@ pub fn ready(app: &tauri::AppHandle, failed: bool) -> (bool, Option<String>) {
 }
 
 #[cfg(windows)]
-fn running_image() -> io::Result<File> {
+pub(crate) fn running_image() -> io::Result<File> {
     let path = os::current_image()?;
     if !valid_item(&path)?.is_file()
         || path
