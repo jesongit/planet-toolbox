@@ -1,3 +1,28 @@
+import { onScopeDispose, watch } from 'vue'
+
+// 手动操作先占住下一轮读取，只等当前检查结束。换号后即使马上切回来也不接续旧请求。
+export function useCheckWait(busy: () => boolean) {
+  let cancel: (() => void) | undefined
+  onScopeDispose(() => cancel?.())
+  return (current: () => boolean) => {
+    if (!busy()) return
+    return new Promise<'ready' | 'cancelled' | 'timeout'>(resolve => {
+      function finish(result: 'ready' | 'cancelled' | 'timeout') {
+        clearTimeout(timer)
+        stop()
+        cancel = undefined
+        resolve(result)
+      }
+      const timer = setTimeout(() => finish('timeout'), 10_000)
+      const stop = watch([current, busy], ([valid, checking]) => {
+        if (!valid) finish('cancelled')
+        else if (!checking) finish('ready')
+      }, { flush:'sync' })
+      cancel = () => finish('cancelled')
+    })
+  }
+}
+
 // Automatic checks use the last verified world until its deadline or an address changes.
 // A generation also invalidates an in-flight probe when settings change or the user refreshes.
 export function marketSchedule(

@@ -6,7 +6,7 @@ import { items, journalKey } from '../model'
 import { journal } from '../runtime-data'
 import { encodeWebsiteJournal } from '../backup'
 import { journalTrace } from '../journal-actions'
-import { marketSchedule } from '../enhanced-schedule'
+import { marketSchedule, useCheckWait } from '../enhanced-schedule'
 import { enhancedNotices } from '../enhanced-notice'
 import { panelHotkey, panelKeyIssue, useLocalPanel } from '../enhanced-panel'
 import { confirmMasterPlayer, masterEnabled, switchMaster, type MasterAction } from '../enhanced-master'
@@ -37,7 +37,8 @@ const playerUid = ref('')
 const prompt = ref<HTMLDialogElement>()
 const dialog = ref<HTMLDialogElement>()
 const preview = shallowRef<SyncPreview>()
-const switching = ref(false), saving = ref(false), reading = ref(false), polling = ref(false)
+const switching = ref(false), saving = ref(false), reading = ref(false), checking = ref(false)
+const polling = shallowRef<{ id:number; log:ReturnType<typeof journalTrace>; joined:boolean }>()
 const exporting = ref(false)
 const status = ref(''), report = ref(''), host = ref(''), warning = ref('')
 const labels = computed(() => (Object.keys(channels) as Channel[]).filter(k => prefs.value[k]).map(k => channels[k]))
@@ -167,12 +168,17 @@ function armIdentityCheck(id: number, player: string) {
   clearTimeout(identityTimer)
   if (valid(id) && player) identityTimer = setTimeout(() => void verifyPlayer(id, player), 5500)
 }
+const probes = ref(0)
+const waitForChecks = useCheckWait(() => !!polling.value || track.scanning || probes.value > 0)
 async function sameWorld(idle = false) {
   const id = session.value, player = playerUid.value
-  const same = await invoke<boolean>('enhanced_watch', { session:id, identityOnly:idle, ...(idle && {expectedPlayer:player}) })
-  if (!valid(id) || player !== playerUid.value) return false
-  if (same) armIdentityCheck(id, player)
-  return same
+  probes.value++
+  try {
+    const same = await invoke<boolean>('enhanced_watch', { session:id, identityOnly:idle, ...(idle && {expectedPlayer:player}) })
+    if (!valid(id) || player !== playerUid.value) return false
+    if (same) armIdentityCheck(id, player)
+    return same
+  } finally { probes.value-- }
 }
 async function verifyPlayer(id: number, player: string, rescan = true) {
   if (!valid(id) || playerUid.value !== player) return false
@@ -187,7 +193,7 @@ async function verifyPlayer(id: number, player: string, rescan = true) {
 const watch = marketSchedule(
   idle => track.active && !track.hasWorld() ? Promise.resolve(false) : sameWorld(idle),
   reason => poll(reason),
-  () => !valid(session.value) || polling.value || reading.value || exporting.value || !!preview.value || props.resetting || track.scanning,
+  () => !valid(session.value) || !!polling.value || checking.value || reading.value || exporting.value || !!preview.value || props.resetting || track.scanning,
   () => journalTrace()('enhanced_watch_stable'),
   () => track.period,
   track.scan,
@@ -383,9 +389,33 @@ async function syncWebsite() {
   if (valid(id) && uid === playerUid.value) status.value = message
   notices.show(log,'sync',message)
 }
+async function readyToRead(feature: 'sync' | 'market', log: ReturnType<typeof journalTrace>, current: () => boolean) {
+  const wait = waitForChecks(current)
+  if (!wait) return true
+  log(`enhanced_${feature}_wait`)
+  const message = '正在等待本轮后台检查结束…'
+  const output = feature === 'sync' ? status : report
+  output.value = message
+  notices.show(log, feature, message, true)
+  const result = await wait
+  if (output.value === message) output.value = ''
+  if (result === 'cancelled' || !current()) {
+    log('enhanced_cancelled')
+    if (valid(session.value)) notices.show(log, feature, '状态已变化，已取消' + (feature === 'sync' ? '同步' : '检查'))
+    return false
+  }
+  if (result === 'timeout') {
+    log(`enhanced_${feature}_wait_timeout`)
+    output.value = '等待后台检查超时，请重试'
+    notices.show(log, feature, output.value)
+    return false
+  }
+  log(`enhanced_${feature}_resumed`)
+  return true
+}
 async function sync() {
   const id = session.value
-  if (!valid(id) || reading.value || props.resetting) return
+  if (!valid(id) || reading.value || checking.value || preview.value || exporting.value || props.resetting || qq.comparing || qq.sending) return
   reading.value = true
   syncLog = journalTrace()
   syncLog('enhanced_sync')
@@ -395,9 +425,11 @@ async function sync() {
     status.value = failure('journal_mismatch', syncLog)
     return notices.show(syncLog, 'sync', status.value)
   }
-  status.value = '正在读取个人信息和手账…'
-  notices.show(syncLog, 'sync', status.value, true)
   try {
+    const current = () => valid(id) && !props.resetting && playerReady.value && playerUid.value === expectedPlayer
+    if (!await readyToRead('sync', syncLog, current)) return
+    status.value = '正在读取个人信息和手账…'
+    notices.show(syncLog, 'sync', status.value, true)
     const game = await invoke<GameJournal>('enhanced_read', { session:id, sync:true, tracking:false, market:false, expectedPlayer })
     if (!valid(id)) throw 'disabled'
     if (game.profile.uid !== expectedPlayer || playerUid.value !== expectedPlayer || !playerReady.value) throw 'account_changed'
@@ -454,17 +486,33 @@ async function save() {
   finally { saving.value = false; preview.value = undefined; dialog.value?.close() }
 }
 
-async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
-  const manual = reason === 'manual'
+async function checkNow() {
+  const id = session.value, player = playerUid.value
+  const current = () => valid(id) && !props.resetting && !!labels.value.length && playerUid.value === player
+  if (!current() || checking.value || reading.value || preview.value) return
+  checking.value = true
+  // 已在检查行情时直接显示该轮结果，不重启采集或重复发送。
+  if (polling.value?.id === id) {
+    polling.value.joined = true
+    polling.value.log('enhanced_read_manual')
+    notices.show(polling.value.log, 'market', '正在检查行情', true)
+    return
+  }
+  try {
+    const log = journalTrace()
+    if (await readyToRead('market', log, current)) await watch.manual(() => poll('manual', log))
+  } finally { checking.value = false }
+}
+async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', log = journalTrace()) {
   const id = session.value
   if (!valid(id) || polling.value || reading.value || preview.value || props.resetting) return false
   let captured = false, verified = false
   let historyIssue = ''
-  polling.value = true
-  const log = journalTrace()
+  const task = { id, log, joined:false }
+  polling.value = task
   log('enhanced_poll')
   log(`enhanced_read_${reason}`)
-  if (manual) notices.show(log, 'market', '正在检查行情', true)
+  if (checking.value) notices.show(log, 'market', '正在检查行情', true)
   const current = () => valid(id) && !identityOnly()
   try {
     // 定时、手动和重试的整轮读取没有经过轻量探测。仅在确认仍是同一地图后允许短时保留旧帧。
@@ -517,7 +565,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
     const confirmed: Request[] = []
     const failures: string[] = []
     if (todo.length) {
-      if (!reading.value && !preview.value) notices.startUpload(log, world, manual)
+      if (!reading.value && !preview.value) notices.startUpload(log, world, checking.value)
       const results = await relayMarket(cache, todo, () => {
         log('enhanced_world_relay')
         return invoke<WorldReceipt[]>('enhanced_publish',{session:id, body})
@@ -545,7 +593,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
       prefs.value.crops && !world.prices && '菜价未读到',
       prefs.value.consignments && !world.slots && '寄售架未读到',
     ].filter((x): x is string => !!x)
-    notices.finish(log, { world, manual, confirmed, failures, missing, historyIssue })
+    notices.finish(log, { world, manual:checking.value, confirmed, failures, missing, historyIssue })
     report.value = [...info, sent ? (failures.length ? '部分已确认' : '上传已确认') : failures.length ? '' : '无新增上传', ...failures, historyIssue].filter(Boolean).join(' · ')
     log(failures.length ? 'enhanced_failed' : sent ? 'enhanced_done' : 'enhanced_unchanged')
   } catch (e) {
@@ -556,6 +604,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
     if (!captured && !playerUid.value && valid(id) && !['missing','access','busy','multiple','account_changed'].includes(String(e))) {
       // 行情尚未就绪时先确认玩家，避免整份手账随行情退避。
       try {
+        log('enhanced_identity_fallback')
         const identity = await invoke<Pick<World,'playerUid'>>('enhanced_read',
           {session:id,sync:false,tracking:false,market:false,identityOnly:true})
         await acceptPlayer(id, identity.playerUid)
@@ -567,9 +616,12 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
       if (!current()) { log('enhanced_cancelled'); return false }
       report.value = message
       if (!retained) host.value = ''
-      if (!trackingFailure || (manual && retained)) notices.failed(log, message, manual)
+      if (!trackingFailure || (checking.value && retained)) notices.failed(log, message, checking.value)
     }
-  } finally { polling.value = false }
+  } finally {
+    polling.value = undefined
+    if (task.joined) checking.value = false
+  }
   return captured
 }
 onUnmounted(() => {
@@ -594,7 +646,7 @@ onUnmounted(() => {
         <p v-if="qq.binding.offline" role="status">离线验证有效至 {{ new Date(qq.binding.until).toLocaleString('zh-CN', {hour12:false}) }}</p>
         <button class="toggle" role="switch" :aria-checked="!!session" :disabled="switching || !isTauri() || saving || exporting || qq.sending" @click="toggle">增强辅助总开关<span /></button>
         <div class="sync-buttons">
-          <button class="primary" :disabled="!session || !playerReady || reading || exporting || polling || switching || resetting || qq.comparing || track.scanning" @click="sync">{{ reading ? '正在读取…' : '从游戏中同步到工具箱' }}</button>
+          <button class="primary" :disabled="!session || !playerReady || reading || exporting || checking || switching || resetting || qq.comparing || qq.sending" @click="sync">{{ reading ? '同步中…' : '从游戏中同步到工具箱' }}</button>
           <button class="soft" :disabled="!session || !canSend || reading || exporting || switching || resetting || qq.comparing || qq.sending" @click="qq.compare">{{ qq.comparing ? '正在对比…' : '同步到 Bot' }}</button>
           <button class="soft" :disabled="!session || !playerReady || reading || exporting || switching || resetting || qq.comparing || qq.sending"
             title="在默认浏览器预览并导入图鉴进度，不上传云端备份" @click="syncWebsite">{{ exporting ? '正在准备…' : '同步到网站' }}</button>
@@ -608,7 +660,7 @@ onUnmounted(() => {
           :aria-checked="!!session && prefs[key]" @click="preference(key)">自动上传{{ label }}<span /></button>
         <p v-if="warning" role="alert">{{ warning }}</p>
         <div class="binding">
-          <button v-if="session && labels.length" class="soft" :disabled="polling || reading || track.scanning || switching" @click="watch.manual(() => poll('manual'))">{{ polling ? '核对中…' : '立即检查行情' }}</button>
+          <button v-if="session && labels.length" class="soft" :disabled="checking || reading || resetting || switching" @click="checkNow">{{ checking ? '核对中…' : '立即检查行情' }}</button>
           <UploadHistory :key="historyUid" :uid="historyUid" :revision="historyRevision" :show="notices.show" />
         </div>
         <template v-if="session && labels.length">

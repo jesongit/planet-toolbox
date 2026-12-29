@@ -1,6 +1,66 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { marketSchedule } from '../src/enhanced-schedule.ts'
+import { compile, effectScope, reactive } from 'vue'
+import { marketSchedule, useCheckWait } from '../src/enhanced-schedule.ts'
+
+test('后台同步检测、轮询和追踪不改变手动按钮的文字或可用状态，用户操作仍互斥', () => {
+  const ui = readFileSync('src/components/Enhanced.vue', 'utf8')
+  const buttons = ui.match(/<button\s[^>]*@click="(?:sync|checkNow)"[^>]*>[^<]*<\/button>/g).map(text => compile(text))
+  const state = { session:1, labels:['菜价'], playerReady:true, track:{scanning:false}, qq:{comparing:false,sending:false},
+    reading:false, checking:false, resetting:false, switching:false, exporting:false, sync(){}, checkNow(){} }
+  for (const [polling, scanning] of [[false,false], [true,false], [true,true], [false,true], [false,false]]) {
+    state.polling = polling
+    state.track.scanning = scanning
+    const views = buttons.map(render => render(state, []))
+    assert.deepEqual(views.map(v => v.children), ['从游戏中同步到工具箱','立即检查行情'])
+    assert.ok(views.every(v => !v.props.disabled))
+  }
+  for (const key of ['reading','checking','switching','resetting'])
+    assert.ok(buttons.every(render => render({...state,[key]:true}, []).props.disabled))
+  for (const change of [{session:0},{playerReady:false},{exporting:true},{qq:{comparing:true}}])
+    assert.ok(buttons[0]({...state,...change}, []).props.disabled)
+})
+
+test('手动操作只等当前检查结束，换号再切回、重置、停用或超时不续跑并清理计时', async t => {
+  const timers = new Set()
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    assert.equal(delay, 10_000)
+    timers.add(fn)
+    return fn
+  })
+  t.mock.method(globalThis, 'clearTimeout', fn => timers.delete(fn))
+  const state = reactive({polling:false, scanning:false, probes:0, current:true})
+  const scope = effectScope()
+  const wait = scope.run(() => useCheckWait(() => state.polling || state.scanning || state.probes > 0))
+  const request = () => wait(() => state.current)
+  assert.equal(request(), undefined)
+  state.polling = state.scanning = true
+  const ready = request()
+  state.scanning = false
+  state.probes++
+  state.polling = false
+  assert.equal(timers.size, 1)
+  state.probes--
+  assert.equal(await ready, 'ready')
+  assert.equal(timers.size, 0)
+  state.scanning = true
+  const stale = request()
+  state.current = false
+  state.current = true
+  state.scanning = false
+  assert.equal(await stale, 'cancelled')
+  assert.equal(timers.size, 0)
+  state.polling = true
+  const stalled = request()
+  for (const fire of timers) fire()
+  assert.equal(await stalled, 'timeout')
+  assert.equal(timers.size, 0)
+  const closing = request()
+  scope.stop()
+  assert.equal(await closing, 'cancelled')
+  assert.equal(timers.size, 0)
+})
 
 function setup(t,retryDelay) {
   let now = 1000, scheduled, serial = 0
