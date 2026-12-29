@@ -1,6 +1,6 @@
 //! 只捕获调用方已验证的 HWND。client 和 area 均为屏幕物理像素坐标。
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use windows::{
     core::{factory, Interface},
@@ -72,25 +72,82 @@ fn matches_size(r: RECT, size: SizeInt32) -> bool {
         && r.bottom.checked_sub(r.top) == Some(size.Height)
 }
 
-unsafe fn bounds(hwnd: HWND, client: RECT, size: SizeInt32) -> Result<RECT, &'static str> {
+fn same_rect(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    item: RECT,
+    // 部分 Win10 窗口的捕获项含不可见边框，帧内容只覆盖 DWM 可见边界。
+    visible: Option<RECT>,
+}
+impl Bounds {
+    fn from_window(window: RECT, dwm: Option<RECT>, client: RECT, size: SizeInt32) -> Option<Self> {
+        if !matches_size(window, size) || !contains(window, client) {
+            return None;
+        }
+        Some(Self {
+            item: window,
+            visible: dwm
+                .filter(|&r| contains(window, r) && contains(r, client) && !matches_size(r, size)),
+        })
+    }
+
+    fn unchanged(self, other: Self) -> bool {
+        same_rect(self.item, other.item)
+            && match (self.visible, other.visible) {
+                (Some(a), Some(b)) => same_rect(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn content_origin(
+        self,
+        size: SizeInt32,
+        locked: &OnceLock<SizeInt32>,
+    ) -> Result<RECT, &'static str> {
+        let origin = if matches_size(self.item, size) {
+            self.item
+        } else {
+            self.visible
+                .filter(|&r| matches_size(r, size))
+                .ok_or("content_size_mismatch")?
+        };
+        // 共享同一帧池的读取方必须始终使用相同的坐标系。
+        if *locked.get_or_init(|| size) != size {
+            return Err("content_changed");
+        }
+        Ok(origin)
+    }
+}
+
+unsafe fn bounds(hwnd: HWND, client: RECT, size: SizeInt32) -> Result<Bounds, &'static str> {
     let mut r = RECT::default();
-    // WGC 通常排除不可见的调整大小边框。只接受尺寸精确一致的来源。
-    if DwmGetWindowAttribute(
+    let dwm = (DwmGetWindowAttribute(
         hwnd,
         DWMWA_EXTENDED_FRAME_BOUNDS as u32,
         (&mut r as *mut RECT).cast(),
         size_of::<RECT>() as u32,
-    ) >= 0
-        && matches_size(r, size)
-        && contains(r, client)
-    {
-        return Ok(r);
+    ) >= 0)
+        .then_some(r);
+    if let Some(item) = dwm.filter(|&r| matches_size(r, size) && contains(r, client)) {
+        return Ok(Bounds {
+            item,
+            visible: None,
+        });
     }
-    if GetWindowRect(hwnd, &mut r) != 0 && matches_size(r, size) && contains(r, client) {
-        return Ok(r);
+    if GetWindowRect(hwnd, &mut r) != 0 {
+        if let Some(bounds) = Bounds::from_window(r, dwm, client, size) {
+            return Ok(bounds);
+        }
     }
     if matches_size(client, size) && contains(client, client) {
-        return Ok(client);
+        return Ok(Bounds {
+            item: client,
+            visible: None,
+        });
     }
     Err("WGC 窗口边界不匹配")
 }
@@ -218,8 +275,9 @@ struct Identity {
 struct Stream {
     identity: Identity,
     frequency: i64,
-    origin: RECT,
+    bounds: Bounds,
     size: SizeInt32,
+    content: OnceLock<SizeInt32>,
     token: i64,
     inbox: Arc<Inbox>,
     _session: Close<GraphicsCaptureSession>,
@@ -227,6 +285,17 @@ struct Stream {
     _item: GraphicsCaptureItem,
     context: Mutex<ID3D11DeviceContext>,
     device: ID3D11Device,
+}
+impl Stream {
+    unsafe fn verify_bounds(&self, hwnd: HWND, client: RECT) -> Result<(), &'static str> {
+        let current = bounds(hwnd, client, self.size)?;
+        if !self.bounds.unchanged(current)
+            || (self.bounds.visible.is_some() && !same_rect(super::client_on_screen(hwnd)?, client))
+        {
+            return Err("WGC 窗口位置已变化");
+        }
+        Ok(())
+    }
 }
 impl Drop for Stream {
     fn drop(&mut self) {
@@ -302,8 +371,6 @@ impl Drop for Mapping<'_> {
 pub(super) struct Engine {
     hwnd: HWND,
     client: RECT,
-    origin: RECT,
-    size: SizeInt32,
     last_ticks: i64,
     request: Option<Instant>,
     completion: Option<Completion>,
@@ -398,8 +465,6 @@ impl Engine {
         Self {
             hwnd,
             client,
-            origin: stream.origin,
-            size: stream.size,
             last_ticks: 0,
             request: None,
             received: None,
@@ -411,6 +476,13 @@ impl Engine {
         }
     }
     pub(super) unsafe fn new(hwnd: HWND, client: RECT) -> Result<Self, &'static str> {
+        Self::open(hwnd, client, |size| size)
+    }
+    unsafe fn open(
+        hwnd: HWND,
+        client: RECT,
+        pool_size: impl FnOnce(SizeInt32) -> SizeInt32,
+    ) -> Result<Self, &'static str> {
         let apartment = match RoInitialize(RO_INIT_MULTITHREADED) {
             Ok(()) => Apartment(true),
             Err(e) if e.code() == RPC_E_CHANGED_MODE => Apartment(false),
@@ -436,10 +508,7 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner())
                     .failed
         }) {
-            let current = bounds(hwnd, client, stream.size)?;
-            if current.left != stream.origin.left || current.top != stream.origin.top {
-                return Err("WGC 窗口位置已变化");
-            }
+            stream.verify_bounds(hwnd, client)?;
             return Ok(Self::attach(hwnd, client, stream, apartment));
         }
         let mut frequency = 0;
@@ -449,8 +518,8 @@ impl Engine {
         let item: GraphicsCaptureItem = interop
             .CreateForWindow(windows::Win32::Foundation::HWND(hwnd))
             .map_err(|_| "WGC 创建窗口捕获项失败")?;
-        let size = item.Size().map_err(|_| "WGC 获取窗口尺寸失败")?;
-        let origin = bounds(hwnd, client, size)?;
+        let size = pool_size(item.Size().map_err(|_| "WGC 获取窗口尺寸失败")?);
+        let bounds = bounds(hwnd, client, size)?;
         let (mut device, mut context) = (None, None);
         D3D11CreateDevice(
             None,
@@ -519,8 +588,9 @@ impl Engine {
         let stream = Arc::new(Stream {
             identity,
             frequency,
-            origin,
+            bounds,
             size,
+            content: OnceLock::new(),
             inbox,
             token,
             _session: session,
@@ -545,7 +615,6 @@ impl Engine {
         bytes: &mut Vec<u8>,
         direct: &mut Option<&mut dyn FnMut(&[u8])>,
     ) -> Result<Option<Instant>, &'static str> {
-        let region = crop(self.origin, self.client, area)?;
         if self.request.replace(not_before) != Some(not_before) {
             if let Some(stage) = &mut self.staging {
                 stage.pending = None;
@@ -595,10 +664,24 @@ impl Engine {
             if let Some(t) = &mut self.trace {
                 t.fresh_at_us = Some(not_before.elapsed().as_micros() as u64);
             }
-            if frame.0.ContentSize().map_err(|_| "WGC 读取帧尺寸失败")? != self.size {
-                return Err("WGC 帧尺寸已变化");
+            let content = frame.0.ContentSize().map_err(|_| "WGC 读取帧尺寸失败")?;
+            let origin = self
+                .stream
+                .bounds
+                .content_origin(content, &self.stream.content)
+                .map_err(|reason| {
+                    if let Some(t) = &mut self.trace {
+                        t.geometry = Some(reason);
+                    }
+                    "WGC 帧尺寸已变化"
+                })?;
+            if content != self.stream.size {
+                if let Some(t) = &mut self.trace {
+                    t.geometry = Some("dwm_content");
+                }
             }
-            self.copy(&frame.0, region, area, at)?;
+            let region = crop(origin, self.client, area)?;
+            self.copy(&frame.0, content, region, area, at)?;
             if let Some(t) = &mut self.trace {
                 t.submitted_at_us = Some(not_before.elapsed().as_micros() as u64);
             }
@@ -609,10 +692,14 @@ impl Engine {
         let Some((_, at)) = stage.pending.take() else {
             return Ok(None);
         };
-        let current = bounds(self.hwnd, self.client, self.size)?;
-        if current.left != self.origin.left || current.top != self.origin.top {
-            return Err("WGC 窗口位置已变化");
-        }
+        // 每次回读（含 GPU 忙后的重试）都重新核对，窗口变化时不交付旧裁剪结果。
+        self.stream
+            .verify_bounds(self.hwnd, self.client)
+            .inspect_err(|_| {
+                if let Some(t) = &mut self.trace {
+                    t.geometry = Some("bounds_changed");
+                }
+            })?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         match self
             .stream
@@ -650,6 +737,7 @@ impl Engine {
     unsafe fn copy(
         &mut self,
         frame: &Direct3D11CaptureFrame,
+        content: SizeInt32,
         region: D3D11_BOX,
         area: RECT,
         at: Instant,
@@ -662,9 +750,14 @@ impl Engine {
         texture.GetDesc(&mut source);
         if source.Format != DXGI_FORMAT_B8G8R8A8_UNORM
             || source.SampleDesc.Count != 1
-            || source.Width < region.right
-            || source.Height < region.bottom
+            || source.Width < content.Width as u32
+            || source.Height < content.Height as u32
+            || region.right > content.Width as u32
+            || region.bottom > content.Height as u32
         {
+            if let Some(t) = &mut self.trace {
+                t.geometry = Some("invalid_texture");
+            }
             return Err("WGC 源纹理格式或尺寸异常");
         }
         let size = (region.right - region.left, region.bottom - region.top);
@@ -801,6 +894,100 @@ mod tests {
         }
     }
 
+    fn size(width: i32, height: i32) -> SizeInt32 {
+        SizeInt32 {
+            Width: width,
+            Height: height,
+        }
+    }
+
+    #[test]
+    fn win10_window_pool_crops_full_client_and_subregions_from_visible_pixels() {
+        // 两组尺寸取自 Win10 19045 的游戏与对照窗口，位置用负坐标覆盖副屏。
+        for (width, height, inset, title) in [(1280, 720, 8, 38), (550, 192, 9, 39)] {
+            let client = rect(-1500, -30, -1500 + width, -30 + height);
+            let visible = rect(
+                client.left - 1,
+                client.top - title,
+                client.right + 1,
+                client.bottom + 1,
+            );
+            let window = rect(
+                visible.left - inset,
+                visible.top,
+                visible.right + inset,
+                visible.bottom + inset,
+            );
+            let pool = size(width + 2 + inset * 2, height + title + 1 + inset);
+            let content = size(width + 2, height + title + 1);
+            let b = Bounds::from_window(window, Some(visible), client, pool).unwrap();
+            let locked = OnceLock::new();
+            let origin = b.content_origin(content, &locked).unwrap();
+            let full = crop(origin, client, client).unwrap();
+            assert_eq!(
+                (full.left, full.top, full.right, full.bottom),
+                (1, title as u32, 1 + width as u32, (title + height) as u32)
+            );
+            let roi = rect(
+                client.right - 40,
+                client.bottom - 20,
+                client.right,
+                client.bottom,
+            );
+            let patch = crop(b.content_origin(content, &locked).unwrap(), client, roi).unwrap();
+            assert_eq!(
+                (patch.left, patch.top, patch.right, patch.bottom),
+                (full.right - 40, full.bottom - 20, full.right, full.bottom)
+            );
+            assert!(matches!(
+                b.content_origin(pool, &locked),
+                Err("content_changed")
+            ));
+            // 原本即返回整窗帧的会话保留整窗原点，不能中途切换坐标系。
+            let normal = OnceLock::new();
+            assert!(same_rect(b.content_origin(pool, &normal).unwrap(), window));
+            assert!(b.content_origin(content, &normal).is_err());
+        }
+    }
+
+    #[test]
+    fn smaller_frame_needs_exact_stable_dwm_bounds_around_entire_client() {
+        let window = rect(0, 0, 1298, 767);
+        let visible = rect(8, 0, 1290, 759);
+        let client = rect(9, 38, 1289, 758);
+        let pool = size(1298, 767);
+        let content = size(1282, 759);
+        let b = Bounds::from_window(window, Some(visible), client, pool).unwrap();
+        let locked = OnceLock::new();
+        for invalid in [
+            size(1281, 759),
+            size(1282, 760),
+            size(1280, 720),
+            size(1299, 767),
+            size(0, 0),
+        ] {
+            assert!(matches!(
+                b.content_origin(invalid, &locked),
+                Err("content_size_mismatch")
+            ));
+        }
+        assert!(locked.get().is_none());
+        for dwm in [
+            None,
+            Some(rect(8, -1, 1290, 758)),
+            Some(rect(10, 0, 1292, 759)),
+        ] {
+            let invalid = Bounds::from_window(window, dwm, client, pool).unwrap();
+            assert!(invalid.content_origin(content, &locked).is_err());
+            assert!(!b.unchanged(invalid));
+        }
+        assert!(Bounds::from_window(window, Some(visible), client, content).is_none());
+        let moved = Bounds::from_window(window, Some(rect(9, 0, 1291, 759)), client, pool).unwrap();
+        assert!(!b.unchanged(moved));
+        assert!(b.unchanged(b));
+        assert!(crop(visible, client, rect(8, 38, 1289, 758)).is_err());
+    }
+
     #[test]
     fn crop_excludes_title_and_borders_on_negative_monitor() {
         let outer = rect(-1510, -140, -490, 670);
@@ -903,67 +1090,86 @@ mod tests {
             assert_ne!(ClientToScreen(hwnd, &mut pt), 0);
             let mut client = local;
             OffsetRect(&mut client, pt.x, pt.y);
-            let mut engine = Engine::new(hwnd, client).unwrap();
-            eprintln!(
-                "WGC IsBorderRequired after start: {:?}",
-                engine.stream._session.0.IsBorderRequired()
-            );
-            let peer = Engine::new(hwnd, client).unwrap();
-            assert!(Arc::ptr_eq(&engine.stream, &peer.stream));
-            drop(peer);
-            let mut bytes = Vec::new();
-            for (area, color, expected) in [
-                (client, 0x0000ff, [0, 0, 255]),
-                (
-                    rect(pt.x + 17, pt.y + 19, pt.x + 118, pt.y + 70),
-                    0xff0000,
-                    [255, 0, 0],
-                ),
-            ] {
-                let start = Instant::now();
-                loop {
-                    assert!(
-                        start.elapsed() < Duration::from_millis(120),
-                        "WGC 等待超时 ticks={} pending={} elapsed={:?}",
-                        engine.last_ticks,
-                        engine.staging.is_some(),
-                        start.elapsed()
-                    );
-                    let dc = GetDC(hwnd);
-                    assert!(!dc.is_null());
-                    let brush = CreateSolidBrush(color);
-                    let mut target = area;
-                    OffsetRect(&mut target, -pt.x, -pt.y);
-                    FillRect(dc, &local, GetStockObject(BLACK_BRUSH));
-                    FillRect(dc, &target, brush);
-                    DeleteObject(brush);
-                    ReleaseDC(hwnd, dc);
-                    GdiFlush();
-                    let storage = bytes.as_ptr();
-                    if let Some(at) = engine.frame(area, start, &mut bytes, &mut None).unwrap() {
-                        if color == 0xff0000 {
-                            assert_eq!(bytes.as_ptr(), storage, "局部回读应复用全帧缓冲");
-                        }
-                        assert!(at >= start && at <= Instant::now());
-                        assert_eq!(
-                            bytes.len(),
-                            ((area.right - area.left) * (area.bottom - area.top) * 4) as usize
+            let mut window = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut window), 0);
+            let outer = size(window.right - window.left, window.bottom - window.top);
+            // 再按整窗分配帧池，复现 Win10 大纹理承载较小内容的路径，画面仍由 WGC 采集。
+            for outer_pool in [false, true] {
+                let mut engine = if outer_pool {
+                    Engine::open(hwnd, client, |_| outer).unwrap()
+                } else {
+                    Engine::new(hwnd, client).unwrap()
+                };
+                engine.trace = Some(Default::default());
+                eprintln!(
+                    "WGC IsBorderRequired after start: {:?}",
+                    engine.stream._session.0.IsBorderRequired()
+                );
+                let peer = Engine::new(hwnd, client).unwrap();
+                assert!(Arc::ptr_eq(&engine.stream, &peer.stream));
+                drop(peer);
+                let mut bytes = Vec::new();
+                for (area, color, expected) in [
+                    (client, 0x0000ff, [0, 0, 255]),
+                    (
+                        rect(pt.x + 17, pt.y + 19, pt.x + 118, pt.y + 70),
+                        0xff0000,
+                        [255, 0, 0],
+                    ),
+                ] {
+                    let start = Instant::now();
+                    loop {
+                        assert!(
+                            start.elapsed() < Duration::from_millis(120),
+                            "WGC 等待超时 ticks={} pending={} elapsed={:?}",
+                            engine.last_ticks,
+                            engine.staging.is_some(),
+                            start.elapsed()
                         );
-                        // Win11 圆角会遮住客户区角上的少量像素。局部裁剪逐像素验证全部边界。
-                        let width = (area.right - area.left) as usize;
-                        let height = (area.bottom - area.top) as usize;
-                        if bytes.chunks_exact(4).enumerate().all(|(i, p)| {
-                            let (x, y) = (i % width, i / width);
-                            let corner = color == 0x0000ff
-                                && (x < 12 || x + 12 >= width)
-                                && (y < 12 || y + 12 >= height);
-                            corner || p[..3] == expected
-                        }) {
-                            eprintln!("WGC {width}×{height} {:?}", start.elapsed());
-                            break;
+                        let dc = GetDC(hwnd);
+                        assert!(!dc.is_null());
+                        let brush = CreateSolidBrush(color);
+                        let mut target = area;
+                        OffsetRect(&mut target, -pt.x, -pt.y);
+                        FillRect(dc, &local, GetStockObject(BLACK_BRUSH));
+                        FillRect(dc, &target, brush);
+                        DeleteObject(brush);
+                        ReleaseDC(hwnd, dc);
+                        GdiFlush();
+                        let storage = bytes.as_ptr();
+                        if let Some(at) = engine.frame(area, start, &mut bytes, &mut None).unwrap()
+                        {
+                            if color == 0xff0000 {
+                                assert_eq!(bytes.as_ptr(), storage, "局部回读应复用全帧缓冲");
+                            }
+                            assert!(at >= start && at <= Instant::now());
+                            assert_eq!(
+                                bytes.len(),
+                                ((area.right - area.left) * (area.bottom - area.top) * 4) as usize
+                            );
+                            // Win11 圆角会遮住客户区角上的少量像素。局部裁剪逐像素验证全部边界。
+                            let width = (area.right - area.left) as usize;
+                            let height = (area.bottom - area.top) as usize;
+                            if bytes.chunks_exact(4).enumerate().all(|(i, p)| {
+                                let (x, y) = (i % width, i / width);
+                                let corner = color == 0x0000ff
+                                    && (x < 12 || x + 12 >= width)
+                                    && (y < 12 || y + 12 >= height);
+                                corner || p[..3] == expected
+                            }) {
+                                let stream = &engine.stream;
+                                let content = *stream.content.get().unwrap();
+                                let geometry = engine.trace.as_ref().unwrap().geometry;
+                                assert_eq!(
+                                    geometry,
+                                    (content != stream.size).then_some("dwm_content")
+                                );
+                                eprintln!("WGC pool={:?} content={content:?} geometry={geometry:?} {width}×{height} {:?}", stream.size, start.elapsed());
+                                break;
+                            }
                         }
+                        std::thread::sleep(Duration::from_millis(1));
                     }
-                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
         }

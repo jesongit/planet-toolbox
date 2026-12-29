@@ -426,10 +426,8 @@ impl WindowReader {
                         if is_blank {
                             break Reason::Black;
                         }
-                        if self.retrying_sample {
-                            if let Some(t) = engine.trace.take() {
-                                t.finish(wgc_label, None, true, start.elapsed());
-                            }
+                        if let Some(t) = engine.trace.take() {
+                            t.finish(wgc_label, None, self.retrying_sample, start.elapsed());
                         }
                         self.delivered = true;
                         self.retrying_sample = false;

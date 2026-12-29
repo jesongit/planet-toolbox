@@ -56,6 +56,7 @@ labels!(Reason,Conflict=>"conflict",Stale=>"stale",Focus=>"focus",Blocked=>"bloc
 struct Counts {
     hit: AtomicU64,
     sent: AtomicU64,
+    dwm_samples: AtomicU64,
     blocked: [AtomicU64; Reason::LABELS.len()],
     // Pack count and sum together so a sample cannot straddle two windows.
     elapsed: AtomicU64,
@@ -65,6 +66,7 @@ impl Default for Counts {
         Self {
             hit: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            dwm_samples: AtomicU64::new(0),
             blocked: std::array::from_fn(|_| AtomicU64::new(0)),
             elapsed: AtomicU64::new(0),
         }
@@ -771,6 +773,8 @@ impl<'a> ReelRun<'a> {
 // No image data or window identifiers. Only keep failed or retried requests.
 #[derive(Default, Serialize, Clone, Copy)]
 pub(crate) struct WgcTrace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<&'static str>,
     pub event_waits: u32,
     pub event_signals: u32,
     pub gpu_waits: u32,
@@ -941,8 +945,18 @@ impl Metrics {
         elapsed: Duration,
         trace: WgcTrace,
     ) {
-        if !self.active.load(Acquire) || (result.is_none() && !retry) {
+        if !self.active.load(Acquire) {
             return;
+        }
+        if result.is_none() {
+            if trace.geometry == Some("dwm_content") {
+                self.counts[feature as usize]
+                    .dwm_samples
+                    .fetch_add(1, Relaxed);
+            }
+            if !retry {
+                return;
+            }
         }
         if let Ok(mut events) = self.wgc_events.try_lock() {
             if events.len() < 32 && self.active.load(Acquire) {
@@ -968,6 +982,7 @@ impl Metrics {
         for (&name, c) in Feature::LABELS.iter().zip(&self.counts) {
             let hit = c.hit.swap(0, Relaxed);
             let sent = c.sent.swap(0, Relaxed);
+            let dwm_samples = c.dwm_samples.swap(0, Relaxed);
             let t = c.elapsed.swap(0, Relaxed);
             let mut reasons = json!({});
             for (&kind, v) in Reason::LABELS.iter().zip(&c.blocked) {
@@ -978,11 +993,15 @@ impl Metrics {
             }
             if hit > 0
                 || sent > 0
+                || dwm_samples > 0
                 || t > 0
                 || reasons.as_object().is_some_and(|map| !map.is_empty())
             {
                 let n = t / ONE;
                 out[name] = json!({"hit":hit,"sent":sent,"blocked":reasons,"samples":n,"mean_us":(t%ONE).checked_div(n)});
+                if dwm_samples > 0 {
+                    out[name]["dwm_samples"] = json!(dwm_samples);
+                }
             }
         }
         let events = std::mem::take(&mut *self.wgc_events.lock().unwrap());

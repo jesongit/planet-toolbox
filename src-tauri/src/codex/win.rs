@@ -204,6 +204,20 @@ pub(crate) unsafe fn visible_unlock_client(
     checked_client(game, pid, Some(crop))
 }
 
+unsafe fn client_on_screen(game: HWND) -> Result<RECT, &'static str> {
+    let mut rect = RECT::default();
+    let mut pt = POINT::default();
+    if GetClientRect(game, &mut rect) == 0
+        || ClientToScreen(game, &mut pt) == 0
+        || rect.right <= 0
+        || rect.bottom <= 0
+    {
+        return Err(FAILED);
+    }
+    OffsetRect(&mut rect, pt.x, pt.y);
+    Ok(rect)
+}
+
 pub(crate) unsafe fn checked_client(
     game: HWND,
     pid: u32,
@@ -220,16 +234,7 @@ pub(crate) unsafe fn checked_client(
     {
         return Err(FOREGROUND);
     }
-    let mut rect = RECT::default();
-    let mut pt = POINT::default();
-    if GetClientRect(game, &mut rect) == 0
-        || ClientToScreen(game, &mut pt) == 0
-        || rect.right <= 0
-        || rect.bottom <= 0
-    {
-        return Err(FAILED);
-    }
-    OffsetRect(&mut rect, pt.x, pt.y);
+    let rect = client_on_screen(game)?;
     let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,

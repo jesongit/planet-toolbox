@@ -1402,8 +1402,58 @@ fn wgc_traces_are_opt_in_bounded_and_isolated() {
     let events = &out["wgc_cooking"]["events"];
     assert_eq!(events[0]["result"], "timeout");
     assert_eq!(events[0]["trace"]["gpu_busy"], 3);
+    assert!(events[0]["trace"].get("geometry").is_none());
     assert_eq!(events[1]["result"], "recovered");
     assert_eq!(out["wgc_unlock"]["events"].as_array().unwrap().len(), 30);
+    assert_eq!(m.drain(), json!({}));
+}
+
+#[test]
+fn wgc_dwm_samples_count_only_accepted_frames_per_feature() {
+    let m = Metrics::default();
+    let record = |feature, geometry, result, retry| {
+        m.record_wgc(
+            feature,
+            result,
+            retry,
+            Duration::from_millis(10),
+            WgcTrace {
+                geometry: Some(geometry),
+                ..Default::default()
+            },
+        )
+    };
+    record(Feature::WgcManual, "dwm_content", None, false);
+    assert_eq!(m.drain(), json!({}));
+    m.active.store(true, Release);
+    for _ in 0..40 {
+        record(Feature::WgcManual, "dwm_content", None, false);
+    }
+    record(Feature::WgcUnlock, "dwm_content", None, true);
+    record(
+        Feature::WgcManual,
+        "dwm_content",
+        Some(Reason::Black),
+        false,
+    );
+    record(
+        Feature::Wgc,
+        "content_size_mismatch",
+        Some(Reason::Readback),
+        false,
+    );
+    let out = m.drain();
+    assert_eq!(out["wgc_manual"]["dwm_samples"], 40);
+    let events = out["wgc_manual"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["result"], "black");
+    assert_eq!(out["wgc_unlock"]["dwm_samples"], 1);
+    assert_eq!(out["wgc_unlock"]["events"][0]["result"], "recovered");
+    assert!(out["wgc"].get("dwm_samples").is_none());
+    assert_eq!(
+        out["wgc"]["events"][0]["trace"]["geometry"],
+        "content_size_mismatch"
+    );
     assert_eq!(m.drain(), json!({}));
 }
 
