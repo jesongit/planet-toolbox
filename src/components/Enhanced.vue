@@ -87,6 +87,11 @@ const access = proxyRefs(useTrackingAccess({
   // 启动时两项验证可先后完成。手动开启后才首次获权则仍须用户主动开启追踪。
   granted: () => { if (!restored && (session.value || switching.value)) track.turnOff(false) },
 }))
+function bindingRejected(uid:string, reason:string) {
+  if (reason === 'tracking_refresh') access.rejected(reason)
+  else if (uid === qq.binding?.uid) qq.invalid(reason)
+}
+defineExpose({ bindingRejected })
 const panel = proxyRefs(useLocalPanel({
   account: () => qq.binding?.uid ?? '',
   authorized: () => access.allowed, currentAccess: access.current, rejected: access.rejected, invalid: qq.invalid,

@@ -66,6 +66,7 @@ pub(crate) enum Notice {
     General,
     Enhanced,
     Sync,
+    Needs,
     Qq,
     Tracking,
     Panel,
@@ -86,6 +87,7 @@ impl Notice {
             Self::General => "星笺",
             Self::Enhanced => "增强辅助",
             Self::Sync => "数据同步",
+            Self::Needs => "图鉴登记",
             Self::Qq => "QQ 群",
             Self::Tracking => "生物追踪",
             Self::Panel => "插件窗口",
@@ -103,7 +105,7 @@ impl Notice {
     }
     fn enhanced_priority(self) -> usize {
         match self {
-            Self::Sync => 0,
+            Self::Sync | Self::Needs => 0,
             Self::Market => 2,
             _ => 1,
         }
@@ -114,7 +116,7 @@ impl Notice {
     fn panel(self, body: &str) -> status::Status {
         let (summary, detail) = body.trim().split_once('\n').unwrap_or((body.trim(), ""));
         let source = match self {
-            Self::General | Self::Enhanced | Self::Sync | Self::Qq | Self::Tracking | Self::Panel | Self::Market => None,
+            Self::General | Self::Enhanced | Self::Sync | Self::Needs | Self::Qq | Self::Tracking | Self::Panel | Self::Market => None,
             Self::Recognition | Self::Continuous | Self::Screenshot => Some(0),
             Self::Cooking => Some(1),
             Self::Shop => Some(2),
@@ -516,6 +518,7 @@ fn report_enhanced(feature: &str, message: &str, progress: bool) -> &'static str
     let kind = match feature {
         "enhanced" => Notice::Enhanced,
         "sync" => Notice::Sync,
+        "needs" => Notice::Needs,
         "qq" => Notice::Qq,
         "tracking" => Notice::Tracking,
         "panel" => Notice::Panel,
@@ -1383,6 +1386,9 @@ mod tests {
         assert_eq!(set_tracking(first, true), "accepted");
         assert_eq!(report_enhanced("sync", "已同步", false), "accepted");
         assert_eq!(view().panel.summary, "已同步");
+        assert_eq!(report_enhanced("needs", "登记完成", false), "accepted");
+        assert_eq!(view().panel.name, "图鉴登记");
+        assert_eq!(view().panel.summary, "登记完成");
         STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
         unsafe { refresh() }
         assert_eq!(view().tracking.as_ref(), first);

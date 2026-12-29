@@ -12,6 +12,7 @@ import ShopTools from './ShopTools.vue'
 import Experience from './Experience.vue'
 import Gather from './Gather.vue'
 import Enhanced from './Enhanced.vue'
+import CreatureNeeds from './CreatureNeeds.vue'
 import type { Marks, useJournal } from './useJournal'
 import type { GameRecord } from '../collection-extras'
 import { features, useExperience } from '../experience'
@@ -20,6 +21,7 @@ import { useCookingStatus } from '../cooking-status'
 
 const enhancedAvailable = ref(false)
 const selectJournal = inject(selectJournalKey)!
+const enhanced = ref<InstanceType<typeof Enhanced>>()
 const pages = computed(() => enhancedAvailable.value ? ['常规', '优化', '增强'] : ['常规', '优化'])
 onMounted(async () => {
   if (isTauri()) enhancedAvailable.value = await invoke<boolean>('enhanced_available').catch(() => false)
@@ -114,12 +116,14 @@ function select(n: number) {
         </div>
         <AutoCooking v-if="visible && page === '常规'" :cooking="cooking" />
         <ShopTools />
+        <CreatureNeeds v-if="enhancedAvailable" :account="account" :marks="marks" :resetting="resetting"
+          :warning="accountWarning" @rejected="(uid,reason) => enhanced?.bindingRejected(uid,reason)" />
       </div>
       <div v-show="page === '优化'">
         <Gather v-if="visible && page === '优化'" :experience="experience" />
         <Experience :experience="experience" @notify="emit('notify', $event)" />
       </div>
-      <Enhanced v-if="enhancedAvailable" v-show="page === '增强'" :wait-for-player="waitForPlayer" :marks="marks" :apply-game="applyGame" :resetting="resetting"
+      <Enhanced v-if="enhancedAvailable" ref="enhanced" v-show="page === '增强'" :wait-for-player="waitForPlayer" :marks="marks" :apply-game="applyGame" :resetting="resetting"
         :journal-uid="account?.uid ?? ''" :can-share="canShare" :game-record="gameRecord" :deadline="state.deadline" />
     </div>
   </section>

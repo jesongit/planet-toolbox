@@ -389,6 +389,21 @@ impl Metrics {
             "enhanced_site_requested" => ("journal_site", "complete"),
             "enhanced_site_empty" | "enhanced_site_stale" => ("journal_site", "stop"),
             "enhanced_site_browser" | "enhanced_site_invalid" => ("journal_site", "failed"),
+            "enhanced_need_gold" | "enhanced_need_purple" => ("creature_need", "start"),
+            "enhanced_need_binding" | "enhanced_need_preview" | "enhanced_need_subset"
+            | "enhanced_need_all" | "enhanced_need_post" => ("creature_need", "applied"),
+            "enhanced_need_saved" | "enhanced_need_partial" | "enhanced_need_existing"
+            | "enhanced_need_empty" => ("creature_need", "complete"),
+            "enhanced_need_sent" => ("creature_need_group", "complete"),
+            "enhanced_need_failed" | "enhanced_need_unknown_delivery" => ("creature_need_group", "failed"),
+            "enhanced_need_blocked" | "enhanced_need_unmatched" | "enhanced_need_cancelled"
+            | "enhanced_need_stale" | "enhanced_need_pending" | "enhanced_need_uid"
+            | "enhanced_need_unbound" | "enhanced_need_invalid_binding"
+            | "enhanced_need_tracking_refresh" | "enhanced_need_rate_limited" => ("creature_need", "stop"),
+            "enhanced_need_recipient_unavailable" | "enhanced_need_timeout" | "enhanced_need_request_timeout"
+            | "enhanced_need_internal_error" | "enhanced_need_not_found" | "enhanced_need_method_not_allowed"
+            | "enhanced_need_invalid_request" | "enhanced_need_network" | "enhanced_need_unknown"
+            | "enhanced_need_storage" | "enhanced_need_busy" => ("creature_need", "failed"),
             "enhanced_track_scan" | "enhanced_track_on" => ("tracking", "start"),
             "enhanced_track_preferences" | "enhanced_track_alert" | "enhanced_track_map_changed"
             | "enhanced_track_skip_self_on" | "enhanced_track_skip_self_off"
