@@ -14,6 +14,7 @@ mod experience;
 mod game_focus;
 mod images;
 mod journal;
+mod local_panel;
 mod market;
 mod nickname;
 mod planet_data;
@@ -236,12 +237,19 @@ fn main() {
         &context.package_info().version.to_string(),
     );
     planet_data::init(&context.config().identifier);
-    images::register(tauri::Builder::default())
+    local_panel::register(images::register(tauri::Builder::default()))
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             activate(app)
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(local_panel::restrict(tauri::generate_handler![
+            local_panel::local_panel_available,
+            local_panel::local_panel_hotkey,
+            local_panel::local_panel_open,
+            local_panel::local_panel_set,
+            local_panel::local_panel_close,
+            local_panel::local_panel_wait,
+            local_panel::local_panel_action,
             update::check_update,
             update::manual::download_update,
             update::install_update,
@@ -320,7 +328,7 @@ fn main() {
             shop_buy::shop_buy_configure,
             share::upload_journal_backup,
             share::fetch_journal_backup
-        ])
+        ]))
         .setup(move |app| {
             // Resolve capture policy before registering shortcuts or starting any scanner.
             codex::win::reader::init(app.handle());
@@ -437,6 +445,7 @@ fn main() {
             PANEL_VISIBLE.store(!hidden, std::sync::atomic::Ordering::Relaxed);
             for config in &app.config().app.windows {
                 WebviewWindowBuilder::from_config(app, config)?
+                    .additional_browser_args(local_panel::browser_args(app.handle()))
                     .visible(!hidden)
                     .focused(!hidden)
                     .on_navigation(|url| {
@@ -462,6 +471,9 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 if let Err(error) = window.hide() {
@@ -497,6 +509,7 @@ fn shutdown(app: &AppHandle) {
     if EXITING.swap(true, Ordering::AcqRel) {
         return;
     }
+    local_panel::shutdown(app);
     visit::interrupt();
     shop_buy::interrupt();
     cooking::interrupt();

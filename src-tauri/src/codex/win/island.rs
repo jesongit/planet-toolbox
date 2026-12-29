@@ -68,6 +68,7 @@ pub(crate) enum Notice {
     Sync,
     Qq,
     Tracking,
+    Panel,
     Market,
     Visit,
     Gather,
@@ -87,6 +88,7 @@ impl Notice {
             Self::Sync => "数据同步",
             Self::Qq => "QQ 群",
             Self::Tracking => "生物追踪",
+            Self::Panel => "插件窗口",
             Self::Market => "行情上传",
             Self::Visit => "星空码拜访",
             Self::Gather => "自动同意采集",
@@ -112,7 +114,7 @@ impl Notice {
     fn panel(self, body: &str) -> status::Status {
         let (summary, detail) = body.trim().split_once('\n').unwrap_or((body.trim(), ""));
         let source = match self {
-            Self::General | Self::Enhanced | Self::Sync | Self::Qq | Self::Tracking | Self::Market => None,
+            Self::General | Self::Enhanced | Self::Sync | Self::Qq | Self::Tracking | Self::Panel | Self::Market => None,
             Self::Recognition | Self::Continuous | Self::Screenshot => Some(0),
             Self::Cooking => Some(1),
             Self::Shop => Some(2),
@@ -470,6 +472,7 @@ fn report_enhanced(feature: &str, message: &str, progress: bool) -> &'static str
         "sync" => Notice::Sync,
         "qq" => Notice::Qq,
         "tracking" => Notice::Tracking,
+        "panel" => Notice::Panel,
         "market" => Notice::Market,
         _ => return "failed",
     };
@@ -1318,6 +1321,7 @@ mod tests {
         }));
         assert_eq!(report_enhanced("unknown", "invalid", false), "failed");
         assert_eq!(report_enhanced("tracking", "已开启", false), "accepted");
+        assert_eq!(Notice::Panel.title(), "插件窗口");
         assert_eq!(VIEW.with_borrow(|v| v.as_ref().unwrap().panel.name), "生物追踪");
         assert_eq!(report_enhanced("sync", " ", false), "failed");
         assert_eq!(report_enhanced("enhanced", "已开启", false), "accepted");

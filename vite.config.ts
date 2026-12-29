@@ -2,12 +2,19 @@ import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
 function excludeSnapshots(): Plugin {
+  let privateRoot: string
   return {
     name: 'exclude-game-snapshots',
     apply: 'build',
     enforce: 'pre',
+    configResolved(config) {
+      privateRoot = config.root.replaceAll('\\', '/').toLowerCase() + '/plugins/'
+    },
     load(id) {
       const path = id.replaceAll('\\', '/').split('?')[0]
+      if (path.toLowerCase().startsWith(privateRoot)) {
+        this.error('本机插件不得打入应用')
+      }
       if (path.endsWith('/src/data/development.ts')) return 'export default {}'
       if (/\/(?:\.catalog\/(?!theme\.css$)|offline\/(?:islands\/|data\/|public\/icons\/|seed-50367\.webp))/.test(path)) {
         this.error(`正式版不能引用开发快照 ${id}`)

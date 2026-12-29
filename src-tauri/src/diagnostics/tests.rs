@@ -174,6 +174,71 @@ fn tracking_access_only_records_fixed_decisions() {
 }
 
 #[test]
+fn panel_recovery_records_only_status_and_retry_timing() {
+    let replay = |m: &Metrics| {
+        for (i, action) in ["panel_hold", "track_deferred", "panel_recovered",
+            "track_resumed", "panel_hold", "panel_stale", "panel_hold_001234567",
+            "track_resumed_PRIVATE"].iter().enumerate() {
+            m.record_journal(86, &format!("enhanced_{action}"), (i*500) as u64);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 6);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["run_id"], 86);
+        assert_eq!(row["elapsed_ms"], i*500);
+        assert_eq!(row["stage"], if i == 1 || i == 3 { "tracking" } else { "local_panel" });
+        assert_eq!(row["event"], if i == 5 { "stop" } else { "applied" });
+    }
+}
+
+#[test]
+fn panel_key_keeps_only_fixed_outcomes() {
+    let replay = |m: &Metrics| {
+        for reason in ["ready", "pressed", "released", "conflict", "failed", "ignored", "busy",
+            "background", "blocked", "rejected", "session_PRIVATE"] {
+            m.record_journal(87, &format!("enhanced_panel_hotkey_{reason}"), 12);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 10);
+    assert!(rows.iter().all(|r| r["stage"] == "local_panel" && r["run_id"] == 87));
+    assert_eq!(rows[0]["event"], "complete");
+    assert_eq!(rows[1]["event"], "start");
+    assert_eq!(rows[2]["event"], "complete");
+    assert!(rows[3..].iter().all(|r| r["event"] == "stop"));
+}
+
+#[test]
+fn local_panel_only_records_fixed_decisions() {
+    let replay = |m: &Metrics| {
+        for reason in ["opening", "opened", "waiting", "ready", "lookup", "unavailable",
+            "resolved", "copy", "copy_failed", "closed", "creature_copy", "timeout", "rejected", "failed",
+            "creature_invalid", "creature_copy_failed", "creature_copy_PRIVATE",
+            "uid_001234567", "name_PRIVATE", "code_TEST0001", "copy_SECRET"] {
+            m.record_journal(85, &format!("enhanced_panel_{reason}"), 8);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 16);
+    assert!(rows.iter().all(|r| r["stage"] == "local_panel" && r["run_id"] == 85));
+    assert_eq!(rows[0]["event"], "start");
+    assert_eq!(rows[3]["event"], "applied");
+    assert_eq!(rows[9]["event"], "complete");
+    assert_eq!(rows[10]["event"], "complete");
+    assert!(rows[11..].iter().all(|r| r["event"] == "stop"));
+}
+
+#[test]
 fn visit_sync_and_tracking_record_only_fixed_event_names() {
     let replay = |m: &Metrics| {
         for reason in ["sync_home", "sync_visit", "track_gold_on", "track_gold_hit",

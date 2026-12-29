@@ -360,8 +360,25 @@ impl Metrics {
             "enhanced_grant_denied" | "enhanced_grant_expired" | "enhanced_grant_unbound"
             | "enhanced_grant_boundary" | "enhanced_grant_timeout" | "enhanced_grant_network"
             | "enhanced_grant_failed" => ("tracking_access", "stop"),
+            "enhanced_panel_opening" | "enhanced_panel_hotkey_pressed" => ("local_panel", "start"),
+            "enhanced_panel_hotkey_ready" | "enhanced_panel_hotkey_released" => ("local_panel", "complete"),
+            "enhanced_panel_hotkey_conflict" | "enhanced_panel_hotkey_failed"
+            | "enhanced_panel_hotkey_ignored" | "enhanced_panel_hotkey_busy"
+            | "enhanced_panel_hotkey_background" | "enhanced_panel_hotkey_blocked"
+            | "enhanced_panel_hotkey_rejected" => ("local_panel", "stop"),
+            "enhanced_panel_available" | "enhanced_panel_preferences" | "enhanced_panel_waiting"
+            | "enhanced_panel_hold" | "enhanced_panel_recovered"
+            | "enhanced_panel_ready" | "enhanced_panel_copy" | "enhanced_panel_lookup"
+            | "enhanced_panel_resolved" | "enhanced_panel_unavailable" => ("local_panel", "applied"),
+            "enhanced_panel_opened" | "enhanced_panel_closed" | "enhanced_panel_absent"
+            | "enhanced_panel_creature_copy" => ("local_panel", "complete"),
+            "enhanced_panel_failed" | "enhanced_panel_invalid" | "enhanced_panel_storage"
+            | "enhanced_panel_creature_invalid" | "enhanced_panel_creature_copy_failed"
+            | "enhanced_panel_cancelled" | "enhanced_panel_rejected" | "enhanced_panel_timeout"
+            | "enhanced_panel_stale" | "enhanced_panel_copy_failed" => ("local_panel", "stop"),
             "enhanced_track_scan" | "enhanced_track_on" => ("tracking", "start"),
             "enhanced_track_preferences" | "enhanced_track_alert" | "enhanced_track_map_changed"
+            | "enhanced_track_deferred" | "enhanced_track_resumed"
             | "enhanced_track_gold_on" | "enhanced_track_gold_off" | "enhanced_track_gold_hit"
             | "enhanced_track_owner_uid" | "enhanced_track_owner_named" | "enhanced_track_owner_code" => ("tracking", "applied"),
             "enhanced_track_owner_missing" => ("tracking", "stop"),

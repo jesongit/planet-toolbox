@@ -61,6 +61,7 @@ const prefs = defineModel<Preferences>({ required: true })
 const opacity = defineModel<number>('opacity', { required: true })
 defineEmits(['pin', 'island', 'gdi', 'theme', 'saveOpacity', 'refresh'])
 import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } from '../startup'
+import { panelHotkey, panelKeyIssue } from '../enhanced-panel'
 </script>
 <template>
   <section class="settings" aria-label="工具箱设置">
@@ -126,6 +127,10 @@ import { backgroundKeys, foregroundKeys, screenshotWarning, cookingWarning } fro
         <div v-for="[key, text, detail] in backgroundKeys" :key="key" class="pref" :title="detail">
           <kbd>{{ key }}</kbd>{{ text }}
         </div>
+        <div v-if="native && panelHotkey !== 'hidden'" class="pref">
+          <kbd>Alt + M</kbd>{{ panelHotkey === 'off' ? '插件窗口 · 需开启增强辅助' : '打开或关闭插件窗口' }}
+        </div>
+        <div v-if="native && panelKeyIssue" class="warning" role="alert">Alt+M {{ panelKeyIssue }}，可在增强页手动开关</div>
         <div v-if="native && !screenshotReady" class="warning" role="alert">{{ screenshotWarning }}</div>
         <div v-if="native && !hotkey" class="warning" role="alert">Alt+Q 不可用，可从托盘打开，检查占用后重启</div>
         <div v-if="native && !cookingReady" class="warning" role="alert">{{ cookingWarning }}</div>

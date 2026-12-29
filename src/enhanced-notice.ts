@@ -2,7 +2,7 @@ import type { Request, World } from './enhanced-market.ts'
 import type { journalTrace } from './journal-actions.ts'
 
 type Trace = ReturnType<typeof journalTrace>
-type Feature = 'enhanced' | 'sync' | 'market' | 'qq' | 'tracking'
+type Feature = 'enhanced' | 'sync' | 'market' | 'qq' | 'tracking' | 'panel'
 type Notice = { feature: Feature; message: string; progress: boolean }
 type MarketResult = {
   world: World
