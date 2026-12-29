@@ -96,6 +96,43 @@ fn enhanced_preview_records_only_aggregate_coverage() {
 }
 
 #[test]
+fn journal_site_needs_and_help_record_outcomes_without_payloads() {
+    let replay = |m: &Metrics| {
+        for stage in [
+            "site_start", "site_open", "site_requested", "site_stale", "site_browser",
+            "need_gold", "need_preview", "need_cancelled", "need_purple", "need_post",
+            "need_saved", "need_unbound", "need_timeout", "help_post", "help_sent",
+            "help_unmatched", "help_suppressed", "help_failed", "help_stale",
+            "need_binding", "need_all", "need_subset", "need_existing", "need_sent",
+            "need_failed", "need_unknown_delivery", "site_zSECRET", "need_001234567", "help_三色锦鲤",
+        ] {
+            m.record_journal(88, &format!("enhanced_{stage}"), 50);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 26);
+    assert!(rows.iter().all(|r| r["run_id"] == 88 && r["elapsed_ms"] == 50));
+    assert_eq!(rows[2]["stage"], "journal_site");
+    assert_eq!(rows[3]["event"], "stop");
+    assert_eq!(rows[4]["event"], "failed");
+    assert_eq!(rows[7]["event"], "stop");
+    assert_eq!(rows[10]["stage"], "creature_need");
+    assert_eq!(rows[12]["event"], "failed");
+    assert_eq!(rows[14]["stage"], "creature_help");
+    assert_eq!(rows[14]["event"], "complete");
+    assert_eq!(rows[17]["event"], "failed");
+    assert_eq!(rows[19]["event"], "applied");
+    assert_eq!(rows[22]["event"], "complete");
+    assert_eq!(rows[23]["stage"], "creature_need_group");
+    assert_eq!(rows[23]["event"], "complete");
+    assert_eq!(rows[24]["event"], "failed");
+    assert_eq!(rows[25]["reason"], "enhanced_need_unknown_delivery");
+}
+
+#[test]
 fn enhanced_trace_only_includes_known_stages() {
     let replay = |m: &Metrics| {
         for stage in ["prompt","cancelled","sync","preview","confirm","saved","poll","shop","timeout","private",

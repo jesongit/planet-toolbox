@@ -50,7 +50,7 @@ test('路径映射支持空格，保留编译选项，普通独立构建不注�
 
 test('正式程序必须包含全部预期入口并且没有本机路径', () => {
   const commands = ['switch','read','watch','track','publish','qq_bind','qq_cancel','qq_status','qq_accounts',
-    'qq_access','qq_preview','qq_sync','qq_bound_need','qq_need','qq_notify'].map(name => 'enhanced_' + name)
+    'qq_access','qq_preview','qq_sync','qq_bound_need','qq_need','qq_have','qq_notify'].map(name => 'enhanced_' + name)
   const root = 'X:\\Local Build\\Example'
   const image = Buffer.from(commands.join('\0'))
   checkModule(image,root)

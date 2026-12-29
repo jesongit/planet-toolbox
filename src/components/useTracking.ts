@@ -2,7 +2,7 @@ import { computed, onScopeDispose, ref, watch } from 'vue'
 import type { Item } from '../catalog-core.ts'
 import { journalTrace } from '../journal-actions.ts'
 import { creatureAlerts, readTracking, targetBanner, trackingDefaults, trackingOwner, validInterval,
-  type Sighting, type Tracking, type TrackingOwner } from '../enhanced-track.ts'
+  type HelpOffer, type HelpReceipt, type Sighting, type Tracking, type TrackingOwner } from '../enhanced-track.ts'
 import type { enhancedNotices } from '../enhanced-notice.ts'
 import type { useQqGroup } from '../qq-group.ts'
 
@@ -13,6 +13,7 @@ const transient = (error: unknown) =>
   error === 'changed' || error === 'incomplete' || error === 'busy' || error === 'timeout'
 type Options = {
   account(): string
+  player?(): string
   session(): number
   authorized(): boolean
   currentAccess(): boolean
@@ -28,6 +29,7 @@ type Options = {
   read(session: number, panel: boolean): Promise<Sighting[]>
   banner(session: number, message: string): Promise<'accepted' | 'failed'>
   notify: Group['notify']
+  offer(args: HelpOffer): Promise<HelpReceipt>
   notifyError: Group['notifyError']
   failure(error: unknown, trace: Trace): string
   show: ReturnType<typeof enhancedNotices>['show']
@@ -47,6 +49,7 @@ export function useTracking(options: Options) {
   const scanning = ref(false)
   let generation = 0, mutedUntil = 0, lastError = '', worldError = '', notifyAt = 0
   let panelId = 0, retryFrame = false, deferred = false
+  let helping = false, helpAfter = 0
   let world: TrackingOwner | undefined
   let bannerText: string | undefined = '', bannerRevision = 0
   let bannerQueue = Promise.resolve()
@@ -85,6 +88,7 @@ export function useTracking(options: Options) {
   }
   watch(options.account, account => {
     reset()
+    helpAfter = 0
     // 开关、授权复查和场景重查只停止当前任务。同一账号保留按房主隔离的个体记录。
     alerts.reset()
     settings.value = { ...trackingDefaults }
@@ -137,17 +141,18 @@ export function useTracking(options: Options) {
     deferred = false
     if ('enabled' in change) log(next.enabled ? 'enhanced_track_on' : 'enhanced_track_off')
     else if ('gold' in change) log(next.gold ? 'enhanced_track_gold_on' : 'enhanced_track_gold_off')
+    else if ('help' in change) log(next.help ? 'enhanced_help_on' : 'enhanced_help_off')
     else if ('skipSelf' in change) log(next.skipSelf ? 'enhanced_track_skip_self_on' : 'enhanced_track_skip_self_off')
     else log('enhanced_track_preferences')
     const label = 'enabled' in change ? '生物追踪' : 'skipSelf' in change ? '不播报自己'
-      : 'rainbow' in change ? '焕彩提醒（群）' : '金色提醒（群）'
+      : 'help' in change ? '图鉴帮助' : 'rainbow' in change ? '焕彩提醒（群）' : '金色提醒（群）'
     const summary = 'interval' in change ? '扫描间隔 ' + next.interval + ' 秒' :
       label + (Object.values(change)[0] ? '已开启' : '已关闭')
-    status.value = !saved ? '设置未保存，重启后请核对' : next.enabled && !next.rainbow && !next.gold ? '仅在本机提醒' : ''
+    status.value = !saved ? '设置未保存，重启后请核对' : next.enabled && !next.rainbow && !next.gold && !next.help ? '仅在本机提醒' : ''
     if (!active.value) world = undefined
     if (!monitoring.value) display('', log)
-    options.show(log, 'tracking', [summary, status.value].filter(Boolean).join('\n'))
-    if (before !== monitoring.value || 'interval' in change) options.schedule()
+    options.show(log, 'tracking', [summary, change.help && '匹配登记后在群内展示房主昵称、UID 和可用的星空码', status.value].filter(Boolean).join('\n'))
+    if (before !== monitoring.value || 'interval' in change || change.help) options.schedule()
   }
   function editInterval(event: Event) {
     const input = event.target as HTMLInputElement
@@ -201,6 +206,30 @@ export function useTracking(options: Options) {
     // 少量耗时，稍等到提醒到期，共用一帧，避免紧接着再读一遍。
     const tolerance = options.panel?.open ? Math.min(50, period.value / 10) : 0
     return remaining <= delay + tolerance ? Math.max(0, remaining) : delay
+  }
+  async function help(rows:Sighting[], owner:TrackingOwner, player:string, current:()=>boolean, log:Trace) {
+    if (helping || Date.now() < helpAfter) return log('enhanced_help_deferred')
+    const sightings = alerts.offer(rows, owner, player)
+    if (!sightings.length) return log('enhanced_help_unchanged')
+    helping = true
+    log('enhanced_help_post')
+    try {
+      const reply = await options.offer({session:options.session(), uid:options.account(), ownerUid:owner.uid,
+        ...(owner.starCode && {starCode:owner.starCode}), sightings})
+      if (!current()) return log('enhanced_cancelled')
+      if (reply?.ok !== true || ![reply.matched, reply.notified].every(n => Number.isSafeInteger(n) && n >= 0)
+          || reply.matched > new Set(sightings.map(s=>s.name)).size || (!reply.matched && reply.notified)) throw 'unknown'
+      if (!reply.notified) return log(reply.matched ? 'enhanced_help_suppressed' : 'enhanced_help_unmatched')
+      log('enhanced_help_sent')
+      options.show(log,'tracking', '图鉴帮助 · 已提醒 ' + reply.notified + ' 位群友')
+    } catch (error) {
+      if (!current() || options.rejected(error)) return log('enhanced_cancelled')
+      if (error === 'changed' || error === 'disabled') return log('enhanced_help_stale')
+      if (error === 'rate_limited') helpAfter = Date.now() + 60000
+      log('enhanced_help_failed')
+      const reason = error === 'invalid_binding' || error === 'unbound' ? options.failure(error,log) : options.notifyError(log,error)
+      if (current()) fail(log,'图鉴帮助未确认 · ' + reason)
+    } finally { helping = false }
   }
   async function scan(profile?: TrackingOwner, switched = false) {
     const session = options.session()
@@ -258,11 +287,14 @@ export function useTracking(options: Options) {
       if (deferred) log('enhanced_track_resumed')
       deferred = false
       notifyAt = start + settings.value.interval * 1000
+      const player = options.player?.() ?? options.account()
+      if (settings.value.skipSelf && owner.uid === player) return log('enhanced_track_self_skipped')
+      // 互助覆盖所有有效物种，不受个人星级或筛选偏好影响。
+      if (settings.value.help) void help(rows, owner, player, current, log)
       if (!targets.length) return log('enhanced_track_unchanged')
       if (!targets.some(target => target.groupText)) return log('enhanced_track_skipped')
-      if (settings.value.skipSelf && owner.uid === options.account()) return log('enhanced_track_self_skipped')
       if (Date.now() < mutedUntil) return log('enhanced_track_suppressed')
-      const result = alerts.collect(targets, owner)
+      const result = alerts.collect(targets, owner, player)
       if (!result) return log('enhanced_track_individual_seen')
       log('enhanced_track_owner_uid')
       if (owner.starCode) log('enhanced_track_owner_code')

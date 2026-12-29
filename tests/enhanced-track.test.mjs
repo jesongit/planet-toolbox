@@ -22,7 +22,7 @@ const koi = {id:2,key:'second',rainbow:false,star:2,codex:0,zone:'右下'}
 const blue = {id:3,key:'third',rainbow:false,star:3,codex:1,zone:'中间'}
 
 test('追踪默认关、5 秒，初次仅选金色，已有偏好不改变，旧设置不会自动开金色',()=>{
-  assert.deepEqual(readTracking(null), {enabled:false,interval:5,rainbow:false,gold:true,skipSelf:false})
+  assert.deepEqual(readTracking(null), {enabled:false,interval:5,rainbow:false,gold:true,skipSelf:false,help:false})
   for (const journal of [true,false]) {
     assert.deepEqual(readTracking(JSON.stringify({...settings,journal})),settings)
     assert.deepEqual(readTracking(JSON.stringify({enabled:true,rainbow:true,journal})),settings)
@@ -167,6 +167,95 @@ function setup(t,panel,initial={...settings,enabled:false}) {
 }
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
+
+test('图鉴帮助独立于品质播报，全部生物按个体去重，只发房主和名称、方位',async t=>{
+  const {track,opts,sends,messages,db}=setup(t)
+  const offers=[]
+  opts.offer=async args=>{ offers.push(args);return {ok:true,matched:1,notified:2} }
+  const ordinary={...blue,key:'3/9123456789012345678/0',star:1,codex:4}
+  opts.read=async()=>[ordinary,{...ordinary,key:'3/111/0'},{...ordinary,key:'3/222/0',zone:'左上'}]
+  track.set({enabled:true,rainbow:false,gold:false})
+  await track.scan(home)
+  assert.equal(offers.length,0)
+  track.set({help:true})
+  assert.equal(readTracking([...db.values()][0]).help,true)
+  await track.scan(home)
+  await flush()
+  assert.deepEqual(offers,[{session:3,uid:home.uid,ownerUid:home.uid,starCode:home.starCode,
+    sightings:[{name:'青鳉',zone:'中间'},{name:'青鳉',zone:'左上'}]}])
+  assert.ok(messages.some(x=>x.message.includes('已提醒 2 位群友')))
+  opts.read=async()=>[{...ordinary,key:'3/9123456789012345678/3',zone:'右下'}]
+  await track.scan()
+  assert.equal(offers.length,1)
+  await track.scan({uid:visit.uid},true)
+  assert.equal(offers[1].ownerUid,visit.uid)
+  assert.ok(!Object.hasOwn(offers[1],'starCode'))
+  assert.equal(sends.length,0)
+  track.set({help:false})
+  opts.read=async()=>[koi]
+  await track.scan()
+  assert.equal(offers.length,2)
+})
+
+test('不播报自己也约束图鉴帮助，首次提醒与品质提醒互不消费，空匹配不发群消息',async t=>{
+  const {track,opts,state,sends,banners,messages}=setup(t)
+  opts.read=async()=>[koi]
+  const offers=[]
+  opts.offer=async args=>{offers.push(args);return {ok:true,matched:0,notified:0}}
+  track.set({enabled:true,help:true,skipSelf:true,gold:true})
+  await track.scan(home)
+  await flush()
+  assert.equal(offers.length,0)
+  assert.equal(sends.length,0)
+  assert.ok(banners.some(x=>x.message.includes('三色锦鲤')))
+  track.set({skipSelf:false})
+  await track.scan()
+  await flush()
+  assert.equal(offers.length,1)
+  assert.equal(sends.length,1)
+  assert.doesNotMatch(JSON.stringify(sends),/测试星|ownerNick|图鉴帮助|图鉴进度/)
+  assert.ok(!messages.some(x=>x.message.includes('位群友')))
+  state.allowed=false
+  await track.scan(visit,true)
+  assert.equal(offers.length,1)
+})
+
+test('互助不阻塞扫描，旧图迟到回执不覆盖新图，相同个体超时不自动重发',async t=>{
+  const {track,opts,messages}=setup(t)
+  const late=Promise.withResolvers()
+  let calls=0
+  opts.offer=async()=>{if(++calls===1)return late.promise;throw 'timeout'}
+  track.set({enabled:true,help:true,gold:false,rainbow:false})
+  await track.scan(home)
+  await track.scan(visit,true)
+  assert.equal(calls,1)
+  late.resolve({ok:true,matched:1,notified:1})
+  await flush()
+  assert.ok(!messages.some(x=>x.message.includes('位群友')))
+  await track.scan()
+  await track.scan()
+  await flush()
+  assert.equal(calls,2)
+  assert.ok(messages.some(x=>x.message.includes('图鉴帮助未确认')))
+})
+
+test('临时玩家按实际登录账号判断自己，同一房主的提醒按玩家分开去重',async t=>{
+  const {track,opts,sends,banners}=setup(t,undefined,null)
+  opts.player=()=>visit.uid
+  opts.read=async()=>[koi]
+  track.set({enabled:true,skipSelf:true})
+  await track.scan({uid:visit.uid})
+  await flush()
+  assert.equal(sends.length,0)
+  assert.match(banners.at(-1).message,/三色锦鲤/)
+  await track.scan({uid:home.uid},true)
+  assert.equal(sends.length,1)
+  track.reset()
+  opts.player=()=> '001234569'
+  await track.scan({uid:home.uid},true)
+  await track.scan()
+  assert.equal(sends.length,2)
+})
 
 test('首次群只提醒金色，本岛抑制群播报、本机显示全部且不消耗去重，拜访照常发送且只带 UID',async t=>{
   const {track,state,opts,sends,banners,db}=setup(t,undefined,null)

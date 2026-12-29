@@ -100,8 +100,10 @@ const panel = proxyRefs(useLocalPanel({
 }))
 const track = proxyRefs(useTracking({
   panel,
+  offer: args => invoke('enhanced_qq_have', args),
   items, show: notices.show, notify: qq.notify, notifyError: qq.notifyError, failure,
   account: () => qq.binding?.uid ?? '',
+  player: () => playerUid.value,
   authorized: () => access.allowed, currentAccess: access.current, rejected: access.rejected,
   session: () => valid(session.value) ? session.value : 0,
   schedule: () => panel.open ? watch.retime(true) : schedule(0),
@@ -624,6 +626,9 @@ onUnmounted(() => {
             @click="track.set({ rainbow: !track.settings.rainbow })">焕彩提醒（群）<span /></button>
           <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.gold"
             @click="track.set({ gold: !track.settings.gold })">金色提醒（群）<span /></button>
+          <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.help"
+            title="Bot 匹配本群登记后，会 @ 需要的人，附房主昵称、UID、可用的星空码和生物方位"
+            @click="track.set({ help: !track.settings.help })">图鉴帮助<span /></button>
         </template>
         <p v-if="access.allowed && track.status" role="status">{{ track.status }}</p>
         <template v-if="access.allowed && panel.available">
@@ -693,6 +698,7 @@ onUnmounted(() => {
       <p>选择经 Bot 自动上传的内容。</p>
       <p v-if="qq.binding?.fertilizer && qq.listening">肥料发酵到期时会通知绑定的 QQ 群，群友可见。</p>
       <p v-if="access.allowed">焕彩和金色群提醒会公开房主 UID、可用的星空码、生物名称和大致方位。新图鉴和升星仅在本机显示。{{ track.settings.skipSelf ? '自己的星球仅在本机提醒。' : '' }}{{ track.monitoring ? '本次将恢复追踪。' : '' }}</p>
+      <p v-if="access.allowed && track.settings.help">图鉴帮助会将生物名称、方位和房主信息发给 Bot。匹配本群登记后，群内会显示房主昵称、UID 和可用的星空码，并 @ 需要的人。</p>
       <div class="choices">
         <label v-for="(label,key) in channels" :key="key"><input type="checkbox" v-model="choices[key]" />{{ label }}</label>
       </div>

@@ -329,6 +329,8 @@ fn main() {
             #[cfg(local_module)]
             enhanced::qq::enhanced_qq_need,
             #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_have,
+            #[cfg(local_module)]
             enhanced::qq::enhanced_qq_notify,
             nickname::recognize_nickname,
             shop_publish::publish_shop,
