@@ -68,6 +68,20 @@ test('同一失败不刷屏，手动检查、恢复和缺项分别反馈，失�
   assert.doesNotMatch(messages.at(-1).message,/上传已确认|已上架/)
 })
 
+test('明细保存结果单列，不改变上传结论，重复异常不刷屏', () => {
+  const { finish, messages } = setup()
+  const historyIssue = '本次上传记录未保存'
+  finish({confirmed:[{channel:'shop',body:{items:[{}]}}],historyIssue})
+  assert.match(messages.at(-1).message,/上传已确认\n商品 1\n本次上传记录未保存/)
+  finish()
+  assert.equal(messages.length,1)
+  const failure = {failures:['请求超时，请核对市场'],historyIssue}
+  finish(failure)
+  finish(failure)
+  assert.equal(messages.length,2)
+  assert.match(messages.at(-1).message,/未完整确认\n请求超时，请核对市场\n本次上传记录未保存/)
+})
+
 test('原生提示暂缓、失败和 IPC 不可用均不影响操作，日志仅带固定原因', async () => {
   const actions = []
   for (const result of ['deferred','failed','error']) {

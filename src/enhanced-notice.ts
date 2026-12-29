@@ -10,6 +10,7 @@ type MarketResult = {
   confirmed: Request[]
   failures: string[]
   missing: string[]
+  historyIssue?: string
 }
 
 // The page retains the full preview and account details. Only send short status text to the island.
@@ -39,6 +40,7 @@ export function enhancedNotices(send: (notice: Notice) => Promise<'accepted' | '
     const here = world.profile.uid
     const changed = previousWorld !== here
     const issue = [...new Set([...failures, ...missing])].join('\n')
+    // 下一轮无新增时没有尝试写明细，不能据此提示上次的存储故障已经恢复。
     const recovered = previousIssue && !issue
     const quiet = !manual && !changed && !confirmed.length && issue === previousIssue
     previousWorld = here
@@ -47,8 +49,7 @@ export function enhancedNotices(send: (notice: Notice) => Promise<'accepted' | '
     if (changed) log('enhanced_notice_world')
     const counts = { crops: 0, shop: 0, consignments: 0, sold: 0 }
     for (const { channel, body } of confirmed) {
-      const rows = channel === 'shop' ? body.items : body.entries
-      counts[channel] += channel === 'sold' ? 1 : Array.isArray(rows) ? rows.length : 0
+      counts[channel] += channel === 'sold' ? 1 : channel === 'shop' ? body.items.length : body.entries.length
     }
     const receipt = [
       counts.crops && '菜价 ' + counts.crops,
@@ -58,7 +59,7 @@ export function enhancedNotices(send: (notice: Notice) => Promise<'accepted' | '
     ].filter(Boolean).join(' · ')
     const summary = confirmed.length ? (issue ? '部分已确认' : '上传已确认')
       : issue ? '行情未完整确认' : recovered ? '已恢复检查' : '无新增上传'
-    const detail = [receipt, issue].filter(Boolean).join('\n')
+    const detail = [receipt, issue, result.historyIssue].filter(Boolean).join('\n')
     show(log, 'market', [location(world) + ' · ' + summary, detail].filter(Boolean).join('\n'))
   }
   return { show, reset, failed, startUpload, finish }

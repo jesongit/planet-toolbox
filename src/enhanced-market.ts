@@ -12,10 +12,64 @@ export type World = {
   prices: [number, number][] | null; slots: Slot[] | null
 }
 export type WorldReceipt = { ids: string[] } | { error: string }
-export type Request = { channel: Channel | 'sold'; id: string; body: Record<string, unknown> }
+type Crop = { cropId: number; price: number }
+type Listing = { itemId: number; quantityMin: number; quantityMax: number; priceMin: number; priceMax: number; shiny: boolean }
+export type Request = { body: { period: string } } & (
+  | { channel: 'crops'; body: { entries: Crop[]; confirmReplace: boolean } }
+  | { channel: 'shop'; body: { items: { itemId: number; inside: boolean }[] } }
+  | { channel: 'consignments'; body: { entries: Listing[] } }
+  | { channel: 'sold'; id: string; soldItemId: number }
+)
 type Lookup = (section: Channel, id: string) => { price?: number | null } | undefined
 type Receipt = { key: string; id: string }
 export type History = { day: string; sent: Receipt[] }
+export const receiptsKey = 'xingjian.toolbox.enhanced.v1.receipts'
+
+// 先保留全部待核对项，再按原顺序核对回执。可查看的上传记录独立保存，不能用它决定是否重发。
+export async function relayMarket(cache: History, todo: ReturnType<typeof uploads>['todo'],
+  send: () => Promise<WorldReceipt[]>, record: (results: WorldReceipt[]) => void) {
+  if (!todo.length) return []
+  function save() {
+    try { localStorage.setItem(receiptsKey, JSON.stringify(cache)) }
+    catch { throw 'storage' }
+  }
+  const original = cache.sent.length
+  const pending = todo.map(({keys}) => keys.map(key => ({key,id:''})))
+  cache.sent.push(...pending.flat())
+  save()
+  let results: WorldReceipt[]
+  try {
+    const replies = await send()
+    results = todo.map((_, i) => {
+      const reply = replies?.[i]
+      if (reply && typeof reply === 'object') {
+        if ('error' in reply && typeof reply.error === 'string') return { error:reply.error }
+        if (!('error' in reply) && Array.isArray(reply.ids) && reply.ids.every(id => typeof id === 'string'))
+          return { ids:reply.ids }
+      }
+      return { error:'unknown' }
+    })
+  } catch (error) {
+    try {
+      if (error !== 'unknown' && error !== 'timeout') {
+        cache.sent.length = original
+        save()
+      }
+    } finally {
+      record(todo.map(() => ({ error:typeof error === 'string' ? error : 'failed' })))
+    }
+    throw error
+  }
+  cache.sent.length = original
+  results.forEach((result, i) => {
+    if ('ids' in result) pending[i].forEach((entry,j) => entry.id = result.ids[j] ?? '')
+    else if (result.error !== 'unknown' && result.error !== 'timeout') return
+    cache.sent.push(...pending[i])
+  })
+  try { save() } finally { record(results) }
+  return results
+}
+
 export function publicationProfile(world: World, boundUid = world.profile.uid) {
   const { uid, nick, starCode = '' } = world.profile
   if (!/^\d{1,20}$/.test(uid) || !nick.trim()) throw 'profile'
@@ -53,13 +107,14 @@ export function uploads(world: World, items: Item[], lookup: Lookup, now: number
   // 个人备忘折扣与店内正常货位可能同编号。先核对正常价格，再按编号去重，不看剩余数量。
   const goods = [...new Set(world.goods.filter(([id,price]) =>
     price > 0 && lookup('shop', String(id))?.price === price).map(([id]) => id))].sort((a,b) => a-b)
-  function add(channel: Request['channel'], body: Request['body'], keys: string[], id = '') {
+  function add(request: Request, keys: string[]) {
+    const { channel } = request
     if (!enabled[channel === 'sold' ? 'consignments' : channel]) return
-    if (keys.length && keys.every(key => !seen.has(key))) todo.push({ request: { channel, body, id }, keys })
+    if (keys.length && keys.every(key => !seen.has(key))) todo.push({ request, keys })
   }
-  if (entries.length) add('crops', { period: crop, entries, confirmReplace: !world.visiting && uid === boundUid },
+  if (entries.length) add({ channel:'crops', body:{ period: crop, entries, confirmReplace: !world.visiting && uid === boundUid } },
     [JSON.stringify([uid, crop, entries])])
-  if (goods.length) add('shop', { period, items: goods.map(itemId => ({ itemId, inside: true })) },
+  if (goods.length) add({ channel:'shop', body:{ period, items: goods.map(itemId => ({ itemId, inside: true })) } },
     [JSON.stringify([uid, period, goods])])
   const live = new Map<string, Slot>()
   const creatures = new Map<string, Slot>()
@@ -69,7 +124,7 @@ export function uploads(world: World, items: Item[], lookup: Lookup, now: number
     const id = seen.get(key)
     if (slot.state === 2 && slot.quantity === 0 && id) {
       // Only retire a matching receipt issued to this toolbox, never infer a sale from an absent rack.
-      add('sold', { period }, ['sold/' + id], id)
+      add({ channel:'sold', body:{ period }, id, soldItemId:slot.itemId }, ['sold/' + id])
     }
     if (slot.state !== 1 || slot.quantity <= 0 || slot.price <= 0 || slot.itemId <= 0 || !lookup('consignments', String(slot.itemId)) || seen.has(key)) continue
     const group = species.has(slot.itemId) ? creatures : live
@@ -80,12 +135,14 @@ export function uploads(world: World, items: Item[], lookup: Lookup, now: number
     const rows = [...group]
     for (let i = 0; i < rows.length; i += 30) {
       const batch = rows.slice(i,i+30)
-      add('consignments', { period, entries: batch.map(([,s]) => ({
+      add({ channel:'consignments', body:{ period, entries: batch.map(([,s]) => ({
         itemId: s.itemId, quantityMin: s.quantity, quantityMax: s.quantity, priceMin: s.price, priceMax: s.price,
         shiny: s.shiny,
-      })) }, batch.map(([key]) => key))
+      })) } }, batch.map(([key]) => key))
     }
   }
-  const parts = todo.map(({request: {channel, body, id}}) => ({ channel, ...body, ...(id ? {id} : {}) }))
+  // 售罄物品编号仅用于本机回看，发给 Bot 的仍只有原回执和时段。
+  const parts = todo.map(({request}) => ({ channel:request.channel, ...request.body,
+    ...(request.channel === 'sold' ? {id:request.id} : {}) }))
   return { body: { profile, parts }, todo, entries, goods, available: world.slots?.filter(s => s.state === 1 && s.quantity > 0).length }
 }

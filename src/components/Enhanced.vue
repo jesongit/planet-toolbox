@@ -18,7 +18,9 @@ import { update } from '../updates'
 import { syncPreview, type GameJournal, type SyncPreview } from '../enhanced-sync'
 import type { GameRecord } from '../collection-extras'
 import CollectionChanges from './CollectionChanges.vue'
-import { channels, history, readSettings, uploads, type Channel, type World, type WorldReceipt, type Request } from '../enhanced-market'
+import UploadHistory from './UploadHistory.vue'
+import { recordUpload } from '../upload-history'
+import { channels, history, readSettings, receiptsKey, relayMarket, uploads, type Channel, type World, type WorldReceipt, type Request } from '../enhanced-market'
 import type { Marks, useJournal } from './useJournal'
 import { journalProfileKey, selectJournalKey } from './journalAccounts'
 
@@ -27,7 +29,7 @@ const selectJournal = inject(selectJournalKey)!
 const journalProfile = inject(journalProfileKey)!
 const notices = enhancedNotices(args => invoke('enhanced_notice', args))
 const prefsKey = 'xingjian.toolbox.enhanced.v1'
-const receiptsKey = prefsKey + '.receipts'
+const historyRevision = ref(0)
 const prefs = ref(readSettings(null))
 const choices = ref(readSettings(null))
 const session = ref(0)
@@ -72,6 +74,7 @@ const qq = proxyRefs(useQqGroup({
   show: notices.show,
 }))
 const playerReady = computed(() => !!playerUid.value && props.journalUid === playerUid.value)
+const historyUid = computed(() => session.value && !playerReady.value ? '' : props.journalUid)
 const canSend = computed(() => playerReady.value && props.canShare && props.journalUid === qq.binding?.uid)
 observe(session, id => {
   // 启用到首次核实之间暂停录入。无论主动或自动关闭，均回到设置 UID。
@@ -456,6 +459,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
   const id = session.value
   if (!valid(id) || polling.value || reading.value || preview.value || props.resetting) return false
   let captured = false, verified = false
+  let historyIssue = ''
   polling.value = true
   const log = journalTrace()
   log('enhanced_poll')
@@ -493,6 +497,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
     if (identityOnly()) { log('enhanced_done'); return true }
     captured = true
     const { profile, visiting, gather } = world
+    const samePlayer = () => current() && world.playerUid === playerUid.value
     log(visiting ? 'enhanced_visit' : 'enhanced_home')
     if (tracking && track.active) await track.scan(visiting ? { uid:profile.uid } : profile, switched)
     if (!current()) throw 'disabled'
@@ -501,7 +506,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
       return true
     }
     const { marketItem } = await import('../market-directory')
-    if (!current() || !labels.value.length) throw 'disabled'
+    if (!samePlayer() || !labels.value.length) throw 'disabled'
     const now = Date.now()
     const cache = history(localStorage.getItem(receiptsKey),now)
     const { body, todo, goods, entries, available } = uploads(world,items,marketItem,now,cache,prefs.value,qq.verified())
@@ -512,55 +517,42 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
     const confirmed: Request[] = []
     const failures: string[] = []
     if (todo.length) {
-      if (!current() || !labels.value.length) throw 'disabled'
       if (!reading.value && !preview.value) notices.startUpload(log, world, manual)
-      // 整个世界一次提交。先持久化待核对记录，超时或退出后不自动重复上架。
-      const pending = todo.map(({keys}) => keys.map(key => ({key,id:''})))
-      const original = cache.sent.length
-      cache.sent.push(...pending.flat())
-      localStorage.setItem(receiptsKey,JSON.stringify(cache))
-      log('enhanced_world_relay')
-      let results: WorldReceipt[]
-      try {
-        results = await invoke<WorldReceipt[]>('enhanced_publish',{session:id, body})
-      } catch (e) {
-        if (e !== 'unknown' && e !== 'timeout') {
-          cache.sent.length = original
-          localStorage.setItem(receiptsKey,JSON.stringify(cache))
-        }
-        throw e
-      }
-      cache.sent.length = original
+      const results = await relayMarket(cache, todo, () => {
+        log('enhanced_world_relay')
+        return invoke<WorldReceipt[]>('enhanced_publish',{session:id, body})
+      }, replies => {
+        if (recordUpload(world, now, todo, replies, marketItem, log)) historyRevision.value++
+        else historyIssue = '本次上传记录未保存'
+      })
+      // 旧账号的回执照常归档，但不能用它的错误处理当前账号或绑定。
+      if (!samePlayer()) { log('enhanced_cancelled'); return false }
       todo.forEach(({request},i) => {
         log(`enhanced_${request.channel}`)
-        const outcome = results[i] ?? {error:'unknown'}
+        const outcome = results[i]
         if ('error' in outcome) {
           const channel = request.channel === 'sold' ? '寄售售罄' : channels[request.channel]
           failures.push(channel + ' · ' + failure(outcome.error,log))
-          if (outcome.error === 'unknown' || outcome.error === 'timeout') cache.sent.push(...pending[i])
           return
         }
-        pending[i].forEach((entry,j) => entry.id = outcome.ids[j] ?? '')
-        cache.sent.push(...pending[i])
         confirmed.push(request)
         log('enhanced_received')
       })
-      localStorage.setItem(receiptsKey,JSON.stringify(cache))
     }
-    if (!current()) throw 'disabled'
+    if (!samePlayer()) { log('enhanced_cancelled'); return false }
     const sent = confirmed.length
     const missing = [
       prefs.value.crops && !world.prices && '菜价未读到',
       prefs.value.consignments && !world.slots && '寄售架未读到',
     ].filter((x): x is string => !!x)
-    notices.finish(log, { world, manual, confirmed, failures, missing })
-    report.value = [...info, sent ? (failures.length ? '部分已确认' : '上传已确认') : failures.length ? '' : '无新增上传', ...failures].filter(Boolean).join(' · ')
+    notices.finish(log, { world, manual, confirmed, failures, missing, historyIssue })
+    report.value = [...info, sent ? (failures.length ? '部分已确认' : '上传已确认') : failures.length ? '' : '无新增上传', ...failures, historyIssue].filter(Boolean).join(' · ')
     log(failures.length ? 'enhanced_failed' : sent ? 'enhanced_done' : 'enhanced_unchanged')
   } catch (e) {
     if (!valid(id)) { log('enhanced_cancelled'); return false }
     if (access.rejected(e)) { log('enhanced_cancelled'); return false }
     if (!captured && playerUid.value) await verifyPlayer(id, playerUid.value, false)
-    const message = failure(e,log)
+    const message = [failure(e,log), historyIssue].filter(Boolean).join(' · ')
     if (!captured && !playerUid.value && valid(id) && !['missing','access','busy','multiple','account_changed'].includes(String(e))) {
       // 行情尚未就绪时先确认玩家，避免整份手账随行情退避。
       try {
@@ -615,6 +607,14 @@ onUnmounted(() => {
         <button v-for="(label,key) in channels" :key="key" class="toggle" role="switch" :disabled="!session || switching"
           :aria-checked="!!session && prefs[key]" @click="preference(key)">自动上传{{ label }}<span /></button>
         <p v-if="warning" role="alert">{{ warning }}</p>
+        <div class="binding">
+          <button v-if="session && labels.length" class="soft" :disabled="polling || reading || track.scanning || switching" @click="watch.manual(() => poll('manual'))">{{ polling ? '核对中…' : '立即检查行情' }}</button>
+          <UploadHistory :key="historyUid" :uid="historyUid" :revision="historyRevision" :show="notices.show" />
+        </div>
+        <template v-if="session && labels.length">
+          <p v-if="host">{{ host }}</p>
+          <p v-if="report" role="status">{{ report }}</p>
+        </template>
         <button v-if="access.allowed" class="toggle" role="switch" :disabled="!session || switching" :aria-checked="!!session && track.settings.enabled"
           @click="track.set({ enabled: !track.settings.enabled })">生物追踪<span /></button>
         <template v-if="access.allowed && session && track.settings.enabled">
@@ -646,11 +646,6 @@ onUnmounted(() => {
               :value="panel.settings.opacity" :disabled="switching || panel.busy" @change="panel.edit($event,'opacity')" /> %</span></label>
           </template>
           <p v-if="panel.status" role="status">{{ panel.status }}</p>
-        </template>
-        <template v-if="session && labels.length">
-          <p v-if="host">{{ host }}</p>
-          <p v-if="report" role="status">{{ report }}</p>
-          <button class="soft" :disabled="polling || reading || track.scanning || switching" @click="watch.manual(() => poll('manual'))">{{ polling ? '核对中…' : '立即检查行情' }}</button>
         </template>
       </template>
     </div>
@@ -695,7 +690,7 @@ onUnmounted(() => {
       <p class="danger">开启后会读取游戏进程内存，可能导致封号，请慎用。</p>
       <p>Bot 会按房主 UID 从群资料补全缺失的星空码。上传到星布谷星笺后，房主昵称、UID、可用的星空码和行情会公开。知道 UID 的人可能读取对应的云端手账。</p>
       <p>本机记住总开关。开启后手账自动跟随游戏账号，关闭后使用设置里的 UID。不同账号共用有效绑定与授权，手账分开保存。</p>
-      <p>选择经 Bot 自动上传的内容。</p>
+      <p>选择经 Bot 自动上传的内容。本机按游戏账号保留最近最多 100 次上传明细，不保存房主名片。</p>
       <p v-if="qq.binding?.fertilizer && qq.listening">肥料发酵到期时会通知绑定的 QQ 群，群友可见。</p>
       <p v-if="access.allowed">焕彩和金色群提醒会公开房主 UID、可用的星空码、生物名称和大致方位。新图鉴和升星仅在本机显示。{{ track.settings.skipSelf ? '自己的星球仅在本机提醒。' : '' }}{{ track.monitoring ? '本次将恢复追踪。' : '' }}</p>
       <p v-if="access.allowed && track.settings.help">图鉴帮助会将生物名称、方位和房主信息发给 Bot。匹配本群登记后，群内会显示房主昵称、UID 和可用的星空码，并 @ 需要的人。</p>
@@ -762,7 +757,7 @@ details details { margin-left:8px }
 [aria-checked=true] span::after { transform:translateX(16px) }
 .primary { background:var(--yellow); color:#493c2e; min-height:34px }
 p { margin:6px 0; overflow-wrap:anywhere; line-height:1.55 }
-dialog { width:min(380px, 91vw); max-height:90vh; overflow:auto }
+dialog { width:min(380px, 91%); max-height:90%; overflow:auto }
 dialog::backdrop { background:#17203370 }
 strong { font-size:16px }
 .danger { color:var(--coral-ink); font-weight:700 }
