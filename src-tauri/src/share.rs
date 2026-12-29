@@ -18,6 +18,23 @@ fn valid_token(s: &str) -> bool {
     (2..=MAX_TOKEN).contains(&s.len()) && s.starts_with('z') && s.bytes().all(url_char)
 }
 
+// 只允许将压缩手账作为星笺首页的片段交给默认浏览器。不接受网页传来的域名或命令行。
+fn launch_import(token: &str, launch: impl FnOnce(&str) -> isize) -> Result<(), &'static str> {
+    if !valid_token(token) || token.len() > 30_000 {
+        return Err("invalid");
+    }
+    let url = format!("https://xbgd.pid.im/?import=z#{}", &token[1..]);
+    (launch(&url) > 32).then_some(()).ok_or("browser")
+}
+
+#[tauri::command]
+pub fn open_journal_import(window: tauri::WebviewWindow, token: String) -> Result<(), &'static str> {
+    if window.label() != "main" {
+        return Err("invalid");
+    }
+    launch_import(&token, crate::launch_browser)
+}
+
 fn valid_ref(s: &str) -> bool {
     s.len() == 33
         && s.starts_with('@')
@@ -109,6 +126,21 @@ pub async fn fetch_journal_backup(value: String) -> Result<String, &'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn website_import_uses_the_fixed_origin_and_only_a_fragment() {
+        for value in ["", "z", "z?x", "z/#", "z&x", "z\0x", "z%20", "c:\\", "https://example.org"] {
+            assert_eq!(launch_import(value, |_| panic!()), Err("invalid"));
+        }
+        assert_eq!(launch_import(&"z".repeat(30_001), |_| panic!()), Err("invalid"));
+        for result in [0, 32, 33] {
+            let launched = launch_import("z0_Z-a", |url| {
+                assert_eq!(url, "https://xbgd.pid.im/?import=z#0_Z-a");
+                result
+            });
+            assert_eq!(launched.is_ok(), result > 32);
+        }
+    }
 
     #[test]
     fn accepts_only_numeric_uids() {

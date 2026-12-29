@@ -73,10 +73,9 @@ export function sharedMarks(marks: Marks) {
   return result
 }
 
-export async function encodeJournal(marks: Marks, personal: Profile) {
-  const profile = backupProfile(personal)
+function journalBackup(marks: Marks, profile?: Profile) {
   const backup: JournalBackup = { version: JOURNAL_VERSION, collected: {}, creatureStars: {}, cookingStars: {},
-    scope: sharedGroups, mergeOnly: partial, profile }
+    scope: sharedGroups, mergeOnly: partial, ...(profile && { profile }) }
   const normalized = sharedMarks(marks)
   for (const { key, id, kind, group } of recordable) {
     const level = normalized[key]
@@ -92,7 +91,19 @@ export async function encodeJournal(marks: Marks, personal: Profile) {
     backup.scope = []
     backup.mergeOnly = []
   }
-  const token = await encodeBackup(backup)
+  return backup
+}
+
+// 网页导入仅传现有图鉴进度，保留浏览器内的个人资料，不写云端备份。
+export async function encodeWebsiteJournal(marks: Marks) {
+  const backup = journalBackup(marks)
+  if (!backup.scope?.length) return
+  return encodeBackup(backup)
+}
+
+export async function encodeJournal(marks: Marks, personal: Profile) {
+  const profile = backupProfile(personal)
+  const token = await encodeBackup(journalBackup(marks, profile))
   return { uid: profile.uid, token }
 }
 

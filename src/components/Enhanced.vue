@@ -4,6 +4,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { items, journalKey } from '../model'
 import { journal } from '../runtime-data'
+import { encodeWebsiteJournal } from '../backup'
 import { journalTrace } from '../journal-actions'
 import { marketSchedule } from '../enhanced-schedule'
 import { enhancedNotices } from '../enhanced-notice'
@@ -35,6 +36,7 @@ const prompt = ref<HTMLDialogElement>()
 const dialog = ref<HTMLDialogElement>()
 const preview = shallowRef<SyncPreview>()
 const switching = ref(false), saving = ref(false), reading = ref(false), polling = ref(false)
+const exporting = ref(false)
 const status = ref(''), report = ref(''), host = ref(''), warning = ref('')
 const labels = computed(() => (Object.keys(channels) as Channel[]).filter(k => prefs.value[k]).map(k => channels[k]))
 const errors: Record<string,string> = {
@@ -175,7 +177,7 @@ async function verifyPlayer(id: number, player: string, rescan = true) {
 const watch = marketSchedule(
   idle => track.active && !track.hasWorld() ? Promise.resolve(false) : sameWorld(idle),
   reason => poll(reason),
-  () => !valid(session.value) || polling.value || reading.value || !!preview.value || props.resetting || track.scanning,
+  () => !valid(session.value) || polling.value || reading.value || exporting.value || !!preview.value || props.resetting || track.scanning,
   () => journalTrace()('enhanced_watch_stable'),
   () => track.period,
   track.scan,
@@ -345,6 +347,31 @@ async function acceptPlayer(id: number, player: string) {
   const message = changed ? '已切换手账 · UID ' + player : restored ? '已恢复上次设置，增强辅助已开启' : '已开启'
   notices.show(switchLog, 'enhanced', message + '\n' + (labels.value.length ? '自动上传 ' + labels.value.join('、') : '自动上传已关闭'))
   switchLog('enhanced_ready')
+}
+async function syncWebsite() {
+  const id = session.value, uid = playerUid.value, marks = props.marks
+  if (!valid(id) || !playerReady.value || exporting.value || props.resetting) return
+  exporting.value = true
+  const log = journalTrace()
+  log('enhanced_site_start')
+  notices.show(log, 'sync', '正在准备网站手账', true)
+  let message: string
+  try {
+    const token = await encodeWebsiteJournal(marks)
+    if (!token) throw 'empty'
+    if (!await verifyPlayer(id,uid) || props.journalUid !== uid || props.marks !== marks || props.resetting) throw 'stale'
+    log('enhanced_site_open')
+    await invoke('open_journal_import', {token})
+    log('enhanced_site_requested')
+    message = '请在浏览器确认导入，合并到网站本机手账'
+  } catch (e) {
+    const code = e === 'empty' || e === 'stale' || e === 'browser' ? e : 'invalid'
+    log(`enhanced_site_${code}`)
+    message = { empty:'没有可同步到网站的图鉴标记', stale:'手账已变化，请重新同步',
+      browser:'无法打开默认浏览器，请检查浏览器设置', invalid:'网站手账生成失败，请核对本机数据' }[code]
+  } finally { exporting.value = false }
+  if (valid(id) && uid === playerUid.value) status.value = message
+  notices.show(log,'sync',message)
 }
 async function sync() {
   const id = session.value
@@ -566,10 +593,12 @@ onUnmounted(() => {
       <p v-if="qq.status" class="qq-status" role="status">{{ qq.status }}</p>
       <template v-if="qq.binding">
         <p v-if="qq.binding.offline" role="status">离线验证有效至 {{ new Date(qq.binding.until).toLocaleString('zh-CN', {hour12:false}) }}</p>
-        <button class="toggle" role="switch" :aria-checked="!!session" :disabled="switching || !isTauri() || saving || qq.sending" @click="toggle">增强辅助总开关<span /></button>
+        <button class="toggle" role="switch" :aria-checked="!!session" :disabled="switching || !isTauri() || saving || exporting || qq.sending" @click="toggle">增强辅助总开关<span /></button>
         <div class="sync-buttons">
-          <button class="primary" :disabled="!session || !playerReady || reading || polling || switching || resetting || qq.comparing || track.scanning" @click="sync">{{ reading ? '正在读取…' : '从游戏中同步到工具箱' }}</button>
-          <button class="soft" :disabled="!session || !canSend || reading || switching || resetting || qq.comparing || qq.sending" @click="qq.compare">{{ qq.comparing ? '正在对比…' : '同步到 Bot' }}</button>
+          <button class="primary" :disabled="!session || !playerReady || reading || exporting || polling || switching || resetting || qq.comparing || track.scanning" @click="sync">{{ reading ? '正在读取…' : '从游戏中同步到工具箱' }}</button>
+          <button class="soft" :disabled="!session || !canSend || reading || exporting || switching || resetting || qq.comparing || qq.sending" @click="qq.compare">{{ qq.comparing ? '正在对比…' : '同步到 Bot' }}</button>
+          <button class="soft" :disabled="!session || !playerReady || reading || exporting || switching || resetting || qq.comparing || qq.sending"
+            title="在默认浏览器预览并导入图鉴进度，不上传云端备份" @click="syncWebsite">{{ exporting ? '正在准备…' : '同步到网站' }}</button>
         </div>
         <p v-if="playerReady && !canSend" role="status">手账 UID {{ playerUid }} · 不同步到 Bot</p>
         <p v-if="status" role="status">{{ status }}</p>
@@ -704,6 +733,8 @@ details details { margin-left:8px }
 .panel, dialog { color: var(--ink); font-size: 13px; background: var(--paper-card); border: 1px solid var(--line-strong); border-radius: 16px; padding: 10px 14px }
 .panel { display: grid; gap: 6px }
 .sync-buttons { display:grid; grid-template-columns:1fr 1fr; gap:6px }
+.sync-buttons .primary { grid-column:1 / -1 }
+.sync-buttons .soft { min-height:34px }
 .interval { display:flex; align-items:center; justify-content:space-between }
 .interval input { width:70px; padding:3px 6px; border-radius:7px; border:1px solid var(--line-strong); background:var(--paper-card); color:var(--ink); font:inherit }
 .binding { display:flex; align-items:center; gap:10px; flex-wrap:wrap }

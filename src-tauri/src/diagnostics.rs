@@ -384,6 +384,11 @@ impl Metrics {
             | "enhanced_panel_creature_invalid" | "enhanced_panel_creature_copy_failed"
             | "enhanced_panel_cancelled" | "enhanced_panel_rejected" | "enhanced_panel_timeout"
             | "enhanced_panel_stale" | "enhanced_panel_copy_failed" => ("local_panel", "stop"),
+            "enhanced_site_start" => ("journal_site", "start"),
+            "enhanced_site_open" => ("journal_site", "applied"),
+            "enhanced_site_requested" => ("journal_site", "complete"),
+            "enhanced_site_empty" | "enhanced_site_stale" => ("journal_site", "stop"),
+            "enhanced_site_browser" | "enhanced_site_invalid" => ("journal_site", "failed"),
             "enhanced_track_scan" | "enhanced_track_on" => ("tracking", "start"),
             "enhanced_track_preferences" | "enhanced_track_alert" | "enhanced_track_map_changed"
             | "enhanced_track_skip_self_on" | "enhanced_track_skip_self_off"

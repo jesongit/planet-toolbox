@@ -105,23 +105,25 @@ impl Website {
 
 #[tauri::command]
 fn open_website(site: Website) -> Result<(), &'static str> {
+    site.open(launch_browser)
+}
+
+fn launch_browser(url: &str) -> isize {
     use std::ptr::{null, null_mut};
     use windows_sys::core::w;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
-    site.open(|url| {
-        let target: Vec<_> = url.encode_utf16().chain([0]).collect();
-        unsafe {
-            ShellExecuteW(
-                null_mut(),
-                w!("open"),
-                target.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            ) as isize
-        }
-    })
+    let target: Vec<_> = url.encode_utf16().chain([0]).collect();
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    }
 }
 
 struct HotkeyReady(bool);
@@ -330,6 +332,7 @@ fn main() {
             shop_buy::shop_buy_status,
             shop_buy::shop_buy_configure,
             share::upload_journal_backup,
+            share::open_journal_import,
             share::fetch_journal_backup
         ]))
         .setup(move |app| {
