@@ -7,6 +7,7 @@ type UnlockIO = {
   take: (token: number) => Promise<ArrayBuffer>
   scan: (frame: ArrayBuffer) => Promise<UnlockResult>
   readable: () => Promise<boolean>
+  readError?: () => string
   valid: (token: number) => Promise<boolean>
   finish: (token: number, message: string, outcome: Outcome, identity: string, confirmed: boolean) => Promise<boolean>
   marks: () => Marks
@@ -125,7 +126,7 @@ export function createAutoUnlock(io: UnlockIO, now = () => performance.now()) {
       }
     } catch {
       outcome = failure === expired ? 'expired' : 'error'
-      message = failure
+      message = failure === readError ? io.readError?.() || readError : failure
       if (active === task && failure === readError) {
         previous = { token, time, identity, observation: '', initial: 0, consumed: true }
       }

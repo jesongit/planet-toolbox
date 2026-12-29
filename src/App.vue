@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import CaptureResult from './components/CaptureResult.vue'
@@ -24,8 +24,12 @@ import { checkPlanetData, planet } from './planet-update'
 import { parsePreferences, preferencesKey, savedSettingsValid } from './preferences'
 import PinButton from './components/PinButton.vue'
 import ItemIcon from './components/ItemIcon.vue'
+import ItemSummary from './components/ItemSummary.vue'
+import { mayRestoreMaster } from './enhanced-master'
 import MarkButtons from './components/MarkButtons.vue'
 import { useJournal } from './components/useJournal'
+import { journalProfileKey, selectJournalKey } from './components/journalAccounts'
+import { journalTrace } from './journal-actions'
 import { createNotice } from './notice'
 import { useOfferContact } from './offer-contact'
 import { nextSettingsPage, type SettingsPage } from './settings-pages'
@@ -85,9 +89,13 @@ watch(prefs, value => {
   try { localStorage.setItem(preferencesKey, JSON.stringify(value)) }
   catch { notify('偏好仅在本次运行生效') }
 }, { deep: true })
-const { ready, journalReady, marks, gameRecord, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset, applyGame } = useJournal(notify)
-const journalLoaded = ref(false)
-void journalReady.then(ok => { journalLoaded.value = ok })
+const waitForPlayer = native && mayRestoreMaster()
+const { ready, account, accountWarning, boundUid, selectPlayer, journalProfile, profileChanged, currentPlayer, mayRecordProfile, readable, marks, gameRecord,
+  fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset, applyGame } = useJournal(notify, waitForPlayer)
+provide(selectJournalKey, selectPlayer)
+provide(journalProfileKey, journalProfile)
+window.addEventListener('shop-profile', profileChanged)
+const boundJournal = computed(() => !!account.value && account.value.uid === boundUid.value)
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
 const { navigate, islandView, hybridView, initialSpecies, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
@@ -98,6 +106,7 @@ watch(tab, (next, previous) => {
   if (previous === 'settings' && next !== previous) document.querySelector<HTMLDialogElement>('.backup-panel dialog[open]')?.close()
 })
 const { contactBusy, copyContact } = useOfferContact({
+  account: () => account.value,
   copy: value => navigator.clipboard.writeText(value),
   remember, notify, local: showToast,
   visit: code => invoke<void>('visit_planet', { code }),
@@ -279,7 +288,11 @@ const autoUnlock = createAutoUnlock({
   available: () => availableForCapture() && !manual.busy(),
   take: token => invoke<ArrayBuffer>('auto_unlock_take', { token }),
   scan: frame => scanFrame(frame, true),
-  readable: () => journalReady,
+  readable,
+  readError: () => {
+    journalTrace()('account_blocked')
+    return accountWarning.value
+  },
   valid: token => invoke<boolean>('auto_unlock_valid', { token }),
   finish: (token, message, outcome, identity, confirmed) =>
     invoke<boolean>('auto_unlock_finish', { token, message, outcome, identity, confirmed }),
@@ -289,7 +302,8 @@ const autoUnlock = createAutoUnlock({
 const manual = createManualCapture({
   available: availableForCapture,
   run: async (token, current, task) => {
-    const valid = async () => current() && await invoke<boolean>('codex_valid', { token }) && current()
+    const scope = account.value
+    const valid = async () => current() && await invoke<boolean>('codex_valid', { token }) && current() && scope === account.value
     autoUnlock.cancel()
     const frame = await invoke<ArrayBuffer>('capture_codex', { token })
     if (!current()) return ''
@@ -297,6 +311,8 @@ const manual = createManualCapture({
     const identity = scanProfile(frame)
     if (identity) {
       task.outcome = 'profile_failed'
+      if ('uid' in identity && (!mayRecordProfile(identity.uid) || !await currentPlayer()))
+        return '正在使用其他手账，已保留设置里的个人信息'
       if (!('pixels' in identity)) {
         if (!await valid()) return ''
         if ('starCode' in identity) task.outcome = 'profile'
@@ -317,14 +333,23 @@ const manual = createManualCapture({
     }
     const scan = await scanFrame(frame, false)
     if (!current()) return ''
-    if ('tab' in scan) return publishOnce(task, scan, readProfile(), (profile, ids, names) =>
-      invoke('publish_shop', { token, profile, ids, names }))
+    if ('tab' in scan) {
+      if (scope !== account.value || !boundJournal.value || !await currentPlayer()) {
+        task.outcome = 'shop_skipped'
+        return accountWarning.value || '当前手账与发布账号不同，未上架'
+      }
+      return publishOnce(task, scan, readProfile(), (profile, ids, names) =>
+        invoke('publish_shop', { token, profile, ids, names }))
+    }
     task.outcome = 'read_failed'
-    const readable = await journalReady
+    const available = await readable()
     if (!current()) return ''
-    if (!readable) throw Error(warning.value || '手账读取失败')
+    if (!available || !scope || scope !== account.value) {
+      journalTrace()(scope ? 'account_stale' : 'account_blocked')
+      throw Error(accountWarning.value || '手账已切换，请重新录入')
+    }
     const result = mergeScan(scan, marks.value)
-    const page = JSON.stringify(scan)
+    const page = JSON.stringify([scope.uid, scan])
     if (result.changed) {
       task.outcome = 'save_failed'
       if (!await restore(result.marks, true, valid, 'manual-capture', result.removed)) throw Error(warning.value || '手账保存失败')
@@ -349,6 +374,10 @@ function cancelCaptures() {
 }
 watch(() => update.installing, installing => { if (installing) cancelCaptures() }, { flush: 'sync' })
 watch(resetting, active => { if (active) cancelCaptures() }, { flush: 'sync' })
+watch(account, () => {
+  autoUnlock.cancel()
+  lastCapture.value = ''
+}, { flush: 'sync' })
 async function beforeExit() {
   exiting = true
   cancelCaptures()
@@ -430,6 +459,7 @@ onUnmounted(() => {
   cancelCaptures()
   unlisten.forEach(stop => stop())
   window.removeEventListener('keydown', keys)
+  window.removeEventListener('shop-profile', profileChanged)
   void notify('')
 })
 </script>
@@ -452,10 +482,10 @@ onUnmounted(() => {
       <nav aria-label="主菜单">
         <button v-for="(label, id) in tabs" :key="id" :aria-pressed="tab === id" @click="navigate(id); focusSearch()">{{ label }}<span v-if="id === 'settings' && available" aria-label="有新版本" style="color:var(--blue-ink)"> •</span></button>
       </nav>
-      <Tools ref="tools" v-show="tab === 'tools'" :visible="windowVisible && tab === 'tools'" :resetting="resetting" :marks="marks"
-        :can-share="journalLoaded && !warning" :apply-game="applyGame" :game-record="gameRecord" @notify="notify" />
-      <Daily v-if="tab === 'daily'" ref="daily" />
-      <Settings v-if="settingsLoaded" :visible="windowVisible && tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
+      <Tools ref="tools" v-show="tab === 'tools'" :wait-for-player="waitForPlayer" :visible="windowVisible && tab === 'tools'" :resetting="resetting" :marks="marks"
+        :account="account" :account-warning="accountWarning" :can-share="boundJournal && !warning" :apply-game="applyGame" :game-record="gameRecord" @notify="notify" />
+      <Daily v-if="tab === 'daily'" ref="daily" :key="account?.uid" :account="account" :account-warning="accountWarning" @notify="notify" />
+      <Settings v-if="settingsLoaded" :journal-uid="account?.uid ?? ''" :account-warning="accountWarning" :visible="windowVisible && tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
         v-model:page="settingsPage" :preview-reset="previewReset" :gdi="gdi" :gdi-busy="gdiBusy" @gdi="syncGdi(!gdi.enabled)"
         :island-enabled="islandEnabled" :island-busy="islandBusy" @island="syncIsland(!islandEnabled)"
         :native="native" :pinned="pinned" :busy="busy" @pin="pin" :status="status" :refreshing="refreshing" @theme="switchTheme" @save-opacity="saveOpacity" @refresh="refresh" />
@@ -486,8 +516,9 @@ onUnmounted(() => {
             <button aria-label="下一页" :disabled="page + 1 >= pages" @click="move((page + 1) * pageSize); focusSearch()">›</button>
           </div>
         </div>
-        <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
-        <section class="results" ref="results" aria-label="搜索结果">
+        <div v-if="warning || accountWarning" class="warning" role="alert">{{ warning || accountWarning }}</div>
+        <div v-else-if="account && !boundJournal" class="warning" role="status">当前手账 · UID {{ account.uid }}</div>
+        <section class="results" ref="results" :key="account?.uid" aria-label="搜索结果">
           <article v-for="(card, i) in visible" :key="card.key" :class="{ selected: selected?.key === card.key, clickable: tab === 'quick' }" @click="selectResult($event, card, page * pageSize + i)">
             <template v-for="(item, part) in card.parts ?? [card]" :key="item.key">
               <Islands v-if="item.kind === 'islands'" :explore="false" :result-id="item.id" :show-seeds="query.includes('种子')">
@@ -502,18 +533,7 @@ onUnmounted(() => {
                 <div class="entry">
                   <ItemIcon v-if="!part || item.kind === 'creatures' || item.kind === 'cooking'" :item="item" :value="valueOf(item)"
                     @badge="index = page * pageSize + i; record(item, $event, 'badge')" />
-                  <span class="copy" :class="{ creature: item.kind === 'creatures' }">
-                    <strong><em v-if="tab === 'quick' && item.kind !== 'hybrids'">{{ labelOf(item) }}</em>{{ part ? '' : item.name }}<span v-if="item.friend?.birthday" class="birthday">生日 {{ item.friend.birthday }}</span></strong>
-                    <template v-if="item.creature">
-                      <em v-if="item.creature.region">{{ item.creature.region }}</em>
-                      <small v-if="item.creature.source">{{ item.creature.source }}</small>
-                      <small v-if="item.creature.limits" class="extra">{{ item.creature.limits }}</small>
-                    </template>
-                    <template v-else-if="!item.friend">
-                      <small>{{ item.kind === 'cooking' ? item.info[0].split(' · ')[0] : item.info[0] }}</small>
-                      <small v-if="item.extra && !item.targets && !item.slots?.length" class="extra">{{ item.extra }}</small>
-                    </template>
-                  </span>
+                  <ItemSummary :item="item" :secondary="!!part" :prefix="tab === 'quick' && item.kind !== 'hybrids' ? labelOf(item) : undefined" />
                 </div>
                 <button v-if="item.kind === 'hybrids'" class="soft" :aria-label="`查看${item.name}`" @click="activateResult(item)">查看</button>
                 <MarkButtons v-if="item.max && !item.targets" :item="item" :value="valueOf(item)" @mark="index = page * pageSize + i; mark(item, $event)" />

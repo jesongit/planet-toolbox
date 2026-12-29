@@ -1,6 +1,7 @@
 import { onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { backupProfile, encodeJournal, profileUnchanged, type Marks } from './backup.ts'
 import { readLocalProfile } from './shop-publish.ts'
+import { validAccount } from './records.ts'
 import { journalTrace } from './journal-actions.ts'
 import type { enhancedNotices } from './enhanced-notice.ts'
 import { botPreview, type BotJournal } from './qq-sync.ts'
@@ -23,6 +24,7 @@ type Options = {
   items: Item[]
   bind(args: { uid: string }): Promise<{ code: string; expires_in: number }>
   cancelBind(args: { uid: string }): Promise<void>
+  accounts(args: { exclude: string[] }): Promise<string[]>
   verify(args: { uid: string }): Promise<{ offline: boolean; expires_in: number }>
   preview(args: { session: number; uid: string }): Promise<BotJournal>
   sync(args: { session: number; uid: string; revision: string; token: string; extras?: CollectionExtras }): Promise<void>
@@ -35,6 +37,7 @@ const errors = {
   profile: '请核对昵称和星空码，两项都可以留空',
   journal: '手账暂不可用，请先核对本机记录',
   changed: '个人信息或手账已变化，请重新核对',
+  account_changed: '游戏账号已变化，请重新核对手账',
   storage: '无法读写本机 QQ 群设置，请检查存储',
   disabled: '增强辅助已关闭',
   invalid_request: '请核对 UID 和个人信息',
@@ -62,7 +65,7 @@ const errors = {
 }
 const reason = (e: unknown): keyof typeof errors =>
   typeof e === 'string' && Object.hasOwn(errors, e) ? e as keyof typeof errors : 'unknown'
-const validUid = (uid: string) => /^[0-9]{9}$/.test(uid) && uid !== '000000000'
+const validUid = (uid: unknown): uid is string => typeof uid === 'string' && /^[0-9]{9}$/.test(uid) && uid !== '000000000'
 
 export function useQqGroup(options: Options) {
   const binding = shallowRef<Binding>()
@@ -100,34 +103,29 @@ export function useQqGroup(options: Options) {
   }
   function invalid(error: unknown) {
     if (error !== 'invalid_binding' && error !== 'unbound') return false
+    const rejected = binding.value?.uid
     withdraw()
     finish()
+    if (rejected && started) void verify(rejected)
     return true
   }
   function verified() {
     const saved = binding.value
-    return saved && saved.until > Date.now() && readLocalProfile()?.uid === saved.uid ? saved.uid : ''
+    return saved && saved.until > Date.now() && validAccount(uid) && readLocalProfile()?.uid === uid ? saved.uid : ''
   }
   function profileChanged() {
     const current = readLocalProfile()?.uid
     if (current === uid) return
     uid = current
     status.value = ''
-    const hadBinding = !!binding.value
-    withdraw()
+    if (prepared || comparing.value) clearComparison()
     if (draft.value) {
       if (pending.value || command.value) void options.cancelBind({ uid: draft.value.uid }).catch(() => {})
       finish()
       stop(log, 'changed')
     }
-    if (hadBinding) {
-      const trace = journalTrace()
-      trace('enhanced_qq_account_changed')
-      try {
-        if (uid !== undefined) localStorage.removeItem(key)
-        feedback(trace, '账号已变化，增强辅助已停用')
-      } catch { stop(trace, 'storage') }
-    }
+    journalTrace()('enhanced_qq_account_changed')
+    if (!validAccount(uid)) return withdraw()
     if (started) void verify()
   }
   let started = false
@@ -137,20 +135,49 @@ export function useQqGroup(options: Options) {
     return verify()
   }
   // 只信任原生端校验的设备凭据与离线期限。本地存储只提供用户选择。
-  async function verify() {
-    if (!uid || !validUid(uid) || !alive) return
-    const account = uid, id = ++generation, trace = command.value ? log : journalTrace()
-    const start = Date.now()
+  async function verify(rejected?: string) {
+    if (!validAccount(uid) || !alive || pending.value) return
+    const personal = uid, id = ++generation, claiming = !!command.value
+    const trace = claiming ? log : journalTrace()
     clearTimeout(verifyTimer)
     trace('enhanced_qq_verify')
-    const current = () => id === generation && alive && readLocalProfile()?.uid === account
+    const current = () => id === generation && alive && readLocalProfile()?.uid === personal
     try {
-      const result = await options.verify({ uid: account })
+      // 认领时仅接受此次申请的 UID。正常启动和续期只核实本机持有的凭据。
+      let account = '', until = 0, offline = false
+      const preferred = claiming ? draft.value?.uid : binding.value?.uid ?? personal
+      const tried = new Set<string>(rejected ? [rejected] : [])
+      let failure: unknown = 'unbound'
+      const check = async (candidate: string | undefined) => {
+        if (!validUid(candidate) || tried.has(candidate) || !current()) return
+        tried.add(candidate)
+        const start = Date.now()
+        try {
+          const result = await options.verify({ uid:candidate })
+          if (typeof result?.offline !== 'boolean' || !Number.isSafeInteger(result.expires_in) ||
+              result.expires_in <= 0 || result.expires_in > 86400) throw 'unknown'
+          until = start + result.expires_in * 1000
+          if (until <= Date.now() || (claiming && result.offline)) throw 'invalid_binding'
+          account = candidate
+          offline = result.offline
+        } catch (error) {
+          if (claiming) throw error
+          if (failure === 'unbound' || (error !== 'unbound' && error !== 'invalid_binding')) failure = error
+        }
+      }
+      await check(preferred)
+      if (!account && !claiming && current()) {
+        const candidates = await options.accounts({ exclude:[...tried] })
+        if (!Array.isArray(candidates)) throw 'storage'
+        for (const other of candidates) {
+          if (!current()) return
+          await check(other)
+          if (account) break
+        }
+      }
       if (!current()) return
-      if (typeof result?.offline !== 'boolean' || !Number.isSafeInteger(result.expires_in) ||
-          result.expires_in <= 0 || result.expires_in > 86400) throw 'unknown'
-      const until = start + result.expires_in * 1000
-      if (until <= Date.now()) throw 'invalid_binding'
+      if (!account) throw failure
+      if (account !== personal) trace('enhanced_qq_fallback')
       const old = binding.value
       let fertilizer = old?.fertilizer ?? false
       let unreadable = false
@@ -161,7 +188,7 @@ export function useQqGroup(options: Options) {
           else {
             const saved = JSON.parse(raw)
             if (typeof saved?.uid !== 'string' || !validUid(saved.uid) || typeof saved.fertilizer !== 'boolean') throw Error()
-            fertilizer = saved.uid !== account || saved.fertilizer
+            fertilizer = saved.fertilizer
           }
           trace(fertilizer ? 'enhanced_qq_on' : 'enhanced_qq_off')
         } catch {
@@ -169,12 +196,12 @@ export function useQqGroup(options: Options) {
           trace('enhanced_qq_storage')
         }
       }
-      binding.value = { uid: account, offline: result.offline, until, fertilizer }
-      trace(result.offline ? 'enhanced_qq_offline' : 'enhanced_qq_verified')
-      if (command.value && !result.offline) {
+      binding.value = { uid: account, offline, until, fertilizer }
+      trace(offline ? 'enhanced_qq_offline' : 'enhanced_qq_verified')
+      if (claiming) {
         finish()
         feedback(trace, '已核实 QQ 群绑定')
-      } else if (!old || old.offline !== result.offline) {
+      } else if (!old || old.uid !== account || old.offline !== offline) {
         status.value = ''
       }
       if (unreadable) feedback(trace, '群提醒设置无法读取，已暂停群内肥料提醒')
@@ -186,22 +213,25 @@ export function useQqGroup(options: Options) {
         end('enhanced_qq_expired')
         feedback(end, '绑定验证已过期，增强辅助已停用')
       }, until - Date.now())
-      verifyTimer = setTimeout(verify, Math.min(result.offline ? 60000 : 300000, until - Date.now()))
+      verifyTimer = setTimeout(verify, Math.min(offline ? 60000 : 300000, until - Date.now()))
     } catch (e) {
       if (!current()) return
       const code = reason(e)
-      if (code === 'pending') {
+      if (code === 'pending' && claiming) {
         if (command.value && expired()) return
         if (hint.value !== errors.pending) trace('enhanced_qq_pending')
         hint.value = errors.pending
         verifyTimer = setTimeout(verify, 4000)
         return
       }
-      const previous = !!binding.value || !!draft.value
+      const previous = !!binding.value || claiming
       binding.value = undefined
-      if (invalid(code)) {
+      if (code === 'invalid_binding' || code === 'unbound') {
+        withdraw()
+        if (claiming) finish()
         if (previous) stop(trace, code)
         else trace(`enhanced_qq_${code}`)
+        if (claiming) void recoverBinding(personal)
       } else {
         if (previous && status.value !== errors[code]) stop(trace, code)
         else trace(`enhanced_qq_${code}`)
@@ -220,6 +250,14 @@ export function useQqGroup(options: Options) {
     draft.value = { uid }
     feedback(log, '绑定前请核对 UID')
   }
+  async function recoverBinding(account: string) {
+    const id = generation, trace = log, message = status.value
+    try { await options.cancelBind({ uid: account }) }
+    catch { if (id === generation) stop(trace, 'storage'); return }
+    if (id !== generation || !alive || draft.value || !started) return
+    await verify()
+    if (alive && !draft.value && generation === id + 1 && !status.value) status.value = message
+  }
   async function cancel() {
     if (!draft.value) return
     const account = draft.value.uid
@@ -232,10 +270,7 @@ export function useQqGroup(options: Options) {
     feedback(log, message)
     if (abandon) {
       withdraw()
-      const id = generation
-      try { await options.cancelBind({ uid: account }) }
-      catch { if (id === generation) stop(log, 'storage'); return }
-      if (id === generation) void verify()
+      await recoverBinding(account)
     }
   }
   function expired() {
@@ -243,9 +278,9 @@ export function useQqGroup(options: Options) {
     const account = draft.value?.uid
     withdraw()
     finish()
-    if (account) void options.cancelBind({ uid: account }).catch(() => log('enhanced_qq_storage'))
     log('enhanced_qq_expired')
     feedback(log, '临时码已过期，请重新获取')
+    if (account) void recoverBinding(account)
     return true
   }
   async function issue() {
@@ -275,6 +310,7 @@ export function useQqGroup(options: Options) {
       if (draft.value !== current) return
       finish()
       stop(log, error)
+      await recoverBinding(current.uid)
     }
   }
   async function copy() {
@@ -441,9 +477,10 @@ export function useQqGroup(options: Options) {
     if (binding.value) options.show(trace, 'qq', '群提醒服务连接失败，请重启工具箱')
   }
   window.addEventListener('shop-profile', profileChanged)
-  watch(options.session, id => {
-    if (!id && (prepared || comparing.value)) {
+  watch([options.session, options.canShare], ([id, share]) => {
+    if ((!id || !share) && (prepared || comparing.value) && !sending.value) {
       syncLog('enhanced_qq_cancelled')
+      status.value = ''
       clearComparison()
     }
   }, { flush: 'sync' })

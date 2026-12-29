@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
+import { computed, inject, onMounted, ref, watch, watchEffect } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { digits, duration, readReminder, startReminder, type Reminder } from '../fertilizer'
-import { flushRecords, reminderRecord } from '../records'
+import { digits, duration } from '../fertilizer'
+import type { AccountTools } from '../records'
+import { useAccountReminder } from './useAccountReminder'
+import { bindMessage, selectJournalKey } from './journalAccounts'
 import TimeWheel from './TimeWheel.vue'
 import AutoCooking from './AutoCooking.vue'
 import ShopTools from './ShopTools.vue'
@@ -17,12 +19,14 @@ import { update } from '../updates'
 import { useCookingStatus } from '../cooking-status'
 
 const enhancedAvailable = ref(false)
+const selectJournal = inject(selectJournalKey)!
 const pages = computed(() => enhancedAvailable.value ? ['常规', '优化', '增强'] : ['常规', '优化'])
 onMounted(async () => {
   if (isTauri()) enhancedAvailable.value = await invoke<boolean>('enhanced_available').catch(() => false)
+  if (props.waitForPlayer && !enhancedAvailable.value) void selectJournal()
 })
 const page = ref('常规')
-const props = defineProps<{ visible: boolean; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
+const props = defineProps<{ waitForPlayer: boolean; account?: AccountTools; accountWarning?: string; visible: boolean; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
 const emit = defineEmits<{ notify: [text: string] }>()
 const experience = useExperience(invoke)
 const cooking = useCookingStatus(invoke)
@@ -52,10 +56,16 @@ watch([() => update.startupFinished, () => props.visible], ([started, visible], 
   })
 }, { immediate: true })
 
-const state = ref(readReminder(null))
-const warning = ref('')
-const busy = ref(true)
 const hours = ref(0), minutes = ref(30)
+const { state, warning, busy, syncReminder, change } = useAccountReminder({
+  account: () => props.account,
+  resetting: () => props.resetting,
+  select,
+  notify: text => emit('notify', text),
+  schedule: async deadline => { if (isTauri()) await invoke('fertilizer_set', { deadline }) },
+  listen: async confirm => isTauri() ? listen<number>('fertilizer-confirmed', e => { void confirm(e.payload) }) : () => {},
+})
+defineExpose({ busy, syncReminder })
 const now = ref(Date.now())
 const seconds = computed(() => Math.max(0, Math.ceil(((state.value.deadline ?? 0) - now.value) / 1000)))
 const due = computed(() => new Date(state.value.deadline ?? 0).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }))
@@ -69,66 +79,6 @@ function select(n: number) {
   hours.value = Math.floor(n / 60)
   minutes.value = n % 60
 }
-async function save(next: Reminder) {
-  state.value = await reminderRecord.update(() => next)
-  warning.value = ''
-}
-async function schedule(deadline: number | null) {
-  if (isTauri()) await invoke('fertilizer_set', { deadline })
-}
-async function syncReminder() {
-  state.value = reminderRecord.read()
-  select(state.value.recent[0] ?? 30)
-  await schedule(state.value.deadline)
-  warning.value = ''
-}
-defineExpose({ busy, syncReminder })
-let stop: (() => void) | undefined
-onMounted(async () => {
-  try {
-    await reminderRecord.settled()
-    state.value = reminderRecord.read()
-    select(state.value.recent[0] ?? 30)
-  } catch {
-    warning.value = '暂时无法读取肥料发酵提醒，已保留原记录。'
-    return
-  }
-  try {
-    if (isTauri()) stop = await listen<number>('fertilizer-confirmed', async e => {
-      if (props.resetting) await flushRecords()
-      if (e.payload !== state.value.deadline) return
-      busy.value = true
-      try { await save({ ...state.value, deadline: null }) }
-      catch { warning.value = '无法保存确认状态，重启后可能再次提醒。' }
-      finally { busy.value = false }
-    })
-    if (state.value.deadline) await schedule(state.value.deadline)
-  } catch {
-    warning.value = '提醒服务连接失败，请重启工具箱。'
-    emit('notify', warning.value)
-    return
-  }
-  busy.value = false
-})
-onUnmounted(() => stop?.())
-async function change(n: number | null) {
-  if (props.resetting || busy.value) return
-  busy.value = true
-  try {
-    const next = n === null ? { ...state.value, deadline: null } : startReminder(state.value.recent, n)
-    const previous = state.value
-    await save(next)
-    try { await schedule(next.deadline) }
-    catch {
-      try { await save(previous) }
-      catch { warning.value = '提醒服务连接失败，请重启后核对已保存的提醒。'; return }
-      warning.value = '提醒服务连接失败，已恢复之前的记录。'
-      return
-    }
-    if (n !== null) select(n)
-  } catch { warning.value = '提醒保存失败，请检查本机数据和权限后重试。' }
-  finally { busy.value = false }
-}
 </script>
 <template>
   <section class="utilities" aria-label="工具">
@@ -138,7 +88,11 @@ async function change(n: number | null) {
     <div class="tool-content">
       <div v-show="page === '常规'">
         <h2>肥料发酵提醒</h2>
-        <div class="card">
+        <div v-if="!account" class="card">
+          <p role="status">{{ accountWarning || bindMessage }}</p>
+          <p v-if="warning" role="alert">{{ warning }}</p>
+        </div>
+        <div v-else :key="account.uid" class="card">
           <template v-if="state.deadline">
             <div class="countdown">
               <small>{{ due }} 提醒</small>
@@ -165,8 +119,8 @@ async function change(n: number | null) {
         <Gather v-if="visible && page === '优化'" :experience="experience" />
         <Experience :experience="experience" @notify="emit('notify', $event)" />
       </div>
-      <Enhanced v-if="enhancedAvailable" v-show="page === '增强'" :marks="marks" :apply-game="applyGame" :resetting="resetting"
-        :can-share="canShare" :game-record="gameRecord" :deadline="state.deadline" />
+      <Enhanced v-if="enhancedAvailable" v-show="page === '增强'" :wait-for-player="waitForPlayer" :marks="marks" :apply-game="applyGame" :resetting="resetting"
+        :journal-uid="account?.uid ?? ''" :can-share="canShare" :game-record="gameRecord" :deadline="state.deadline" />
     </div>
   </section>
 </template>

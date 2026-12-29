@@ -12,6 +12,7 @@ const old = { marks: { [key]: 1 }, fixed: [key], recent: [other] }
 const grass = stars => ({ name: fish.name, stars })
 const rainbow = stars => ({ name: trout.name, stars })
 const updates = []
+const owner = JSON.stringify({ uid: '001234567' })
 let raw, write, timer, now, failIsland
 const events = new EventTarget()
 globalThis.isTauri = true
@@ -26,6 +27,7 @@ globalThis.window = Object.assign(events, {
         updates.push(structuredClone(args))
         return
       }
+      if (command === 'read_record' && args.name === 'journal-owner') return owner
       if (command === 'read_record') return args.name === 'journal' ? raw : null
       assert.equal(command, 'write_record')
       assert.equal(args.name, 'journal')
@@ -36,7 +38,9 @@ globalThis.window = Object.assign(events, {
   },
 })
 globalThis.document = new EventTarget()
-Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem() {} } })
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  getItem: key => key === 'xingjian.toolbox.shop.profile' ? owner : null, setItem() {},
+} })
 const { useJournal, readJournal } = await import('../src/components/useJournal.ts')
 const settle = () => new Promise(resolve => setImmediate(resolve))
 function open(t) {

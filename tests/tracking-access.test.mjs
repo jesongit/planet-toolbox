@@ -146,18 +146,51 @@ test('手动复查时绑定失效立即停用，无绑定或组件销毁后不�
   assert.equal(calls.length,3)
 })
 
-test('临时授权只在本机到期，之后仍按原来的 06:00 检查',async t=>{
-  const {access,state,calls,messages,advance}=await setup(t,grant(10000,2200),grant())
+test('临时授权到期后立即核对其他账号，无权才关闭，之后仍按 06:00 检查',async t=>{
+  const {access,state,calls,messages,advance}=await setup(t,grant(10000,2200),{...denied,refreshInMs:7800},grant())
   await advance(2199)
   assert.equal(access.current(),true)
   await advance(1)
   assert.equal(access.allowed,false)
-  assert.equal(calls.length,1)
+  assert.equal(calls.length,2)
   assert.match(messages[0].message,/到期/)
   assert.equal(state.revoked,1)
   await advance(7800)
   assert.equal(access.allowed,true)
+  assert.equal(calls.length,3)
+})
+
+test('到期或被拒时先暂停，切到另一份有效授权不重置偏好，拒绝期间不放行',async t=>{
+  const other={...grant(),fallback:true}, pending=Promise.withResolvers()
+  const {access,state,calls,messages,advance,events,flush}=await setup(t,grant(day,50),pending.promise,other)
+  await advance(50)
+  assert.equal(access.current(),false)
+  pending.resolve(other)
+  await flush()
+  assert.ok(access.current())
+  assert.equal(access.rejected('tracking_denied'),true)
+  assert.equal(access.allowed,false)
+  await flush()
+  assert.ok(access.current())
+  assert.equal(state.revoked,0)
+  assert.equal(state.granted,1)
+  assert.equal(calls.length,3)
+  assert.deepEqual(messages,[])
+  assert.equal(events.filter(x=>x.action==='enhanced_grant_fallback').length,2)
+})
+
+test('复查给出许可后立即再次被拒会暂停一分钟，不循环发送授权请求',async t=>{
+  const {access,calls,advance,flush}=await setup(t,grant(),grant(),denied)
+  access.rejected('tracking_denied')
+  await flush()
+  assert.ok(access.allowed)
+  access.rejected('tracking_denied')
+  assert.equal(access.current(),false)
+  await advance(59999)
   assert.equal(calls.length,2)
+  await advance(1)
+  assert.equal(calls.length,3)
+  assert.equal(access.current(),false)
 })
 
 test('补查跨日休眠，阻止旧授权读数，重复唤起合并为同一次请求',async t=>{
@@ -190,7 +223,7 @@ test('拒绝后保持隐藏，旧版本无接口、畸形响应和网络故障�
 })
 
 test('日切失败后暂停，重连立即复查；撤权仅影响追踪，不重复请求或清除绑定',async t=>{
-  const {access,calls,state,messages,advance,flush}=await setup(t,grant(10000),'network','timeout',grant())
+  const {access,calls,state,messages,advance,flush}=await setup(t,grant(10000),'network','timeout',grant(),denied)
   await advance(10000)
   assert.equal(access.allowed,false)
   assert.match(messages[0].message,/暂停/)
@@ -203,7 +236,8 @@ test('日切失败后暂停，重连立即复查；撤权仅影响追踪，不�
   assert.equal(access.rejected('send_failed'),false)
   assert.equal(access.rejected('tracking_denied'),true)
   assert.equal(access.allowed,false)
-  assert.equal(calls.length,4)
+  await flush()
+  assert.equal(calls.length,5)
   assert.equal(state.uid,'001234567')
   assert.equal(state.revoked,1)
   assert.match(messages[2].message,/撤销/)

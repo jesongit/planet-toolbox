@@ -38,6 +38,7 @@ function setup(t, overrides = {}) {
     bind: async args => { requests.push(args); return code },
     items: [{ key:'creatures:41001', kind:'creatures', name:'三色锦鲤', id:'41001', max:4 }],
     verify: async () => ({offline:false,expires_in:86400}),
+    accounts: async () => [],
     cancelBind: async () => {},
     preview: async () => snapshot(),
     sync: async () => {},
@@ -66,6 +67,77 @@ function setup(t, overrides = {}) {
 function snapshot(marks={}, nickname=profile.nick) {
   return {ok:true, revision:'a'.repeat(64), profile:{uid:profile.uid, nickname, starCode:profile.starCode}, marks}
 }
+
+test('个人 B 使用已核实的 A，候选去重逐个验证，B 的资料不能预览或上传给 A',async t=>{
+  const checks=[], requests=[]
+  const other='001234568', revoked='001234569'
+  const {qq,create,events}=setup(t,{
+    accounts:async({exclude})=>{
+      assert.deepEqual(exclude,[other])
+      return [other,'000000000',revoked,revoked,profile.uid]
+    },
+    verify:async({uid})=>{
+      checks.push(uid)
+      if(uid===profile.uid)return {offline:true,expires_in:3600}
+      throw uid===other?'unbound':'invalid_binding'
+    },
+    preview:async args=>requests.push(args),sync:async args=>requests.push(args),
+  })
+  saveProfile({...profile,uid:other})
+  const app=create()
+  await app.start()
+  assert.equal(qq.binding,undefined)
+  assert.deepEqual(checks,[other,revoked,profile.uid])
+  assert.equal(app.verified(),profile.uid)
+  assert.equal(app.binding.offline,true)
+  await app.compare()
+  await app.sync()
+  assert.deepEqual(requests,[])
+  assert.ok(events.some(x=>x.action==='enhanced_qq_fallback'))
+  assert.doesNotMatch(JSON.stringify(events),/00123456|TEST0001/)
+  await app.verify()
+  assert.equal(checks.length,4)
+  assert.equal(checks.at(-1),profile.uid)
+})
+
+test('当前绑定被撤销时改用另一份真实凭据，无可用候选后关闭，清空个人 UID 不能继续使用',async t=>{
+  const other='001234568'
+  const good=new Set([profile.uid,other])
+  const {qq}=setup(t,{accounts:async()=>[profile.uid,other],verify:async({uid})=>{
+    if(!good.has(uid))throw 'invalid_binding'
+    return {offline:false,expires_in:3600}
+  }})
+  await qq.start()
+  assert.equal(qq.verified(),profile.uid)
+  good.delete(profile.uid)
+  await qq.verify()
+  assert.equal(qq.verified(),other)
+  good.clear()
+  await qq.verify()
+  assert.equal(qq.verified(),'')
+  good.add(other)
+  await qq.verify()
+  saveProfile({...profile,uid:''})
+  window.dispatchEvent(new Event('shop-profile'))
+  assert.equal(qq.binding,undefined)
+})
+
+test('重新申请失败恢复原有设备资格，不能把其他账号当成新认领成功',async t=>{
+  const {qq,options,messages}=setup(t,{accounts:async()=>[profile.uid]})
+  await qq.start()
+  options.verify=async({uid})=>{
+    if(uid!==profile.uid)throw 'unbound'
+    return {offline:false,expires_in:300}
+  }
+  saveProfile({...profile,uid:'001234568'})
+  window.dispatchEvent(new Event('shop-profile'))
+  options.bind=async()=>{throw 'network'}
+  qq.open()
+  await qq.issue()
+  assert.equal(qq.verified(),profile.uid)
+  assert.match(qq.status,/无法连接/)
+  assert.ok(!messages.some(x=>x.message?.includes('已核实 QQ 群绑定')))
+})
 
 test('实测分数单独变化也要确认，原始字段随同一份手账提交，不能跨 UID 或覆盖缺项', async t => {
   const sent = []
@@ -209,6 +281,7 @@ test('认领轮询自动验证，过期、换号和撤销后不再处理旧状�
   qq.open()
   await qq.issue()
   t.mock.timers.tick(2500)
+  await nextTick()
   await nextTick()
   assert.equal(qq.binding.uid,profile.uid)
   let abandoned
@@ -378,7 +451,7 @@ test('肥料到期只发送一次，提前、过时、取消、停用和重新�
   assert.equal(state.deadline, end)
 })
 
-test('群通知结果不明不自动重试，不影响本机确认，新一轮可独立提醒，换号清除关联', async t => {
+test('群通知未确认不重试，更换个人 UID 保留设备绑定，已撤销的倒计时不再投递', async t => {
   const { qq, db, options, bind, start, elapse, events, state } = setup(t)
   let calls = 0
   options.notify = async () => { calls++; throw calls === 1 ? 'send_timeout' : 'recipient_unavailable' }
@@ -394,9 +467,10 @@ test('群通知结果不明不自动重试，不影响本机确认，新一轮�
   assert.match(qq.status, /重新绑定/)
   assert.ok(!events.some(e => e.action === 'enhanced_qq_sent'))
   start()
+  state.deadline = null
   saveProfile({ ...profile, uid:'001234568' })
   window.dispatchEvent(new Event('shop-profile'))
-  assert.equal(qq.binding, undefined)
+  assert.equal(qq.verified(), profile.uid)
   assert.equal(db.has(prefs), false)
   await qq.due(elapse())
   assert.equal(calls,2)

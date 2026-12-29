@@ -127,11 +127,34 @@ fn enhanced_trace_only_includes_known_stages() {
 }
 
 #[test]
+fn account_switch_logs_are_opt_in_and_exclude_identifiers() {
+    let replay = |m: &Metrics| {
+        for action in ["account_load", "account_migrated", "account_saved_uid", "account_player",
+            "account_loaded", "account_unbound", "account_pending", "account_stale", "account_blocked",
+            "account_daily", "account_reminder", "account_saved", "account_read_failed",
+            "account_write_failed", "account_schedule_failed", "account_001234567", "account_user_secret"] {
+            m.record_journal(99, action, 14);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 15);
+    assert!(rows.iter().all(|r| r["stage"] == "account" && r["run_id"] == 99));
+    assert_eq!(rows[4]["event"], "complete");
+    assert_eq!(rows[7]["event"], "stop");
+    assert_eq!(rows[13]["event"], "failed");
+    assert!(!json!(rows).to_string().contains("001234567"));
+}
+
+#[test]
 fn master_preference_log_never_includes_account_or_storage_values() {
     let replay = |m: &Metrics| {
         for reason in [
             "load", "off", "enable", "saved", "disable", "read_failed", "write_failed",
-            "restore", "restored", "001234567", "key_xingjian.toolbox",
+            "restore", "restored", "pending", "switch", "player",
+            "001234567", "key_xingjian.toolbox",
         ] {
             m.record_journal(91, &format!("enhanced_master_{reason}"), 12);
         }
@@ -140,12 +163,31 @@ fn master_preference_log_never_includes_account_or_storage_values() {
     replay(&off);
     assert_eq!(off.drain(), json!({}));
     let rows = event_log("journal", replay);
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 12);
     assert!(rows.iter().all(|r| r["stage"] == "enhanced_master" && r["run_id"] == 91));
     assert_eq!(rows[3]["event"], "applied");
     assert_eq!(rows[5]["event"], "failed");
     assert_eq!(rows[6]["event"], "failed");
     assert_eq!(rows[8]["event"], "complete");
+    assert_eq!(rows[10]["event"], "start");
+    assert_eq!(rows[11]["reason"], "enhanced_master_player");
+    assert_eq!(rows[11]["event"], "applied");
+    let stops = event_log("journal", |m| {
+        m.record_journal(92, "enhanced_account_changed", 1);
+        m.record_journal(93, "enhanced_journal_mismatch", 2);
+    });
+    assert_eq!(stops.len(), 2);
+    assert!(stops.iter().all(|r| r["event"] == "stop"));
+    let fallback = event_log("journal", |m| {
+        m.record_journal(94, "enhanced_qq_fallback", 1);
+        m.record_journal(95, "enhanced_grant_recheck", 2);
+        m.record_journal(95, "enhanced_grant_fallback", 3);
+        m.record_journal(95, "enhanced_grant_fallback_001234567", 4);
+    });
+    assert_eq!(fallback.len(), 3);
+    assert_eq!(fallback[0]["stage"], "qq");
+    assert_eq!(fallback[1]["event"], "start");
+    assert_eq!(fallback[2]["event"], "applied");
 }
 
 #[test]

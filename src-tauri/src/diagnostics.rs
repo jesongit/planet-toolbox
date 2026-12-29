@@ -350,12 +350,20 @@ impl Metrics {
             return;
         }
         let (stage, event) = match action {
-            "enhanced_master_load" | "enhanced_master_enable" | "enhanced_master_disable" => ("enhanced_master", "start"),
-            "enhanced_master_restore" | "enhanced_master_saved" => ("enhanced_master", "applied"),
+            "account_load" | "account_daily" | "account_reminder" => ("account", "start"),
+            "account_migrated" | "account_saved_uid" | "account_player" => ("account", "applied"),
+            "account_saved" | "account_loaded" => ("account", "complete"),
+            "account_unbound" | "account_stale" | "account_pending" | "account_blocked" => ("account", "stop"),
+            "account_read_failed" | "account_write_failed" | "account_schedule_failed" => ("account", "failed"),
+            "enhanced_master_load" | "enhanced_master_enable" | "enhanced_master_disable"
+            | "enhanced_master_switch" => ("enhanced_master", "start"),
+            "enhanced_master_restore" | "enhanced_master_saved" | "enhanced_master_pending"
+            | "enhanced_master_player" => ("enhanced_master", "applied"),
             "enhanced_master_off" | "enhanced_master_restored" => ("enhanced_master", "complete"),
             "enhanced_master_read_failed" | "enhanced_master_write_failed" => ("enhanced_master", "failed"),
             "enhanced_grant_start" | "enhanced_grant_enable" | "enhanced_grant_daily"
-            | "enhanced_grant_retry" => ("tracking_access", "start"),
+            | "enhanced_grant_retry" | "enhanced_grant_recheck" => ("tracking_access", "start"),
+            "enhanced_grant_fallback" => ("tracking_access", "applied"),
             "enhanced_grant_allowed" => ("tracking_access", "complete"),
             "enhanced_grant_denied" | "enhanced_grant_expired" | "enhanced_grant_unbound"
             | "enhanced_grant_boundary" | "enhanced_grant_timeout" | "enhanced_grant_network"
@@ -387,12 +395,12 @@ impl Metrics {
             "enhanced_track_sent" | "enhanced_track_unchanged" | "enhanced_track_suppressed"
             | "enhanced_track_self_skipped"
             | "enhanced_track_skipped" | "enhanced_track_off" | "enhanced_track_individual_seen" => ("tracking", "complete"),
-            "enhanced_account_mismatch" => ("enhanced", "stop"),
+            "enhanced_account_changed" | "enhanced_journal_mismatch" => ("enhanced", "stop"),
             "enhanced_qq_verify" | "enhanced_qq_preview" => ("qq", "start"),
             "enhanced_qq_verified" | "enhanced_qq_offline" | "enhanced_qq_unchanged"
             | "enhanced_qq_saved" | "enhanced_qq_unbound" => ("qq", "complete"),
             "enhanced_qq_pending" | "enhanced_qq_compared" | "enhanced_qq_sync_post"
-            | "enhanced_qq_extras" | "enhanced_qq_marks_only" => ("qq", "applied"),
+            | "enhanced_qq_extras" | "enhanced_qq_marks_only" | "enhanced_qq_fallback" => ("qq", "applied"),
             "enhanced_qq_conflict" | "enhanced_qq_invalid_binding" => ("qq", "stop"),
             "enhanced_qq_prompt" | "enhanced_qq_toggle" | "enhanced_qq_due" => ("qq", "start"),
             "enhanced_qq_encode" | "enhanced_qq_bind_post" | "enhanced_qq_issued"

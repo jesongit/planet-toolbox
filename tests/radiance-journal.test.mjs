@@ -5,6 +5,12 @@ import { uploadBackup, importMarks, mergeMarks, readMarks, shareCount } from '..
 import { journalEntries } from '../src/catalog-core.ts'
 
 const storage = new Map()
+test.beforeEach(() => {
+  storage.clear()
+  const owner = JSON.stringify({ uid: '00123' })
+  storage.set('xingjian.toolbox.shop.profile', owner)
+  storage.set('xingjian.toolbox.journal.owner.v1', owner)
+})
 Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   getItem: key => storage.get(key) ?? null,
   setItem: (key, value) => storage.set(key, value),
@@ -41,7 +47,6 @@ test('本机焕彩按 4 保存，重开保留其他进度、固定和最近，�
 })
 
 test('自动焕彩仅可新增已确认键，重开保留且不能顺带授予其他生物焕彩', async () => {
-  storage.clear()
   const state = useJournal(() => {})
   await state.ready
   const source = { radiantKey: fish.key }
@@ -54,7 +59,6 @@ test('自动焕彩仅可新增已确认键，重开保留且不能顺带授予�
 })
 
 test('仅手动录入显式清除的未解锁项可移除焕彩，取消保存和无关缺项保留原记录', async () => {
-  storage.clear()
   const state = useJournal(() => {})
   await state.ready
   assert.ok(await state.restore(radiant, true, undefined, 'manual-capture'))
@@ -82,7 +86,6 @@ test('UID 同步支持 v6 焕彩和菜肴四星，显式确认后可写入焕彩
   await assert.rejects(readMarks('00123', async () => forged), /无效/)
   assert.deepEqual(importMarks({}, radiant).next, radiant)
   assert.deepEqual(mergeMarks({ [fish.key]: 3 }, radiant), radiant)
-  storage.clear()
   const state = useJournal(() => {})
   assert.equal(await state.ready, true)
   assert.equal(await state.restore(incoming, true), false)

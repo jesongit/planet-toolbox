@@ -5,20 +5,30 @@ import { ratingBadge } from '../src/catalog-core.ts'
 const fish = { kind: 'creatures', key: 'creatures:41001', name: '三色锦鲤', max: 4 }
 const dish = { kind: 'cooking', key: 'cooking:2110024', name: '时鱼汤', max: 4 }
 const events = []
+const owner = JSON.stringify({ uid: '001234567' })
+function badgeEvents() {
+  assert.doesNotMatch(JSON.stringify(events), /001234567/)
+  for (const event of events) assert.deepEqual(Object.keys(event).sort(), ['action', 'elapsedMs', 'runId'])
+  return events.filter(event => !event.action.startsWith('account_'))
+}
 let raw, fail
 globalThis.isTauri = true
 globalThis.window = { __TAURI_INTERNALS__: {
   async invoke(cmd, args) {
     if (cmd === 'journal_event') return events.push(args)
     if (cmd === 'island_creatures') return
+    if (cmd === 'read_record' && args.name === 'journal-owner') return owner
     if (cmd === 'read_record') return args.name === 'journal' ? raw : null
     assert.equal(cmd, 'write_record')
+    assert.equal(args.name, 'journal')
     if (fail) throw Error('full')
     assert.equal(args.expected, raw)
     raw = args.data
   },
 } }
-Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem() {} } })
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  getItem: key => key === 'xingjian.toolbox.shop.profile' ? owner : null, setItem() {},
+} })
 const { useJournal } = await import('../src/components/useJournal.ts')
 test.beforeEach(() => {
   events.length = 0
@@ -50,13 +60,14 @@ test('普通点星不能授予四星，徽章点击需核对三星状态，保�
     assert.ok(await reopened.record(item, 0, 'badge'))
     assert.deepEqual(JSON.parse(raw).marks, {})
   }
+  const badges = badgeEvents()
+  assert.equal(badges.length, 12)
   for (const [index, action] of ['badge_max', 'badge_perfect'].entries()) {
-    assert.deepEqual(events.slice(index * 6, index * 6 + 6).map(x => x.action),
+    assert.deepEqual(badges.slice(index * 6, index * 6 + 6).map(x => x.action),
       [action, 'badge_stale', action, 'badge_saved', action, 'badge_saved'])
   }
-  for (const [i, event] of events.entries()) {
-    assert.deepEqual(Object.keys(event).sort(), ['action', 'elapsedMs', 'runId'])
-    assert.equal(event.runId, events[i - i % 2].runId)
+  for (const [i, event] of badges.entries()) {
+    assert.equal(event.runId, badges[i - i % 2].runId)
   }
 })
 
@@ -74,5 +85,5 @@ test('排队期间状态变化或保存失败不会授予四星，日志区分�
   assert.equal(await state.record(dish, 4, 'badge'), false)
   assert.equal(state.marks.value[dish.key], 3)
   assert.equal(JSON.parse(raw).marks[dish.key], 3)
-  assert.deepEqual(events.map(x => x.action), ['badge_perfect', 'badge_stale', 'badge_perfect', 'badge_unsaved'])
+  assert.deepEqual(badgeEvents().map(x => x.action), ['badge_perfect', 'badge_stale', 'badge_perfect', 'badge_unsaved'])
 })

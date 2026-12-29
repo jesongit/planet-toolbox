@@ -1,15 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, proxyRefs, ref, shallowRef, watch as observe } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, proxyRefs, ref, shallowRef, watch as observe } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { items, journalKey } from '../model'
 import { journal } from '../runtime-data'
-import { readLocalProfile } from '../shop-publish'
 import { journalTrace } from '../journal-actions'
 import { marketSchedule } from '../enhanced-schedule'
 import { enhancedNotices } from '../enhanced-notice'
 import { panelHotkey, panelKeyIssue, useLocalPanel } from '../enhanced-panel'
-import { masterEnabled, switchMaster, type MasterAction } from '../enhanced-master'
+import { confirmMasterPlayer, masterEnabled, switchMaster, type MasterAction } from '../enhanced-master'
 import { useQqGroup } from '../qq-group'
 import { useTracking } from './useTracking'
 import type { Sighting } from '../enhanced-track'
@@ -20,14 +19,18 @@ import type { GameRecord } from '../collection-extras'
 import CollectionChanges from './CollectionChanges.vue'
 import { channels, history, readSettings, uploads, type Channel, type World, type WorldReceipt, type Request } from '../enhanced-market'
 import type { Marks, useJournal } from './useJournal'
+import { journalProfileKey, selectJournalKey } from './journalAccounts'
 
-const props = defineProps<{ resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; deadline: number | null; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
+const props = defineProps<{ waitForPlayer:boolean; journalUid: string; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; deadline: number | null; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
+const selectJournal = inject(selectJournalKey)!
+const journalProfile = inject(journalProfileKey)!
 const notices = enhancedNotices(args => invoke('enhanced_notice', args))
 const prefsKey = 'xingjian.toolbox.enhanced.v1'
 const receiptsKey = prefsKey + '.receipts'
 const prefs = ref(readSettings(null))
 const choices = ref(readSettings(null))
 const session = ref(0)
+const playerUid = ref('')
 const prompt = ref<HTMLDialogElement>()
 const dialog = ref<HTMLDialogElement>()
 const preview = shallowRef<SyncPreview>()
@@ -40,27 +43,38 @@ const errors: Record<string,string> = {
   profile: '无法确认玩家身份', world: '等待房主与场景一致', code: '请先在游戏打开我的星空码', changed: '数据有变化，请重试',
   invalid: '这批商品或报价未被接受', limited: '发布过于频繁，请稍后再试', conflict: '星笺已有不同报价',
   unavailable: '行情接口不可用，请检查 Bot 版本', network: '无法连接 Bot', timeout: '请求超时，请核对市场', unknown: '未确认发布结果，请核对市场', storage: '本机记录不可用',
-  invalid_binding: '群绑定已失效，请重新绑定', account_mismatch: '游戏账号与绑定 UID 不一致，增强辅助已停用',
+  invalid_binding: '群绑定已失效，请重新绑定', account_changed: '游戏账号已变化，正在重新核对手账',
+  journal_mismatch: '当前手账与游戏玩家不符，请等待切换完成后重试',
 }
 let disposed = false, restored = false
 const qqDialog = ref<HTMLDialogElement>()
 const botDialog = ref<HTMLDialogElement>()
 const qq = proxyRefs(useQqGroup({
   session: () => valid(session.value) ? session.value : 0,
-  deadline: () => props.deadline,
+  deadline: () => playerUid.value && props.journalUid === playerUid.value ? props.deadline : null,
   marks: () => props.marks,
   gameRecord: () => props.gameRecord,
-  canShare: () => props.canShare,
+  canShare: () => props.canShare && !!playerUid.value && props.journalUid === playerUid.value,
   resetting: () => props.resetting,
   items,
   bind: args => invoke('enhanced_qq_bind', args),
   cancelBind: args => invoke('enhanced_qq_cancel', args),
+  accounts: args => invoke('enhanced_qq_accounts', args),
   verify: args => invoke('enhanced_qq_status', args),
   preview: args => invoke('enhanced_qq_preview', args),
-  sync: args => invoke('enhanced_qq_sync', args),
+  sync: async args => {
+    if (!await verifyPlayer(args.session, args.uid) || !canSend.value) throw 'account_changed'
+    return invoke('enhanced_qq_sync', args)
+  },
   notify: args => invoke('enhanced_qq_notify', args),
   show: notices.show,
 }))
+const playerReady = computed(() => !!playerUid.value && props.journalUid === playerUid.value)
+const canSend = computed(() => playerReady.value && props.canShare && props.journalUid === qq.binding?.uid)
+observe(session, id => {
+  // 启用到首次核实之间暂停录入。无论主动或自动关闭，均回到设置 UID。
+  void selectJournal(id ? '' : undefined)
+}, { flush:'sync' })
 const access = proxyRefs(useTrackingAccess({
   account: () => qq.binding?.uid ?? '',
   offline: () => !!qq.binding?.offline,
@@ -98,6 +112,16 @@ observe(() => qq.draft, draft => {
   else qqDialog.value?.close()
 }, { flush: 'post' })
 let stopDue: (() => void) | undefined
+let starting = true
+async function startBinding() {
+  try {
+    await qq.start()
+    await restoreMaster()
+  } finally {
+    starting = false
+    if (props.waitForPlayer && !disposed && !session.value) void selectJournal()
+  }
+}
 onMounted(async () => {
   if (!isTauri()) return
   void startBinding()
@@ -108,10 +132,9 @@ onMounted(async () => {
   } catch { if (!disposed) qq.listenerFailed() }
 })
 let syncLog = journalTrace(), switchLog = journalTrace()
-async function startBinding() {
-  const initial = readLocalProfile()?.uid
-  await qq.start()
-  if (disposed || !initial || initial !== qq.verified() || qq.draft || session.value || switching.value) return
+async function restoreMaster() {
+  const initial = qq.verified()
+  if (disposed || !initial || qq.draft || session.value || switching.value) return
   switchLog = journalTrace()
   switchLog('enhanced_master_load')
   try {
@@ -124,19 +147,47 @@ async function startBinding() {
   }
   await setEnabled('restore')
 }
-const sameWorld = () => invoke<boolean>('enhanced_watch',{session:session.value})
+const identityOnly = () => !!playerUid.value && !labels.value.length && !track.active
+let identityTimer: ReturnType<typeof setTimeout> | undefined
+let lastPlayer = ''
+// 与行情和追踪共用已有的身份核对。长扫描间隔、等待确认或行情退避时仍能发现换号。
+function armIdentityCheck(id: number, player: string) {
+  clearTimeout(identityTimer)
+  if (valid(id) && player) identityTimer = setTimeout(() => void verifyPlayer(id, player), 5500)
+}
+async function sameWorld(idle = false) {
+  const id = session.value, player = playerUid.value
+  const same = await invoke<boolean>('enhanced_watch', { session:id, identityOnly:idle, ...(idle && {expectedPlayer:player}) })
+  if (!valid(id) || player !== playerUid.value) return false
+  if (same) armIdentityCheck(id, player)
+  return same
+}
+async function verifyPlayer(id: number, player: string, rescan = true) {
+  if (!valid(id) || playerUid.value !== player) return false
+  if (await sameWorld(true).catch(() => false)) return true
+  if (valid(id) && playerUid.value === player) {
+    journalTrace()('enhanced_account_changed')
+    pausePlayer()
+    if (rescan) schedule(0)
+  }
+  return false
+}
 const watch = marketSchedule(
-  () => track.active && !track.hasWorld() ? Promise.resolve(false) : sameWorld(),
+  idle => track.active && !track.hasWorld() ? Promise.resolve(false) : sameWorld(idle),
   reason => poll(reason),
   () => !valid(session.value) || polling.value || reading.value || !!preview.value || props.resetting || track.scanning,
   () => journalTrace()('enhanced_watch_stable'),
   () => track.period,
   track.scan,
   track.alignScan,
-  track.retryDelay,
+  delay => track.retryDelay(playerUid.value ? delay : Math.min(delay, 5000)),
+  identityOnly,
 )
 function disable() {
+  clearTimeout(identityTimer)
+  lastPlayer = ''
   restored = false
+  playerUid.value = ''
   watch.stop()
   track.reset()
   prompt.value?.close()
@@ -147,7 +198,10 @@ function disable() {
   session.value = 0
   void invoke('enhanced_switch', { enabled:false }).catch(() => journalTrace()('enhanced_failed'))
 }
-observe(() => qq.binding?.uid, uid => { if (!uid) disable() }, { flush: 'sync' })
+observe(() => qq.binding?.uid, (uid, old) => {
+  if (old) disable()
+  if (uid && !starting) void nextTick(restoreMaster)
+}, { flush: 'sync' })
 observe(() => access.allowed, () => {
   if (session.value && track.settings.enabled) schedule(0)
 }, { flush: 'sync' })
@@ -155,20 +209,25 @@ try { prefs.value = readSettings(localStorage.getItem(prefsKey)) }
 catch { warning.value = '读取上传设置失败，已暂停自动上传'; prefs.value = { crops:false, shop:false, consignments:false } }
 
 function failure(e: unknown, log: ReturnType<typeof journalTrace>) {
-  if (qq.invalid(e) || e === 'account_mismatch') {
+  const code = typeof e === 'string' && Object.hasOwn(errors,e) ? e : 'failed'
+  log(`enhanced_${code}`)
+  if (e === 'account_changed') {
+    pausePlayer()
+    schedule(0)
+  }
+  if (qq.invalid(e)) {
     disable()
     notices.show(log, 'enhanced', qq.status = errors[String(e)] ?? errors.invalid_binding)
   }
-  const code = typeof e === 'string' && Object.hasOwn(errors,e) ? e : 'failed'
-  log(`enhanced_${code}`)
   return errors[code] ?? (e instanceof Error ? e.message : '操作失败，请稍后重试')
 }
 function schedule(delay: number) {
-  if (!session.value || disposed || (!labels.value.length && !track.active)) watch.stop()
+  if (!session.value || disposed) watch.stop()
   else watch.start(delay)
 }
 function panelSchedule(opening: boolean) {
-  if (disposed || !valid(session.value) || (!track.active && !labels.value.length)) watch.stop()
+  if (disposed || !valid(session.value)) watch.stop()
+  else if (identityOnly()) schedule(0)
   else if (opening && !track.monitoring) schedule(0)
   else watch.retime(opening)
 }
@@ -219,24 +278,28 @@ async function setEnabled(action: MasterAction) {
       switchLog('enhanced_preferences')
     }
     const { id, saved } = await switchMaster(action, uid, () => !disposed && qq.verified() === uid,
-      on => invoke<number>('enhanced_switch', { enabled:on, uid }))
+      on => invoke<number>('enhanced_switch', { enabled:on, uid, manual:on && action === 'enable' }))
     // 自动恢复已随绑定发起启动检查。手动开启先暂停旧权限，普通功能无需等 Bot 回复。
     if (action === 'enable') void access.checkOnEnable()
+    playerUid.value = ''
+    clearTimeout(identityTimer)
+    lastPlayer = ''
     session.value = id
     status.value = report.value = host.value = ''
     notices.reset()
     if (!saved) {
       switchLog('enhanced_master_write_failed')
-      status.value = enabled ? '本次已开启，总开关设置未保存' : '本次已关闭，总开关设置未保存，重启后请核对'
-    } else if (!restoring) switchLog('enhanced_master_saved')
-    const summary = enabled
-      ? (restoring ? '已恢复上次设置，增强辅助已开启' : '已开启') + '\n' + (labels.value.length ? '自动上传 ' + labels.value.join('、') : '自动上传已关闭')
-      : '已关闭，停止读取游戏内存'
-    notices.show(switchLog, 'enhanced', status.value || summary)
-    if (restoring) switchLog('enhanced_master_restored')
-    switchLog(enabled ? 'enhanced_ready' : 'enhanced_disabled')
-    if (enabled) schedule(0)
-    else track.reset()
+      status.value = (enabled ? '本次已开启' : '本次已关闭') + '，总开关设置未保存，重启后请核对'
+    } else switchLog(restoring ? 'enhanced_master_restored' : 'enhanced_master_saved')
+    if (enabled) {
+      switchLog('enhanced_master_pending')
+      notices.show(switchLog, 'enhanced', status.value || '正在核对游戏账号')
+      schedule(0)
+      return
+    }
+    notices.show(switchLog, 'enhanced', status.value || '已关闭，停止读取游戏内存')
+    switchLog('enhanced_disabled')
+    track.reset()
   } catch (e) {
     restored = false
     if (!enabled) disable()
@@ -248,20 +311,62 @@ async function setEnabled(action: MasterAction) {
 function valid(id: number): boolean {
   return !!id && !disposed && !switching.value && session.value === id && !update.installing && !!qq.verified()
 }
+function pausePlayer() {
+  if (!playerUid.value) return
+  clearTimeout(identityTimer)
+  if (preview.value && !saving.value) {
+    preview.value = undefined
+    dialog.value?.close()
+    syncLog('enhanced_cancelled')
+    notices.show(syncLog, 'sync', '游戏账号待核实，已取消预览')
+  }
+  playerUid.value = ''
+  host.value = report.value = status.value = ''
+  track.reset()
+  void selectJournal('')
+}
+async function acceptPlayer(id: number, player: string) {
+  if (!valid(id)) throw 'disabled'
+  confirmMasterPlayer(qq.verified(), player)
+  armIdentityCheck(id, player)
+  if (playerUid.value === player) return
+  const changed = !!lastPlayer && lastPlayer !== player
+  if (changed) {
+    switchLog = journalTrace()
+    switchLog('enhanced_master_switch')
+    host.value = report.value = status.value = ''
+    track.reset()
+  }
+  lastPlayer = playerUid.value = player
+  const loaded = await selectJournal(player, () => verifyPlayer(id, player))
+  if (!valid(id) || playerUid.value !== player) throw 'disabled'
+  if (!loaded) throw 'storage'
+  switchLog('enhanced_master_player')
+  const message = changed ? '已切换手账 · UID ' + player : restored ? '已恢复上次设置，增强辅助已开启' : '已开启'
+  notices.show(switchLog, 'enhanced', message + '\n' + (labels.value.length ? '自动上传 ' + labels.value.join('、') : '自动上传已关闭'))
+  switchLog('enhanced_ready')
+}
 async function sync() {
   const id = session.value
   if (!valid(id) || reading.value || props.resetting) return
   reading.value = true
   syncLog = journalTrace()
   syncLog('enhanced_sync')
+  const expectedPlayer = playerUid.value
+  if (!playerReady.value) {
+    reading.value = false
+    status.value = failure('journal_mismatch', syncLog)
+    return notices.show(syncLog, 'sync', status.value)
+  }
   status.value = '正在读取个人信息和手账…'
   notices.show(syncLog, 'sync', status.value, true)
   try {
-    const game = await invoke<GameJournal>('enhanced_read', { session:id, sync:true, tracking:false, market:false })
+    const game = await invoke<GameJournal>('enhanced_read', { session:id, sync:true, tracking:false, market:false, expectedPlayer })
     if (!valid(id)) throw 'disabled'
-    if (game.profile.uid !== qq.verified()) throw 'account_mismatch'
-    const before = readLocalProfile()
+    if (game.profile.uid !== expectedPlayer || playerUid.value !== expectedPlayer || !playerReady.value) throw 'account_changed'
+    const before = journalProfile()
     if (!before) throw 'storage'
+    if (before.uid !== expectedPlayer) throw 'journal_mismatch'
     syncLog(game.visiting ? 'enhanced_sync_visit' : 'enhanced_sync_home')
     preview.value = syncPreview(game, before, props.marks, items, journal.codexAliases, journalKey, props.gameRecord)
     status.value = ''
@@ -300,7 +405,8 @@ async function save() {
   syncLog('enhanced_confirm')
   notices.show(syncLog, 'sync', '正在保存到本机', true)
   try {
-    await props.applyGame(draft, () => valid(id))
+    if (!await sameWorld(true)) throw 'account_changed'
+    await props.applyGame(draft, () => valid(id) && playerReady.value && playerUid.value === draft.profile.uid)
     status.value = `已同步 ${draft.total} 项` + (draft.extras.score === undefined ? '，保留原收藏值' : '，万象收藏值 ' + draft.extras.score)
     notices.show(syncLog, 'sync', '已保存到本机\n' + status.value)
     syncLog('enhanced_saved')
@@ -314,17 +420,19 @@ async function save() {
 async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
   const manual = reason === 'manual'
   const id = session.value
-  if (!valid(id) || (!labels.value.length && !track.active) || polling.value || reading.value || preview.value || props.resetting) return false
+  if (!valid(id) || polling.value || reading.value || preview.value || props.resetting) return false
   let captured = false, verified = false
   polling.value = true
   const log = journalTrace()
   log('enhanced_poll')
   log(`enhanced_read_${reason}`)
   if (manual) notices.show(log, 'market', '正在检查行情', true)
-  const current = () => valid(id) && (!!labels.value.length || track.active)
+  const current = () => valid(id) && !identityOnly()
   try {
     // 定时、手动和重试的整轮读取没有经过轻量探测。仅在确认仍是同一地图后允许短时保留旧帧。
     let switched = reason === 'switch'
+    if (switched && playerUid.value) await verifyPlayer(id, playerUid.value, false)
+    if (!valid(id)) throw 'disabled'
     if (!switched && panel.open && track.hasWorld()) {
       verified = await sameWorld().catch(() => false)
       if (!current()) throw 'disabled'
@@ -335,10 +443,20 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
       if (!current()) throw 'disabled'
     }
     const tracking = track.active && access.current()
-    if (!tracking && !labels.value.length) throw 'disabled'
+    if (!tracking && !labels.value.length) {
+      // 没有常驻任务时只核实玩家。
+      const { playerUid } = await invoke<Pick<World,'playerUid'>>('enhanced_read',
+        {session:id,sync:false,tracking:false,market:false,identityOnly:true})
+      await acceptPlayer(id, playerUid)
+      if (!identityOnly()) schedule(0)
+      log('enhanced_done')
+      return true
+    }
     const world = await invoke<World>('enhanced_read',{session:id,sync:false,tracking,market:!!labels.value.length})
-    if (!current()) throw 'disabled'
-    if (!world.visiting && world.profile.uid !== qq.verified()) throw 'account_mismatch'
+    if (!valid(id)) throw 'disabled'
+    if (world.visiting !== (world.profile.uid !== world.playerUid)) throw 'profile'
+    await acceptPlayer(id, world.playerUid)
+    if (identityOnly()) { log('enhanced_done'); return true }
     captured = true
     const { profile, visiting, gather } = world
     log(visiting ? 'enhanced_visit' : 'enhanced_home')
@@ -349,9 +467,10 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
       return true
     }
     const { marketItem } = await import('../market-directory')
+    if (!current() || !labels.value.length) throw 'disabled'
     const now = Date.now()
     const cache = history(localStorage.getItem(receiptsKey),now)
-    const { body, todo, goods, entries, available } = uploads(world,items,marketItem,now,cache,prefs.value)
+    const { body, todo, goods, entries, available } = uploads(world,items,marketItem,now,cache,prefs.value,qq.verified())
     host.value = [visiting ? '拜访' : '本岛', profile.nick, profile.uid, !visiting && profile.starCode,
       visiting && gather !== null ? (gather ? '采集已开' : '采集未开') : ''].filter(Boolean).join(' · ')
     const info = [prefs.value.crops && (world.prices ? '菜价 ' + entries.length : '菜价未读到'),
@@ -406,7 +525,16 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
   } catch (e) {
     if (!valid(id)) { log('enhanced_cancelled'); return false }
     if (access.rejected(e)) { log('enhanced_cancelled'); return false }
+    if (!captured && playerUid.value) await verifyPlayer(id, playerUid.value, false)
     const message = failure(e,log)
+    if (!captured && !playerUid.value && valid(id) && !['missing','access','busy','multiple','account_changed'].includes(String(e))) {
+      // 行情尚未就绪时先确认玩家，避免整份手账随行情退避。
+      try {
+        const identity = await invoke<Pick<World,'playerUid'>>('enhanced_read',
+          {session:id,sync:false,tracking:false,market:false,identityOnly:true})
+        await acceptPlayer(id, identity.playerUid)
+      } catch (error) { if (valid(id)) failure(error, log) }
+    }
     if (current()) {
       const trackingFailure = track.active && !captured
       const retained = trackingFailure && await track.worldFailed(log, e, message, verified)
@@ -420,6 +548,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
 }
 onUnmounted(() => {
   disposed = true
+  clearTimeout(identityTimer)
   stopDue?.()
   watch.stop()
   if (session.value) void invoke('enhanced_switch',{enabled:false}).catch(() => {})
@@ -429,7 +558,7 @@ onUnmounted(() => {
   <section aria-label="增强辅助">
     <div class="panel">
       <div class="binding">
-        <span v-if="qq.binding">UID {{ qq.binding.uid }}</span>
+        <span v-if="qq.binding">Bot UID {{ qq.binding.uid }}</span>
         <button class="soft" :disabled="switching || resetting || reading || qq.comparing || qq.sending" @click="qq.open">
           {{ qq.binding ? '重新绑定 QQ 群' : '绑定 QQ 群' }}
         </button>
@@ -439,9 +568,10 @@ onUnmounted(() => {
         <p v-if="qq.binding.offline" role="status">离线验证有效至 {{ new Date(qq.binding.until).toLocaleString('zh-CN', {hour12:false}) }}</p>
         <button class="toggle" role="switch" :aria-checked="!!session" :disabled="switching || !isTauri() || saving || qq.sending" @click="toggle">增强辅助总开关<span /></button>
         <div class="sync-buttons">
-          <button class="primary" :disabled="!session || reading || switching || resetting || qq.comparing || track.scanning" @click="sync">{{ reading ? '正在读取…' : '从游戏同步' }}</button>
-          <button class="soft" :disabled="!session || reading || switching || resetting || qq.comparing || qq.sending" @click="qq.compare">{{ qq.comparing ? '正在对比…' : '同步到 Bot' }}</button>
+          <button class="primary" :disabled="!session || !playerReady || reading || polling || switching || resetting || qq.comparing || track.scanning" @click="sync">{{ reading ? '正在读取…' : '从游戏中同步到工具箱' }}</button>
+          <button class="soft" :disabled="!session || !canSend || reading || switching || resetting || qq.comparing || qq.sending" @click="qq.compare">{{ qq.comparing ? '正在对比…' : '同步到 Bot' }}</button>
         </div>
+        <p v-if="playerReady && !canSend" role="status">手账 UID {{ playerUid }} · 不同步到 Bot</p>
         <p v-if="status" role="status">{{ status }}</p>
         <button class="toggle" role="switch" :disabled="!session || switching || !qq.listening"
           :aria-checked="!!session && qq.listening && qq.binding.fertilizer" @click="qq.toggle">QQ 群肥料提醒<span /></button>
@@ -525,7 +655,7 @@ onUnmounted(() => {
       <strong id="enhanced-title">重要提醒</strong>
       <p class="danger">开启后会读取游戏进程内存，可能导致封号，请慎用。</p>
       <p>Bot 会按房主 UID 从群资料补全缺失的星空码。上传到星布谷星笺后，房主昵称、UID、可用的星空码和行情会公开。知道 UID 的人可能读取对应的云端手账。</p>
-      <p>总开关会记住你的选择。下次启动时，同一账号通过绑定验证后会自动开启。</p>
+      <p>本机记住总开关。开启后手账自动跟随游戏账号，关闭后使用设置里的 UID。不同账号共用有效绑定与授权，手账分开保存。</p>
       <p>选择经 Bot 自动上传的内容。</p>
       <p v-if="qq.binding?.fertilizer && qq.listening">肥料发酵到期时会通知绑定的 QQ 群，群友可见。</p>
       <p v-if="access.allowed">焕彩和金色群提醒会公开房主 UID、可用的星空码、生物名称和大致方位。新图鉴和升星仅在本机显示。{{ track.settings.skipSelf ? '自己的星球仅在本机提醒。' : '' }}{{ track.monitoring ? '本次将恢复追踪。' : '' }}</p>
@@ -539,7 +669,7 @@ onUnmounted(() => {
         <strong id="game-preview">{{ preview.visiting ? '确认同步本人手账到本机' : '确认同步到本机' }}</strong>
         <p>{{ preview.profile.nick }} · UID {{ preview.profile.uid }}<template v-if="!preview.visiting"> · {{ preview.profile.starCode }}</template></p>
         <p v-if="preview.visiting">{{ preview.profile.starCode ? '星空码沿用本机记录 ' + preview.profile.starCode : '星空码未填写，本次保持为空' }}</p>
-        <p v-if="preview.previous.uid && preview.previous.uid !== preview.profile.uid" class="danger">将切换账号，并覆盖本机已核实的手账进度。</p>
+        <p v-if="preview.profile.uid !== qq.binding?.uid">只更新此 UID 的本机记录，保留原 Bot 绑定。</p>
         <p>已核实 {{ preview.counts.verified + preview.extras.verified }} 项</p>
         <p>新增 {{ preview.added }} · 提升 {{ preview.raised }} · 降级 {{ preview.lowered }} · 清除 {{ preview.cleared }}</p>
         <div class="changes" tabindex="0">

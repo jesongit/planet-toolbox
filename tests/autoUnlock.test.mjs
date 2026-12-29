@@ -24,6 +24,16 @@ function fixture(overrides = {}) {
   return Object.assign(state, createAutoUnlock(io, () => state.time))
 }
 
+test('未填写 UID 时明确提示且暂停自动写入，同一弹窗只提示一次', async () => {
+  const message = '请先在「设置 → 个人」填写 UID'
+  const f = fixture({readable:async() => false,readError:() => message})
+  await f.receive(1)
+  await f.receive(2)
+  assert.equal(f.saves,0)
+  assert.deepEqual(f.messages,[message])
+  assert.deepEqual(f.marks,{'other:99':1})
+})
+
 test('植物解锁只接收连续两帧同一条目，保留手账且不授星、不重复写', async () => {
   const f = fixture()
   const before = { 'creatures:1': 4, 'cooking:42': 4, 'furniture:1525': 1 }

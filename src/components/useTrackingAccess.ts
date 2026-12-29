@@ -3,7 +3,7 @@ import { journalTrace } from '../journal-actions.ts'
 import type { enhancedNotices } from '../enhanced-notice.ts'
 
 // 原生端以 Bot 的时间计算北京时间次日检查点及授权剩余时间。权限不落盘。
-export type TrackingAccess = { allowed: boolean; refreshInMs: number; expiresInMs: number | null }
+export type TrackingAccess = { allowed: boolean; refreshInMs: number; expiresInMs: number | null; fallback?: boolean }
 type Options = {
   account(): string
   offline(): boolean
@@ -26,6 +26,7 @@ export function useTrackingAccess(options: Options) {
   let generation = 0, pending = false, previous = false, retry = false, disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let start = 0, monotonic = 0, next = Infinity, expiry = Infinity
+  let lastDenied = -Infinity
   const elapsed = () => Math.max(Date.now() - start, performance.now() - monotonic)
   function schedule(delay: number, lifetime: number | null, failed = false) {
     start = Date.now()
@@ -49,7 +50,7 @@ export function useTrackingAccess(options: Options) {
     options.revoked()
     options.show(log, 'tracking', reason === 'expired' ? '授权已到期，追踪已停用' : '授权已撤销，追踪已停用')
   }
-  async function refresh(reason: 'start' | 'daily' | 'retry' | 'enable') {
+  async function refresh(reason: 'start' | 'daily' | 'retry' | 'enable' | 'recheck', loss: 'expired' | 'denied' = 'denied') {
     const uid = options.account()
     // 手动开启时权限可能刚变更。用新的查询取代更早发出的请求，迟到的结果由 generation 丢弃。
     if (!uid || disposed || (pending && reason !== 'enable')) return
@@ -66,7 +67,8 @@ export function useTrackingAccess(options: Options) {
       if (!current()) return log('enhanced_cancelled')
       if (!valid(data)) throw 'invalid'
       schedule(data.refreshInMs, data.expiresInMs)
-      if (!data.allowed) return stop('denied', log)
+      if (!data.allowed) return stop(loss, log)
+      if (data.fallback === true) log('enhanced_grant_fallback')
       if (!previous) options.granted()
       if (!previous && reason === 'enable') options.show(log, 'tracking', '已获得生物追踪授权')
       if (previous && recovering) options.show(log, 'tracking', '授权验证已恢复')
@@ -89,7 +91,7 @@ export function useTrackingAccess(options: Options) {
     if (disposed || !options.account() || pending) return
     const age = elapsed()
     if (age >= next) return void refresh(retry ? 'retry' : 'daily')
-    if (age >= expiry) stop('expired')
+    if (age >= expiry) return void refresh('recheck', 'expired')
     arm()
   }
   function online() {
@@ -104,13 +106,22 @@ export function useTrackingAccess(options: Options) {
     if (error !== 'tracking_denied' && error !== 'tracking_refresh') return false
     if (allowed.value) {
       if (error === 'tracking_refresh') void refresh('daily')
-      else stop('denied')
+      else if (performance.now() - lastDenied < minute) {
+        // 查询成功后立即再次被拒，不让重查与自动恢复循环触发。
+        allowed.value = false
+        journalTrace()('enhanced_grant_denied')
+        schedule(minute, null, true)
+      } else {
+        lastDenied = performance.now()
+        void refresh('recheck')
+      }
     }
     return true
   }
   watch(options.account, account => {
     clearTimeout(timer)
     generation++
+    lastDenied = -Infinity
     next = expiry = Infinity
     previous = pending = retry = allowed.value = false
     if (account) void refresh('start')

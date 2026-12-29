@@ -1,7 +1,7 @@
 // Automatic checks use the last verified world until its deadline or an address changes.
 // A generation also invalidates an in-flight probe when settings change or the user refreshes.
 export function marketSchedule(
-  sameWorld: () => Promise<boolean>,
+  sameWorld: (identityOnly: boolean) => Promise<boolean>,
   read: (reason: 'start' | 'switch' | 'timer' | 'retry') => Promise<boolean>,
   busy: () => boolean,
   stable: () => void,
@@ -9,6 +9,7 @@ export function marketSchedule(
   scan: () => Promise<void> = async () => {},
   alignScan: (delay: number) => number = delay => delay,
   retryDelay: (delay: number) => number = delay => delay,
+  identityOnly: () => boolean = () => false,
 ) {
   const refresh = 5 * 60_000
   const retry = [5000, 15000, 30000, 60000, 90000]
@@ -48,12 +49,15 @@ export function marketSchedule(
     const start = Date.now()
     lastStart = start
     let reason: Parameters<typeof read>[0] = failures ? 'retry' : deadline ? 'timer' : 'start'
-    if (deadline && Date.now() < deadline) {
-      const same = await sameWorld().catch(() => false)
+    const idle = identityOnly()
+    if (idle || (deadline && Date.now() < deadline)) {
+      const same = await sameWorld(idle).catch(() => false)
       if (id !== generation) return
       if (same) {
         if (!reported) stable()
         reported = true
+        // 只核实玩家时不触发定时行情复查或扫描，只有身份失效才需要重新读取。
+        if (idle) return next(id, interval())
         if (!busy()) await scan()
         return next(id, scanDelay(start))
       }

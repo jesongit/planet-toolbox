@@ -7,6 +7,7 @@ export type Channel = keyof typeof channels
 export type Settings = Record<Channel, boolean>
 export type Slot = { key: string; itemId: number; quantity: number; price: number; state: number; shiny: boolean }
 export type World = {
+  playerUid: string
   profile: Omit<Profile, 'starCode'> & { starCode?: string }; visiting: boolean; gather: boolean | null; goods: [number, number][]
   prices: [number, number][] | null; slots: Slot[] | null
 }
@@ -15,10 +16,10 @@ export type Request = { channel: Channel | 'sold'; id: string; body: Record<stri
 type Lookup = (section: Channel, id: string) => { price?: number | null } | undefined
 type Receipt = { key: string; id: string }
 export type History = { day: string; sent: Receipt[] }
-export function publicationProfile(world: World) {
+export function publicationProfile(world: World, boundUid = world.profile.uid) {
   const { uid, nick, starCode = '' } = world.profile
   if (!/^\d{1,20}$/.test(uid) || !nick.trim()) throw 'profile'
-  if (world.visiting || starCode === '') return { uid, nick }
+  if (world.visiting || uid !== boundUid || starCode === '') return { uid, nick }
   if (!/^[A-Z0-9]{8}$/.test(starCode)) throw 'code'
   return { uid, nick, starCode }
 }
@@ -33,8 +34,8 @@ export function history(raw: string | null, now: number): History {
   if (!Array.isArray(prev?.sent) || !prev.sent.every((x: Receipt) => typeof x?.key === 'string' && typeof x.id === 'string')) throw Error('回执记录损坏')
   return prev.day === day ? prev : { day, sent: [] }
 }
-export function uploads(world: World, items: Item[], lookup: Lookup, now: number, cache: History, enabled = readSettings(null)) {
-  const profile = publicationProfile(world)
+export function uploads(world: World, items: Item[], lookup: Lookup, now: number, cache: History, enabled = readSettings(null), boundUid = world.profile.uid) {
+  const profile = publicationProfile(world, boundUid)
   const { uid } = profile
   const period = shopPeriod(now).period, crop = cropPeriod(now).period
   const todo: { request: Request; keys: string[] }[] = []
@@ -56,7 +57,7 @@ export function uploads(world: World, items: Item[], lookup: Lookup, now: number
     if (!enabled[channel === 'sold' ? 'consignments' : channel]) return
     if (keys.length && keys.every(key => !seen.has(key))) todo.push({ request: { channel, body, id }, keys })
   }
-  if (entries.length) add('crops', { period: crop, entries, confirmReplace: !world.visiting },
+  if (entries.length) add('crops', { period: crop, entries, confirmReplace: !world.visiting && uid === boundUid },
     [JSON.stringify([uid, crop, entries])])
   if (goods.length) add('shop', { period, items: goods.map(itemId => ({ itemId, inside: true })) },
     [JSON.stringify([uid, period, goods])])

@@ -2,6 +2,7 @@
 import CaptureResult from './CaptureResult.vue'
 import { onUnmounted, ref, watch } from 'vue'
 import { editProfileField, readLocalProfile, saveProfile, profileError, type LocalProfile, type Profile } from '../shop-publish'
+import { validAccount } from '../records'
 const personal = ref(readLocalProfile())
 const uidDraft = ref(personal.value?.uid)
 const fields = [['nick', '发布昵称'], ['starCode', '星空码']] as const
@@ -16,6 +17,11 @@ onUnmounted(() => window.removeEventListener('shop-profile', refreshProfile))
 function editProfile(key: keyof Profile, event: Event) {
   const input = event.target as HTMLInputElement
   if (!personal.value || (event as InputEvent).isComposing) return
+  if (key === 'uid' && input.value.trim() && !validAccount(input.value.trim())) {
+    problem.value = 'UID 限 1–20 位数字，已保留原账号'
+    uidDraft.value = input.value = personal.value.uid
+    return
+  }
   if (!persist(editProfileField(personal.value, key, input.value))) input.value = personal.value[key]
   if (key === 'uid') uidDraft.value = personal.value.uid
 }
@@ -51,7 +57,7 @@ import type { Marks, SyncRestore } from '../backup'
 import StorageSettings from './StorageSettings.vue'
 import type { Preferences } from '../preferences'
 
-const props = defineProps<{ previewReset: () => ResetRequest; visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: SyncRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
+const props = defineProps<{ journalUid: string; accountWarning: string; previewReset: () => ResetRequest; visible: boolean; hotkey: boolean; cookingReady: boolean; captureReady: boolean; screenshotReady: boolean; lastCapture: string; marks: Marks; restore: SyncRestore; warning: string; native: boolean; pinned: boolean; busy: boolean; islandEnabled: boolean; islandBusy: boolean; gdi: { enabled: boolean; forced: boolean; readable: boolean }; gdiBusy: boolean; night: boolean; status: string; refreshing: boolean }>()
 const page = defineModel<SettingsPage>('page', { required: true })
 watch(() => props.visible && page.value, current => {
   if (current) journalTrace()(`settings_${current}`)
@@ -89,7 +95,8 @@ import { panelHotkey, panelKeyIssue } from '../enhanced-panel'
             <input v-model="uidDraft" type="text" inputmode="numeric" placeholder="未录入"
               @change="editProfile('uid', $event)" @keydown.enter="!$event.isComposing && ($event.target as HTMLInputElement).blur()" />
           </label>
-          <small v-if="personal.uid && uidDraft !== personal.uid" class="warning" role="alert">更换 UID 会清空昵称和星空码</small>
+          <small v-if="personal.uid && uidDraft !== personal.uid" class="warning" role="alert">更换 UID 会切换手账，清空昵称和星空码</small>
+          <small v-else-if="!personal.uid">填入 UID 或在游戏手机首页按 Alt+W 绑定手账</small>
           <small v-else>商店 Alt+W 会公开昵称、星空码、UID 和本页商品</small>
           <small v-if="problem" class="warning" role="alert">{{ problem }}</small>
         </template>
@@ -97,8 +104,10 @@ import { panelHotkey, panelKeyIssue } from '../enhanced-panel'
       </div>
       <h2>手账备份</h2>
       <div class="group">
-        <div v-if="warning" class="warning" role="alert">{{ warning }}</div>
-        <BackupPanel ref="backupPanel" v-if="personal" :marks="marks" :restore="restore" :personal="personal" :visible="visible && page === 'personal'" :warning="warning" :blocked="uidDraft !== personal.uid" />
+        <div v-if="warning || accountWarning" class="warning" role="alert">{{ warning || accountWarning }}</div>
+        <div v-else-if="journalUid !== personal?.uid" role="status">当前手账 UID {{ journalUid }}，请切回设置里的 UID 再备份。</div>
+        <BackupPanel ref="backupPanel" v-if="personal && journalUid && journalUid === personal.uid" :key="journalUid" :marks="marks" :restore="restore" :personal="personal" :visible="visible && page === 'personal'" :warning="warning"
+          :blocked="uidDraft !== personal.uid" />
       </div>
     </div>
     <div v-show="page === 'general'" class="settings-panel general-panel">
@@ -192,7 +201,7 @@ import { panelHotkey, panelKeyIssue } from '../enhanced-panel'
       </div>
       <template v-if="native">
         <h2>本机存储</h2>
-        <StorageSettings :visible="visible && page === 'about'" :installing="update.installing" :blocked="!!backupPanel?.busy" :preview-reset="previewReset" />
+        <StorageSettings :journal-uid="journalUid" :visible="visible && page === 'about'" :installing="update.installing" :blocked="!journalUid || !!backupPanel?.busy" :preview-reset="previewReset" />
       </template>
     </div>
   </section>

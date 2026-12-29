@@ -43,9 +43,11 @@ test('sync requires a current confirmation, updates both local records, and rest
   const { useJournal } = await import('../src/components/useJournal.ts')
   const { readLocalProfile } = await import('../src/shop-publish.ts')
   const saved = { marks:{'creatures:41001':4}, fixed:['creatures:41001'], recent:[] }
+  const previous = {uid:profile.uid,nick:'旧昵称',starCode:'PREV1234',recognizedNick:'旧昵称',reviewed:true}
+  db.set('xingjian.toolbox.shop.profile',JSON.stringify(previous))
   db.set(key,JSON.stringify(saved))
   const state = useJournal(()=>{})
-  await state.ready
+  assert.ok(await state.ready)
   const extras={score:12345,outfitIds:['1','2'],groups:{'design-cards':['101'],avatars:['5'],titles:['2'],suites:['1'],'tool-skins':['4']}}
   const preview = (source=extras) => syncPreview({profile,codex:[[41001,1000,1]],recipes:[],styles:[],achievements:[],extras:source},
     readLocalProfile(),state.marks.value,items,journal.codexAliases,journalKey,state.gameRecord.value)
@@ -55,10 +57,12 @@ test('sync requires a current confirmation, updates both local records, and rest
   fail=true
   await assert.rejects(state.applyGame(original,()=>true),/同步保存失败/)
   assert.equal(state.gameRecord.value,undefined)
-  assert.equal(readLocalProfile().uid,'')
+  assert.deepEqual(readLocalProfile(),previous)
   fail=false
   await state.applyGame(preview(),()=>true)
   assert.equal(readLocalProfile().uid,'01234')
+  assert.equal(readLocalProfile().nick,profile.nick)
+  assert.equal(readLocalProfile().starCode,profile.starCode)
   assert.equal(state.marks.value['creatures:41001'],1)
   assert.deepEqual(JSON.parse(db.get(key)).fixed,saved.fixed)
   await assert.rejects(state.applyGame(original,()=>true),/预览已失效/)
@@ -71,14 +75,14 @@ test('sync requires a current confirmation, updates both local records, and rest
   await state.restore({...state.marks.value,'creatures:41003':1},true)
   assert.deepEqual(readJournal(db.get(key)).gameRecord.extras,{...extras,score:0})
   const visit = syncPreview({visiting:true,profile:{...profile,nick:'本人新昵称',starCode:'UNTRUST1'},
-    codex:[],recipes:[],styles:[],achievements:[],extras:{score:12803}},
+    codex:[],recipes:[],styles:[],achievements:[],extras:{score:12345}},
     readLocalProfile(),state.marks.value,items,journal.codexAliases,journalKey,state.gameRecord.value)
   assert.equal(visit.visiting,true)
   assert.deepEqual(visit.identity.map(row=>row.name),['昵称'])
   await state.applyGame(visit,()=>true)
   assert.equal(readLocalProfile().nick,'本人新昵称')
   assert.equal(readLocalProfile().starCode,profile.starCode)
-  assert.deepEqual(readJournal(db.get(key)).gameRecord,{uid:profile.uid,extras:{...extras,score:12803}})
+  assert.deepEqual(readJournal(db.get(key)).gameRecord,{uid:profile.uid,extras:{...extras,score:12345}})
   assert.throws(()=>readJournal(JSON.stringify({...saved,gameRecord:{uid:profile.uid,extras:{score:'x'}}})))
   const reset = state.prepareReset(()=>true,async()=>{})
   await reset.confirm(false)
@@ -94,6 +98,18 @@ test('拜访时只同步本人记录，没有本机星空码也可预览，绑�
   assert.throws(()=>draft({...profile,uid:'1234'}),e=>e==='account_mismatch')
   assert.throws(()=>draft(profile,{...game,profile:{...profile,nick:' '}}),/个人信息/)
   assert.throws(()=>draft(profile,{...game,visiting:false,profile:{...profile,starCode:''}}),/个人信息/)
+})
+
+test('临时账号本岛不携带星空码和替换权限，拜访绑定账号也不传登录身份', () => {
+  const bound = '009876543'
+  for (const visiting of [true,false]) {
+    const world = {...home,playerUid:profile.uid,visiting,profile:{...profile,uid:visiting ? bound : profile.uid}}
+    const {body} = uploads(world,items,lookup,now,empty(),readSettings(null),bound)
+    assert.deepEqual(body.profile,{uid:world.profile.uid,nick:world.profile.nick})
+    assert.equal(body.parts.find(p=>p.channel==='crops').confirmReplace,false)
+    assert.ok(!JSON.stringify(body).includes('playerUid'))
+    assert.equal(world.visiting,visiting)
+  }
 })
 
 test('本岛优先用本人的星空码，缺码交给 Bot，拜访时永不传入本机残留码', () => {

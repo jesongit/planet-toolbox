@@ -15,10 +15,10 @@ function setup(t,retryDelay) {
   }
   globalThis.window = { setTimeout:start }
   t.mock.method(globalThis, 'clearTimeout', id => { if (scheduled?.id === id) scheduled = undefined })
-  const watch = marketSchedule(async () => { state.probes++; return state.same },
+  const watch = marketSchedule(async idle => { state.probes++; state.lastIdentityOnly=idle; return state.same },
     async reason => { state.reads.push(reason); return state.success },
     () => state.busy, () => state.stable++, () => state.interval, async () => { state.scans++ },
-    undefined,retryDelay)
+    undefined,retryDelay,()=>!!state.identityOnly)
   function advance(delay) {
     assert.equal(scheduled?.delay,delay)
     const {fn} = scheduled
@@ -28,6 +28,29 @@ function setup(t,retryDelay) {
   }
   return {watch,state,advance,idle:()=>!scheduled}
 }
+
+test('全部子项关闭只轻量核实玩家，五分钟后仍不读行情，身份变化才重新核实',async t=>{
+  const {watch,state,advance,idle} = setup(t)
+  watch.start(0)
+  await advance(0)
+  state.identityOnly=true
+  for(let i=0;i<64;i++) await advance(5000)
+  assert.equal(state.lastIdentityOnly,true)
+  assert.equal(state.scans,0)
+  assert.deepEqual(state.reads,['start'])
+  state.same=false
+  await advance(5000)
+  assert.deepEqual(state.reads,['start','switch'])
+  state.same=true
+  state.identityOnly=false
+  watch.start(0)
+  await advance(0)
+  await advance(5000)
+  assert.equal(state.lastIdentityOnly,false)
+  assert.equal(state.scans,1)
+  watch.stop()
+  assert.ok(idle())
+})
 
 test('开启立即读取，稳定世界复用同一轮探测与扫描，满五分钟复查，切换立即读取并重计时', async t => {
   const {watch,state,advance,idle} = setup(t)

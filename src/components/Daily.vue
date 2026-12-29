@@ -1,7 +1,45 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref } from 'vue'
 import { addDaily, dailyPeriod, dailyTasks, moveDaily, readDaily, removeDaily, toggleDaily } from '../daily'
-import { dailyRecord } from '../records'
+import type { AccountTools } from '../records'
+import { journalTrace } from '../journal-actions'
+import { bindMessage } from './journalAccounts'
+const props = defineProps<{ account?: AccountTools; accountWarning?: string }>()
+const emit = defineEmits<{ notify: [text: string] }>()
+// App 按账号重新挂载本页。拖拽、二次确认和排队中的写入都只属于挂载时的手账。
+const account = props.account
+const unavailable = computed(() => !account ? props.accountWarning || bindMessage : '')
+function writable() {
+  if (account && props.account === account && !disposed) return true
+  if (!disposed) {
+    const log = journalTrace()
+    log('account_daily')
+    log(unavailable.value === bindMessage ? 'account_unbound' : 'account_blocked')
+    emit('notify', unavailable.value)
+  }
+  return false
+}
+async function save(change: Parameters<AccountTools['daily']['update']>[0], failure: string) {
+  if (!writable() || !account) return false
+  const log = journalTrace()
+  log('account_daily')
+  const current = () => !disposed && props.account === account
+  try {
+    await account.daily.update(change, async () =>
+      current() && (!account.verifyPlayer || await account.verifyPlayer()) && current())
+    if (!current()) { log('account_stale'); return false }
+    warning.value = ''
+    sync()
+    log('account_saved')
+    return true
+  } catch {
+    if (!current()) { log('account_stale'); return false }
+    log('account_write_failed')
+    warning.value = failure
+    emit('notify', failure)
+    return false
+  }
+}
 const state = ref(readDaily(null))
 const warning = ref('')
 const editing = ref(false), adding = ref(false), draft = ref('')
@@ -37,7 +75,7 @@ function scrollDrag() {
   frame = requestAnimationFrame(scrollDrag)
 }
 function startDrag(event: PointerEvent, task: string) {
-  if (event.button !== 0 || !event.isPrimary || removing.value || !list.value) return
+  if (event.button !== 0 || !event.isPrimary || removing.value || !list.value || !account) return
   disarm()
   pointer = event.pointerId
   list.value.setPointerCapture(pointer)
@@ -61,14 +99,10 @@ function drop(event: PointerEvent) {
 }
 async function move(from: string, to?: string) {
   if (!to || from === to || removing.value) return
-  try {
-    await dailyRecord.update(current => moveDaily(current, from, to))
-    if (disposed) return
-    warning.value = ''
-    sync()
+  if (await save(current => moveDaily(current, from, to), '排序保存失败，请检查本机数据和权限后重试')) {
     await nextTick()
     list.value?.children[tasks.value.indexOf(from)]?.scrollIntoView({ block: 'nearest' })
-  } catch { warning.value = '排序保存失败，请检查本机数据和权限后重试' }
+  }
 }
 function removalLabel(name: string) {
   return pending.value === name ? `再次点击确认删除「${name}」` : `删除「${name}」`
@@ -78,13 +112,21 @@ const checked = (name: string) => (editing.value ? state.value.visible : state.v
 let timer: number
 function sync() {
   clearTimeout(timer)
+  if (!account || disposed) return
   const now = Date.now()
   timer = window.setTimeout(sync, Math.max(1, Date.parse(dailyPeriod(now).resetAt) - now))
-  try { state.value = dailyRecord.read() }
-  catch { warning.value = '每日记录读取失败，已暂停写入' }
+  try { state.value = account.daily.read() }
+  catch {
+    const log = journalTrace()
+    log('account_daily')
+    log('account_read_failed')
+    const message = '每日记录读取失败，已暂停写入'
+    if (warning.value !== message) emit('notify', message)
+    warning.value = message
+  }
 }
 let disposed = false
-void dailyRecord.settled().then(() => {
+void account?.daily.settled().then(() => {
   if (disposed) return
   sync()
   window.addEventListener('focus', sync)
@@ -112,42 +154,31 @@ async function requestRemoval(name: string, event: MouseEvent) {
   disarm()
   removing.value = true
   try {
-    await dailyRecord.update(current => removeDaily(current, name))
-    ignoreClicksUntil = performance.now() + 450
-    warning.value = ''
-    if (!disposed) sync()
-  } catch { warning.value = '删除失败，请检查本机数据和权限后重试' }
+    if (await save(current => removeDaily(current, name), '删除失败，请检查本机数据和权限后重试'))
+      ignoreClicksUntil = performance.now() + 450
+  }
   finally { removing.value = false }
 }
 async function toggle(name: string) {
   disarm()
   if (removing.value) return
   const edit = editing.value
-  try {
-    await dailyRecord.update(current => toggleDaily(current, name, edit))
-    warning.value = ''
-    if (!disposed) sync()
-  } catch { warning.value = '每日记录读写失败，请检查本机数据和权限后重试' }
+  await save(current => toggleDaily(current, name, edit), '每日记录读写失败，请检查本机数据和权限后重试')
 }
 async function add() {
   const input = draft.value
-  let validation = ''
-  try {
-    await dailyRecord.update(current => {
-      try { return addDaily(current, input) }
-      catch (e) { validation = (e as Error).message; throw e }
-    })
-    if (disposed) return
-    sync()
-    warning.value = ''
+  try { addDaily(state.value, input) }
+  catch (e) { warning.value = (e as Error).message; return }
+  if (await save(current => addDaily(current, input), '每日记录读写失败，请检查本机数据和权限后重试')) {
     if (draft.value === input) {
       adding.value = false
       draft.value = ''
     }
     list.value?.scrollTo(0, 0)
-  } catch { warning.value = validation || '每日记录读写失败，请检查本机数据和权限后重试' }
+  }
 }
 function toggleForm() {
+  if (!writable()) return
   disarm()
   adding.value = !adding.value
   warning.value = ''
@@ -166,7 +197,7 @@ defineExpose({ dismiss })
   <section class="daily" aria-label="每日任务">
     <div class="heading">
       <strong aria-live="polite">{{ editing ? '已选择' : '已完成' }} <b>{{ editing ? state.visible.length : completed }}</b> / {{ editing ? tasks.length : state.visible.length }}</strong>
-      <button :aria-pressed="editing" aria-label="设置展示任务" :title="editing ? '返回每日清单' : '设置展示任务'" @click="disarm(); editing = !editing">
+      <button :aria-pressed="editing" aria-label="设置展示任务" :title="editing ? '返回每日清单' : '设置展示任务'" @click="disarm(); if (writable()) editing = !editing">
         <svg viewBox="0 0 24 24"><path d="m9.6 2-.5 2.4-2.3 1.3-2.3-.8-2.4 4.2 1.8 1.6v2.6l-1.8 1.6 2.4 4.2 2.3-.8 2.3 1.3.5 2.4h4.8l.5-2.4 2.3-1.3 2.3.8 2.4-4.2-1.8-1.6v-2.6l1.8-1.6-2.4-4.2-2.3.8-2.3-1.3-.5-2.4Z"/><circle cx="12" cy="12" r="3.4"/></svg>
       </button>
       <button aria-label="添加每日任务" :aria-expanded="adding" title="添加每日任务" @click="toggleForm"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></button>
@@ -177,14 +208,14 @@ defineExpose({ dismiss })
       <input ref="field" v-model="draft" maxlength="40" placeholder="输入任务名称" aria-label="任务名称" @input="warning = ''" />
       <button class="soft" :disabled="!draft.trim()">添加</button><button type="button" @click="toggleForm">取消</button>
     </form>
-    <div v-if="warning" role="alert" class="warning">{{ warning }}</div>
+    <div v-if="unavailable || warning" role="alert" class="warning">{{ unavailable || warning }}</div>
     <div ref="list" class="task-list" @pointermove="trackDrag" @pointerup="drop" @pointercancel="cancelDrag" @lostpointercapture="cancelDrag">
       <div v-for="(task, index) in tasks" :key="task" class="task" :class="{
         done: !editing && checked(task), dragging: dragging === task,
         before: target === task && dragging !== task && !movingDown,
         after: target === task && dragging !== task && movingDown,
       }">
-        <button class="grip" :aria-label="`排序「${task}」`" title="上下拖动排序，或按 ↑ ↓ 移动" :disabled="removing"
+        <button class="grip" :aria-label="`排序「${task}」`" title="上下拖动排序，或按 ↑ ↓ 移动" :disabled="removing || !account"
           @pointerdown="startDrag($event, task)" @keydown.up.stop.prevent="move(task, tasks[index - 1])" @keydown.down.stop.prevent="move(task, tasks[index + 1])">
           <svg viewBox="0 0 16 20" aria-hidden="true"><path d="M5 5h.1M11 5h.1M5 10h.1M11 10h.1M5 15h.1M11 15h.1"/></svg>
         </button>

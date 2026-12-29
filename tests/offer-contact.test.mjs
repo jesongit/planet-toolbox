@@ -17,6 +17,17 @@ function setup(overrides = {}) {
   return { calls, contactBusy, click: (contact, key = 'one') => copyContact({ key }, contact) }
 }
 
+test('复制回执迟到时不能把上一账号的查看历史写入新手账',async()=>{
+  const copy=Promise.withResolvers()
+  let account={}
+  const {click,calls}=setup({copy:()=>copy.promise,account:()=>account})
+  const pending=click(uid)
+  account={}
+  copy.resolve()
+  await pending
+  assert.deepEqual(calls,[['notify','已复制UID']])
+})
+
 test('等待复制成功后以原始大小写拜访，复制及拜访期间均拦截跨行重复操作', async () => {
   const copy = Promise.withResolvers()
   const visit = Promise.withResolvers()

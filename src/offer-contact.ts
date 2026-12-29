@@ -10,6 +10,7 @@ export function canVisit(code: string) {
 export function useOfferContact(actions: {
   copy: (text: string) => Promise<void>
   remember: (item: Item) => void
+  account?: () => object | undefined
   visit: (code: string) => Promise<void>
   notify: (text: string) => void
   local: (text: string) => void
@@ -18,6 +19,7 @@ export function useOfferContact(actions: {
   const contactBusy = ref(false)
   async function copyContact(item: Item, { label, value }: OfferContact) {
     if (contactBusy.value || !value) return
+    const account = actions.account?.()
     contactBusy.value = true
     try {
       try {
@@ -26,7 +28,7 @@ export function useOfferContact(actions: {
         actions.notify(`复制失败，${label} ${value}`)
         return
       }
-      actions.remember(item)
+      if (account === actions.account?.()) actions.remember(item)
       if (label !== '星空码' || !canVisit(value)) {
         actions.notify(`已复制${label}`)
         return

@@ -82,7 +82,8 @@ test('只重置图鉴可清焕彩和今日统计，保留固定、最近、每�
   assert.deepEqual(reminderRecord.read(), reminder)
   assert.deepEqual(readLocalProfile(), profile)
   assert.equal(web.get('xingjian.toolbox.theme'), 'night')
-  assert.deepEqual(events.map(e => e.action), ['preview', 'atlas', 'journal', 'saved'])
+  const resetActions = events.map(e => e.action).filter(action => !action.startsWith('account_'))
+  assert.deepEqual(resetActions, ['preview', 'atlas', 'journal', 'saved'])
 })
 
 test('全部重置遇写入失败时恢复已改动的记录，不清账号或发出成功事件', async () => {

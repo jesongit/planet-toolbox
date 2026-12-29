@@ -315,6 +315,8 @@ fn main() {
             #[cfg(local_module)]
             enhanced::qq::enhanced_qq_status,
             #[cfg(local_module)]
+            enhanced::qq::enhanced_qq_accounts,
+            #[cfg(local_module)]
             enhanced::qq::enhanced_qq_access,
             #[cfg(local_module)]
             enhanced::qq::enhanced_qq_preview,
