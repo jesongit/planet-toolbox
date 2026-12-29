@@ -3,6 +3,13 @@ import assert from 'node:assert/strict'
 
 const data = new Map()
 const legacy = new Map()
+const profileKey = 'xingjian.toolbox.shop.profile'
+const profile = { uid: '001234567' }
+function resetLegacy() {
+  legacy.clear()
+  legacy.set(profileKey, JSON.stringify(profile))
+}
+test.beforeEach(resetLegacy)
 let beforeWrite
 Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   getItem: key => legacy.get(key) ?? null,
@@ -11,7 +18,7 @@ Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
 globalThis.isTauri = true
 globalThis.window = { __TAURI_INTERNALS__: {
   async invoke(command, { name, expected, data: value }) {
-    if (command === 'island_creatures') return
+    if (command === 'island_creatures' || command === 'journal_event') return
     if (command === 'read_record') return data.get(name) ?? null
     assert.equal(command, 'write_record')
     await beforeWrite?.()
@@ -42,12 +49,12 @@ test('损坏手账与旧版失效标记不能被空手账写回', async () => {
 
 test('迁移手账后连点固定、最近、手动修改按序提交，旧截图结果不能覆盖手动修改', async () => {
   data.clear()
-  legacy.clear()
   const initial = JSON.stringify({ ...empty, marks: { 'test:1': 1 } })
   legacy.set(key, initial)
   const state = useJournal(() => {})
   assert.equal(await state.restore({}), false)
   assert.equal(await state.ready, true)
+  assert.deepEqual(JSON.parse(data.get('journal-owner')), profile)
   assert.equal(data.get('journal'), initial)
   const wait = Promise.withResolvers()
   beforeWrite = () => wait.promise
@@ -71,7 +78,7 @@ test('迁移手账后连点固定、最近、手动修改按序提交，旧截�
   assert.match(state.warning.value, /保存失败/)
   assert.equal(state.marks.value[item.key], 3)
   beforeWrite = undefined
-  legacy.clear()
+  resetLegacy()
   const reopened = useJournal(() => {})
   assert.equal(await reopened.ready, true)
   assert.equal(reopened.marks.value[item.key], 3)

@@ -2,7 +2,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { dailyKey, readDaily } from './daily.ts'
 import { reminderKey, readReminder } from './fertilizer.ts'
 
-type RecordName = 'journal' | 'daily' | 'reminder'
+type Section = 'journal' | 'daily' | 'reminder'
+type RecordName = Section | `${Section}-${string}` | 'journal-owner'
 type Backend = {
   read(): Promise<string | null>
   write(expected: string | null, data: string): Promise<void>
@@ -88,3 +89,32 @@ export function openRecord<T>(name: RecordName, key: string, parse: (raw: string
 // A single queue per file survives switching pages while a save is in flight.
 export const dailyRecord = openRecord('daily', dailyKey, readDaily)
 export const reminderRecord = openRecord('reminder', reminderKey, readReminder)
+
+export type AccountTools = {
+  uid: string
+  daily: typeof dailyRecord
+  reminder: typeof reminderRecord
+  verifyPlayer?: () => Promise<boolean>
+}
+
+export function validAccount(uid: unknown): uid is string {
+  return typeof uid === 'string' && /^\d{1,20}$/.test(uid)
+}
+
+export function openJournalOwner() {
+  return openRecord('journal-owner', 'xingjian.toolbox.journal.owner.v1', raw => {
+    if (raw === null) return null
+    const uid: unknown = JSON.parse(raw)?.uid
+    if (!validAccount(uid)) throw Error('旧手账归属读取失败')
+    return { uid }
+  })
+}
+
+export function accountTools(uid: string, original: boolean): AccountTools {
+  if (!validAccount(uid)) throw Error('无效 UID')
+  return original ? { uid, daily:dailyRecord, reminder:reminderRecord } : {
+    uid,
+    daily: openRecord(`daily-${uid}`, dailyKey + '.' + uid, readDaily),
+    reminder: openRecord(`reminder-${uid}`, reminderKey + '.' + uid, readReminder),
+  }
+}

@@ -15,10 +15,19 @@ use windows_sys::Win32::Storage::FileSystem::{
 static WRITER: Mutex<()> = Mutex::new(());
 
 fn path(root: &Path, name: &str) -> Result<PathBuf, String> {
-    match name {
-        "journal" | "daily" | "reminder" => Ok(root.join("records").join(format!("{name}.json"))),
-        _ => Err("未知记录类型".into()),
+    let (kind, uid) = name.split_once('-').unwrap_or((name, ""));
+    if name == "journal-owner"
+        || (matches!(kind, "journal" | "daily" | "reminder")
+            && (kind == name || valid_account(uid)))
+    {
+        Ok(root.join("records").join(format!("{name}.json")))
+    } else {
+        Err("未知记录类型".into())
     }
+}
+
+fn valid_account(uid: &str) -> bool {
+    (1..=20).contains(&uid.len()) && uid.bytes().all(|c| c.is_ascii_digit())
 }
 
 // Keep both directory handles open without delete sharing throughout the operation.
@@ -81,8 +90,15 @@ fn write(file: &Path, expected: Option<&str>, data: &str) -> io::Result<()> {
     if read_pinned(file)?.as_deref() != expected {
         return Err(io::Error::other("本机记录已变化，请重新打开工具箱"));
     }
-    if !serde_json::from_str::<serde_json::Value>(data)?.is_object() {
+    let record = serde_json::from_str::<serde_json::Value>(data)?;
+    if !record.is_object() {
         return Err(io::Error::other("记录格式异常"));
+    }
+    // 旧文件仍用于原账号，归属只能在第一次迁移时确定。
+    if file.file_stem().is_some_and(|name| name == "journal-owner")
+        && (expected.is_some() || !record["uid"].as_str().is_some_and(valid_account))
+    {
+        return Err(io::Error::other("旧记录归属无效或已确定"));
     }
     let dir = file.parent().ok_or_else(|| io::Error::other("无效目录"))?;
     let mut tmp = NamedTempFile::new_in(dir)?;
@@ -122,6 +138,35 @@ pub async fn write_record(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn legacy_owner_is_write_once_and_account_names_preserve_leading_zeroes() {
+        let root = tempfile::tempdir().unwrap();
+        let file = path(root.path(), "journal-owner").unwrap();
+        let owner = r#"{"uid":"00123"}"#;
+        assert!(write(&file, None, r#"{"uid":"../user"}"#).is_err());
+        write(&file, None, owner).unwrap();
+        assert!(write(&file, Some(owner), r#"{"uid":"123"}"#).is_err());
+        assert_eq!(read(&file).unwrap().as_deref(), Some(owner));
+        for name in [
+            "journal-",
+            "daily-../a",
+            "journal-1.2",
+            "reminder-1:2",
+            "other-3",
+            "daily-123456789012345678901",
+            "journal-１２",
+            "journal-1/2",
+        ] {
+            assert!(path(root.path(), name).is_err());
+        }
+        for name in ["journal", "daily", "reminder"] {
+            let f = |id| path(root.path(), &format!("{name}-{id}")).unwrap();
+            write(&f("00123"), None, "{}").unwrap();
+            assert_eq!(read(&f("123")).unwrap(), None);
+            assert_eq!(read(&path(root.path(), name).unwrap()).unwrap(), None);
+        }
+    }
 
     #[test]
     fn reject_hard_links_and_lost_primary() {
