@@ -205,6 +205,29 @@ test('Tab 循环主页面，Shift+Tab 在「更多」内循环子页，杂交和
   assert.equal(b.query.value, '')
 })
 
+test('杂交搜索卡沿用固定和最近顺序，打开时预选花种，正常切页时清除预选', async t => {
+  const { useBrowse } = await import('../src/components/useBrowse.ts')
+  await import('../src/model.ts')
+  const fixed = ref(['hybrids:雏菊']), recent = ref(['hybrids:百合'])
+  const { market: b } = mount(t, null, visible => useBrowse({ fixed, recent }, () => 0, { showRecent: true, minutes: 5 }, visible))
+  b.openSearch()
+  await settle()
+  assert.deepEqual(b.rows.value.map(item => item.id), ['雏菊', '百合'])
+  b.query.value = '杂交路线'
+  assert.deepEqual(b.rows.value.slice(0, 2).map(item => item.id), ['百合', '雏菊'])
+  b.query.value = '雏菊'
+  const [card] = b.rows.value
+  assert.equal(card.key, 'hybrids:雏菊')
+  b.navigate('atlas', 'hybrids', card.id)
+  assert.equal(b.query.value, '')
+  assert.ok(b.hybridView.value)
+  assert.equal(b.initialSpecies.value, '雏菊')
+  b.navigate('atlas', 'flowers')
+  assert.ok(!b.rows.value.some(item => item.kind === 'hybrids'))
+  b.navigate('atlas', 'hybrids')
+  assert.equal(b.initialSpecies.value, '')
+})
+
 test('已满星只在生物图鉴出现，包含三星与焕彩，切换分类重置', async t => {
   const { useBrowse } = await import('../src/components/useBrowse.ts')
   const { items } = await import('../src/model.ts')

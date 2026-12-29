@@ -1,16 +1,19 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { hybridRoutes } from '../hybrid-routes'
-import { items } from '../model'
+import { computed, onMounted, ref, watch } from 'vue'
+import { routes, hybridSpecies as species } from '../model'
 import { journalTrace } from '../journal-actions'
 
-const routes = hybridRoutes(items)
-const species = [...new Set(routes.map(route => route.species))]
-const selected = ref('')
+const props = defineProps<{ initialSpecies: string }>()
+const emit = defineEmits<{ notify: [text: string] }>()
+const selected = ref(props.initialSpecies)
 const list = ref<HTMLElement>()
 const visible = computed(() => routes.filter(route => !selected.value || selected.value === route.species))
 const trace = journalTrace()
-trace(routes.length ? 'hybrids_open' : 'hybrids_empty')
+onMounted(() => {
+  if (selected.value) trace('hybrids_search')
+  trace(visible.value.length ? 'hybrids_open' : 'hybrids_empty')
+  if (selected.value) emit('notify', `${selected.value}杂交路线 · ${visible.value.length ? '已打开' : '暂无完整路线'}`)
+})
 watch(selected, () => {
   list.value?.scrollTo(0, 0)
   trace(selected.value ? 'hybrids_filter' : 'hybrids_all')
@@ -26,7 +29,7 @@ watch(selected, () => {
     </select>
   </div>
   <section ref="list" class="routes" aria-label="杂交路线">
-    <p v-if="!routes.length" role="status">当前资料没有完整的杂交路线。</p>
+    <p v-if="!visible.length" role="status">当前资料没有完整的杂交路线。</p>
     <article v-for="route in visible" :key="route.goal">
       <h2><img v-if="route.result.icon" :src="route.result.icon" alt="" loading="lazy" />{{ route.result.name }}</h2>
       <div class="viewport">

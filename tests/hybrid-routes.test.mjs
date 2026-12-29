@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { hybridRoutes } from '../src/hybrid-routes.ts'
-import { items } from '../src/model.ts'
+import { items, journalMax, quickCards, search, searchableItems } from '../src/model.ts'
 import { flowerRecipeGroups } from '../offline/lib/flower-recipes.ts'
 
 test('路线树按网站顺序展示所有目标花色和完整配对，同色保留两株', () => {
@@ -34,4 +34,35 @@ test('缺少亲本或资料归属错误时跳过整条路线，不把中间产�
   assert.equal(routes.some(r => r.result.name === '黑绒百合'), false)
   assert.equal(hybridRoutes([]).length, 0)
   assert.equal(hybridRoutes(items.map(i => i.name === '青百合' ? { ...i, name: '青雏菊' } : i)).length, 22)
+})
+
+test('基础花名准确命中每种花的一张路线卡，包含完整目标花色且不占用图鉴记录', () => {
+  const routes = hybridRoutes(items)
+  for (const { species } of flowerRecipeGroups) {
+    const hits = quickCards(search(species))
+    const cards = hits.filter(item => item.kind === 'hybrids')
+    assert.equal(cards.length, 1, species)
+    const [card] = cards
+    assert.equal(card.id, species)
+    assert.equal(card.name, `${species}杂交路线`)
+    assert.equal(card.parts, undefined)
+    assert.deepEqual(card.info[0].split('、'), routes.filter(r => r.species === species).map(r => r.result.name))
+    assert.equal(card.max, 0)
+    assert.equal(journalMax(card.key), undefined)
+    assert.ok(!items.includes(card) && searchableItems.includes(card))
+    assert.equal(search(card.name)[0], card)
+    assert.ok(hits.some(item => item.kind === 'flowers'))
+    assert.ok(hits.indexOf(card) <= 1)
+  }
+  assert.equal(search('紫罗兰')[0].kind, 'flowers')
+})
+
+test('花种路线支持拼音、首字母和组合搜索，具体花色仍按原条目命中', () => {
+  for (const query of ['百合', 'baihe', 'bh', '杂交 百合']) assert.equal(search(query)[0].key, 'hybrids:百合')
+  for (const query of ['雏菊', 'chuju', 'cj', '雏菊 路线']) assert.equal(search(query)[0].key, 'hybrids:雏菊')
+  for (const query of ['白雏菊', '黑绒百合', '百合盆栽']) {
+    const hits = search(query)
+    assert.equal(hits[0].name, query)
+    assert.ok(!hits.some(item => item.kind === 'hybrids'))
+  }
 })

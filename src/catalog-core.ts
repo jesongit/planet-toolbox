@@ -13,7 +13,7 @@ export type RecipeSlot = {
 }
 
 export type Item = {
-  kind: 'creatures' | 'cooking' | 'neighbors' | 'furniture' | 'appearance' | 'achievements' | 'crops' | 'flowers' | 'other' | 'islands' | 'market'
+  kind: 'creatures' | 'cooking' | 'neighbors' | 'furniture' | 'appearance' | 'achievements' | 'crops' | 'flowers' | 'hybrids' | 'other' | 'islands' | 'market'
   section?: 'plants' | 'clothing' | 'appearance' | 'crops' | 'consignments' | 'shop'
   extra?: string
   uid?: string

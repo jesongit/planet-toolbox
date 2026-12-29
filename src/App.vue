@@ -89,7 +89,7 @@ const { ready, journalReady, marks, gameRecord, fixed, recent, warning, remember
 const journalLoaded = ref(false)
 void journalReady.then(ok => { journalLoaded.value = ok })
 const valueOf = (item: Item) => marks.value[item.key] ?? 0
-const { navigate, islandView, hybridView, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+const { navigate, islandView, hybridView, initialSpecies, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
   canFilter, refreshing, marketVisible, status, refresh, catalogStatus, retryCatalog } = useBrowse({ fixed, recent }, valueOf, prefs.value, windowVisible)
 const settingsLoaded = ref(false)
 const settingsPage = ref<SettingsPage>('personal')
@@ -134,12 +134,16 @@ function reset() {
   openSearch()
   focusSearch()
 }
+function activateResult(card: Item) {
+  if (recent.value[0] !== card.key) void remember(card)
+  if (card.kind === 'hybrids') navigate('atlas', 'hybrids', card.id)
+}
 function selectResult(event: MouseEvent, card: Item, position: number) {
   if (tab.value !== 'quick' || !(event.target instanceof Element)) return
   // Controls handle their own actions, including confirmation and persistence.
   if (event.target.closest('button, input, select, textarea, a, dialog') || window.getSelection()?.toString()) return
   index.value = position
-  if (recent.value[0] !== card.key) void remember(card)
+  activateResult(card)
 }
 function mark(item: Item, value: number) {
   if (!item.max || value > item.max || value === valueOf(item)) return
@@ -244,6 +248,9 @@ function keys(event: KeyboardEvent) {
       event.preventDefault()
       focusSearch()
       move(index.value + (key === 'arrowdown' ? 1 : -1))
+    } else if (key === 'enter' && event.target === input.value && selected.value?.kind === 'hybrids') {
+      event.preventDefault()
+      if (!event.repeat) activateResult(selected.value)
     }
   }
 }
@@ -457,7 +464,7 @@ onUnmounted(() => {
           <button v-for="(label, id) in books" :key="id" :aria-pressed="book === id" @click="navigate('atlas', id); focusSearch()">{{ label }}</button>
         </div>
         <Islands v-if="islandView" :explore="tab === 'explore'" />
-        <HybridRoutes v-else-if="hybridView" />
+        <HybridRoutes v-else-if="hybridView" :initial-species="initialSpecies" @notify="notify" />
         <template v-else>
         <div v-if="tab === 'market'" class="subnav" role="group" aria-label="市场分类">
           <button v-for="(label, id) in channels" :key="id" :aria-pressed="channel === id" @click="channel = id; focusSearch()">{{ label }}</button>
@@ -496,7 +503,7 @@ onUnmounted(() => {
                   <ItemIcon v-if="!part || item.kind === 'creatures' || item.kind === 'cooking'" :item="item" :value="valueOf(item)"
                     @badge="index = page * pageSize + i; record(item, $event, 'badge')" />
                   <span class="copy" :class="{ creature: item.kind === 'creatures' }">
-                    <strong><em v-if="tab === 'quick'">{{ labelOf(item) }}</em>{{ part ? '' : item.name }}<span v-if="item.friend?.birthday" class="birthday">生日 {{ item.friend.birthday }}</span></strong>
+                    <strong><em v-if="tab === 'quick' && item.kind !== 'hybrids'">{{ labelOf(item) }}</em>{{ part ? '' : item.name }}<span v-if="item.friend?.birthday" class="birthday">生日 {{ item.friend.birthday }}</span></strong>
                     <template v-if="item.creature">
                       <em v-if="item.creature.region">{{ item.creature.region }}</em>
                       <small v-if="item.creature.source">{{ item.creature.source }}</small>
@@ -508,6 +515,7 @@ onUnmounted(() => {
                     </template>
                   </span>
                 </div>
+                <button v-if="item.kind === 'hybrids'" class="soft" :aria-label="`查看${item.name}`" @click="activateResult(item)">查看</button>
                 <MarkButtons v-if="item.max && !item.targets" :item="item" :value="valueOf(item)" @mark="index = page * pageSize + i; mark(item, $event)" />
                 <PinButton v-if="!part" :active="(card.parts ?? [card]).some(x => fixed.includes(x.key))" :name="card.name" @click="index = page * pageSize + i; toggleFixed(card)" />
               </div>

@@ -417,6 +417,7 @@ impl Metrics {
             }
             "radiant_filter"
             | "hybrids_open"
+            | "hybrids_search"
             | "hybrids_filter"
             | "hybrids_all"
             | "atlas_sort_default"

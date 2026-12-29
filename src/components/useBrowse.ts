@@ -30,8 +30,10 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   const book = ref<keyof typeof books>('creatures')
   const islandView = computed(() => tab.value === 'explore' || (tab.value === 'atlas' && book.value === 'islands'))
   const hybridView = computed(() => tab.value === 'atlas' && book.value === 'hybrids')
-  function navigate(page: keyof typeof pages, category = book.value) {
+  const initialSpecies = ref('')
+  function navigate(page: keyof typeof pages, category = book.value, species = '') {
     if (page !== tab.value || category !== book.value) query.value = ''
+    initialSpecies.value = species
     book.value = category
     tab.value = page
   }
@@ -117,6 +119,6 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
     filter.value = 'all'
     sort.value = 'default'
   }, { flush: 'sync' })
-  return { navigate, islandView, hybridView, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
+  return { navigate, islandView, hybridView, initialSpecies, query, tab, book, channel, sorts, sort, filters, filter, rows, shortcuts, quick, openSearch, cyclePage, cycleBook,
     canFilter, refreshing, marketVisible, status, refresh, catalogStatus: catalog.status, retryCatalog: catalog.retry }
 }

@@ -197,6 +197,22 @@ fn visit_sync_and_tracking_record_only_fixed_event_names() {
 }
 
 #[test]
+fn hybrid_search_records_only_fixed_outcomes() {
+    let replay = |m: &Metrics| {
+        m.record_journal(88, "hybrids_search", 16);
+        m.record_journal(88, "hybrids_search_PRIVATE", 17);
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["unix_ms"].is_u64());
+    assert_eq!(rows[0], json!({"run_id":88, "stage":"browse", "event":"complete",
+        "reason":"hybrids_search", "elapsed_ms":16, "unix_ms":rows[0]["unix_ms"]}));
+}
+
+#[test]
 fn collection_feedback_has_no_ids_or_scores() {
     let replay = |m: &Metrics| {
         for stage in ["score_verified", "score_missing", "groups_verified", "groups_missing",
