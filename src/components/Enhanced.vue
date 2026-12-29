@@ -480,7 +480,7 @@ onUnmounted(() => {
       <p>Bot 会按房主 UID 从群资料补全缺失的星空码。上传到星布谷星笺后，房主昵称、UID、可用的星空码和行情会公开。知道 UID 的人可能读取对应的云端手账。</p>
       <p>总开关会记住你的选择。下次启动时，同一账号通过绑定验证后会自动开启。</p>
       <p>选择经 Bot 自动上传的内容。</p>
-      <p v-if="qq.binding?.fertilizer && qq.listening">将恢复 QQ 群肥料提醒，到期时群友可见。</p>
+      <p v-if="qq.binding?.fertilizer && qq.listening">肥料发酵到期时会通知绑定的 QQ 群，群友可见。</p>
       <p v-if="access.allowed">生物追踪提醒会在 QQ 群公开房主昵称、UID、可用的星空码、生物名称和大致方位。{{ track.active ? '本次将恢复追踪。' : '' }}</p>
       <div class="choices">
         <label v-for="(label,key) in channels" :key="key"><input type="checkbox" v-model="choices[key]" />{{ label }}</label>

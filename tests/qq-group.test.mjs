@@ -299,10 +299,46 @@ test('手账、名片或账号变化即中止，Bot 冲突必须重新预览，�
   await qq.sync()
   assert.equal(sent,1)
 })
+test('群肥料提醒首次默认开启，总开关关闭时不发送，手动关闭后重启保留', async t => {
+  const { qq, state, bind, start, elapse, sends, create, db, events } = setup(t)
+  state.session = 0
+  await bind()
+  assert.equal(qq.binding.fertilizer, true)
+  start()
+  await qq.due(elapse())
+  assert.equal(sends.length, 0)
+  state.session = 3
+  start()
+  await qq.due(elapse())
+  assert.equal(sends.length, 1)
+  qq.toggle()
+  const next = create()
+  await next.start()
+  assert.equal(next.binding.fertilizer, false)
+  start()
+  await next.due(elapse())
+  assert.equal(sends.length, 1)
+  assert.equal(JSON.parse(db.get(prefs)).fertilizer, false)
+  assert.ok(events.some(e => e.action === 'enhanced_qq_on'))
+  assert.ok(events.some(e => e.action === 'enhanced_qq_off'))
+})
+
+test('群提醒偏好损坏时不自动发送，不覆盖旧记录', async t => {
+  const { qq, bind, start, elapse, sends, db, events } = setup(t)
+  db.set(prefs, '{')
+  await bind()
+  assert.equal(qq.binding.fertilizer, false)
+  assert.match(qq.status, /已暂停/)
+  start()
+  await qq.due(elapse())
+  assert.equal(sends.length, 0)
+  assert.equal(db.get(prefs), '{')
+  assert.ok(events.some(e => e.action === 'enhanced_qq_storage'))
+})
+
 test('提醒期间撤销权限，立即收起功能并用失效提示替换发送中', async t => {
   const { qq, bind, start, elapse, events } = setup(t, { notify: async () => { throw 'invalid_binding' } })
   await bind()
-  qq.toggle()
   start()
   await qq.due(elapse())
   assert.equal(qq.binding, undefined)
@@ -313,6 +349,7 @@ test('提醒期间撤销权限，立即收起功能并用失效提示替换发�
 test('肥料到期只发送一次，提前、过时、取消、停用和重新开启都不补发', async t => {
   const { qq, state, bind, start, elapse, sends } = setup(t)
   await bind()
+  qq.toggle()
   start()
   await qq.due(elapse())
   qq.toggle()
@@ -346,7 +383,6 @@ test('群通知结果不明不自动重试，不影响本机确认，新一轮�
   let calls = 0
   options.notify = async () => { calls++; throw calls === 1 ? 'send_timeout' : 'recipient_unavailable' }
   await bind()
-  qq.toggle()
   start()
   await qq.due(elapse())
   await qq.due(state.deadline)
@@ -381,7 +417,6 @@ test('异常回执不会生成指令，不会误记绑定成功', async t => {
 test('关闭偏好写入失败仍停止发送，更新本机记录中跳过，到期事件监听异常不发送', async t => {
   const { qq, state, bind, start, elapse, sends, events } = setup(t)
   await bind()
-  qq.toggle()
   start()
   state.resetting = true
   await qq.due(elapse())

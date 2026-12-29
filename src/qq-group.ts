@@ -153,11 +153,21 @@ export function useQqGroup(options: Options) {
       if (until <= Date.now()) throw 'invalid_binding'
       const old = binding.value
       let fertilizer = old?.fertilizer ?? false
+      let unreadable = false
       if (!old) {
         try {
-          const saved = JSON.parse(localStorage.getItem(key) ?? '{}')
-          fertilizer = saved?.uid === account && saved.fertilizer === true
-        } catch { status.value = errors.storage }
+          const raw = localStorage.getItem(key)
+          if (raw === null) fertilizer = true
+          else {
+            const saved = JSON.parse(raw)
+            if (typeof saved?.uid !== 'string' || !validUid(saved.uid) || typeof saved.fertilizer !== 'boolean') throw Error()
+            fertilizer = saved.uid !== account || saved.fertilizer
+          }
+          trace(fertilizer ? 'enhanced_qq_on' : 'enhanced_qq_off')
+        } catch {
+          unreadable = true
+          trace('enhanced_qq_storage')
+        }
       }
       binding.value = { uid: account, offline: result.offline, until, fertilizer }
       trace(result.offline ? 'enhanced_qq_offline' : 'enhanced_qq_verified')
@@ -167,6 +177,7 @@ export function useQqGroup(options: Options) {
       } else if (!old || old.offline !== result.offline) {
         status.value = ''
       }
+      if (unreadable) feedback(trace, '群提醒设置无法读取，已暂停群内肥料提醒')
       clearTimeout(leaseTimer)
       leaseTimer = setTimeout(() => {
         if (binding.value?.until !== until) return
