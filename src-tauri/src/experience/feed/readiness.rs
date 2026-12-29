@@ -6,12 +6,14 @@ use std::time::Instant;
 pub(crate) struct Icons {
     pub running: bool,
     pub cup: bool,
+    pub fork: bool,
 }
 
 pub(crate) fn read(frame: &[u8]) -> Icons {
     Icons {
         running: icons::running(frame),
         cup: icons::cup(frame),
+        fork: icons::fork(frame),
     }
 }
 
@@ -64,15 +66,16 @@ impl Readiness {
         self.last = Some(captured);
         // In-game the runner and low digit can both remain throughout a meal.
         // A manual meal also blocks Z, but never credits an automatic attempt.
-        let confirmed = icons.cup && self.pending;
-        self.consuming = icons.cup || (self.consuming && low);
+        let eating = icons.cup || icons.fork;
+        let confirmed = eating && self.pending;
+        self.consuming = eating || (self.consuming && low);
         // A single lost digit stops presses immediately but can still be
-        // followed by a cup confirming the most recent press.
+        // followed by either meal icon confirming the most recent press.
         if self.consuming || self.missed_low {
             self.pending = false;
         }
         // The runner starts a burst. After the first accepted Z it can be
-        // replaced by the rod before the cup appears, so don't gate retries
+        // replaced by the rod before eating begins, so don't gate retries
         // on it. A lost digit ends the burst even during confirmation grace.
         self.missed_low = !low;
         Availability {
@@ -88,13 +91,45 @@ mod tests {
     use super::*;
     use std::time::Duration;
     #[test]
+    fn fork_stops_retries_even_with_runner_and_lingering_low_stamina() {
+        let mut state = Readiness::default();
+        let now = Instant::now();
+        let runner = Icons {
+            running: true,
+            ..Icons::default()
+        };
+        let fork = Icons {
+            fork: true,
+            ..runner
+        };
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(state.observe_sample(runner, now, true).ready);
+        state.sent();
+        let first = state.observe_sample(fork, at(80), true);
+        assert!(first.confirmed && first.consuming && !first.ready);
+        assert!(!state.pending());
+        for (i, icon) in [fork, runner, runner, runner].into_iter().enumerate() {
+            let later = state.observe_sample(icon, at(160 + 80 * i as u64), true);
+            assert!(later.consuming && !later.confirmed && !later.ready);
+        }
+        state.observe_sample(runner, at(480), false);
+        assert!(state.observe_sample(runner, at(560), true).ready);
+        let manual = state.observe_sample(fork, at(640), true);
+        assert!(manual.consuming && !manual.ready && !manual.confirmed);
+        state.observe_sample(runner, at(720), false);
+        state.sent();
+        let last = state.observe_sample(fork, at(800), false);
+        assert!(last.confirmed && !last.ready);
+    }
+
+    #[test]
     fn runner_allows_immediate_retries_until_one_cup_confirmation() {
         let mut state = Readiness::default();
         let start = Instant::now();
         let at = |n| start + Duration::from_millis(n);
         let runner = Icons {
             running: true,
-            cup: false,
+            ..Icons::default()
         };
         let both = Icons {
             cup: true,
@@ -126,7 +161,7 @@ mod tests {
         let at = |i: u64| t + Duration::from_millis(i * 60);
         let runner = Icons {
             running: true,
-            cup: false,
+            ..Icons::default()
         };
         let blank = Icons::default();
         let mut state = Readiness::default();
@@ -155,7 +190,7 @@ mod tests {
             let start = Instant::now();
             let runner = Icons {
                 running: true,
-                cup: false,
+                ..Icons::default()
             };
             assert!(state.observe_sample(runner, start, true).ready);
             state.sent();
@@ -179,15 +214,15 @@ mod tests {
     fn manual_cup_or_discontinuous_capture_cannot_claim_success() {
         let now = Instant::now();
         let cup = Icons {
-            running: false,
             cup: true,
+            ..Icons::default()
         };
         for mode in 0..4 {
             let mut state = Readiness::default();
             state.observe_sample(
                 Icons {
                     running: true,
-                    cup: false,
+                    ..Icons::default()
                 },
                 now,
                 true,

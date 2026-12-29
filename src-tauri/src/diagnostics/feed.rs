@@ -15,6 +15,7 @@ pub(crate) struct FeedFrame {
     pub stroke_pixels: u16,
     pub running: bool,
     pub cup: bool,
+    pub fork: bool,
     pub consuming: bool,
     pub empty: bool,
     pub allowed: bool,
@@ -123,15 +124,15 @@ impl FeedTrace {
         run.frame = frame;
         run.frames = run.frames.saturating_add(1);
         run.reason = reason;
-        if reason == "cup_confirmed" {
+        if matches!(reason, "cup_confirmed" | "fork_confirmed") {
             run.emit(m, "complete", reason);
             self.0 = None;
         } else if reason == "low_gone" {
             if was_consuming && run.presses == 0 {
-                run.emit(m, "complete", "cup_cleared");
+                run.emit(m, "complete", "meal_cleared");
             } else {
                 let cause = if run.presses > 0 {
-                    "cup_unconfirmed"
+                    "meal_unconfirmed"
                 } else {
                     "candidate_lost"
                 };
@@ -174,6 +175,7 @@ mod tests {
             stroke_pixels: 75,
             running: true,
             cup: false,
+            fork: false,
             consuming: false,
             empty: false,
             allowed: true,
@@ -215,7 +217,7 @@ mod tests {
         assert_eq!(events[0]["reason"], "wait_runner");
         assert_eq!(events[1]["frames"], 51);
         assert_eq!(events[3]["run_id"], events[0]["run_id"]);
-        assert_eq!(events[3]["reason"], "cup_unconfirmed");
+        assert_eq!(events[3]["reason"], "meal_unconfirmed");
         assert_eq!(events[3]["presses"], 1);
         assert_eq!(events[3]["stamina"], "no_ink");
         assert_eq!(events[3]["last_candidate"]["stamina"], "contrast_low");
@@ -232,8 +234,23 @@ mod tests {
             },
             "cup_confirmed",
         );
+        trace.record(&service.metrics, probe(), "plan");
+        trace.record(
+            &service.metrics,
+            FeedFrame {
+                fork: true,
+                consuming: true,
+                ..probe()
+            },
+            "fork_confirmed",
+        );
         service.stop();
         let normal = read(&logs.join("toolbox-0.jsonl"));
+        let last = &normal.last().unwrap()["actions"]["feed"]["events"][3];
+        assert_eq!(last["event"], "complete");
+        assert_eq!(last["reason"], "fork_confirmed");
+        assert_eq!(last["fork"], true);
+        assert_eq!(last["cup"], false);
         assert_eq!(
             normal.last().unwrap()["actions"]["feed"]["events"][1]["event"],
             "complete"

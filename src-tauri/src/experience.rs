@@ -1115,7 +1115,7 @@ fn monitor(
             feed::evidence(frame.bgra, stamina, feeding.trace.active())
         {
             let reason = if availability.confirmed {
-                "cup_confirmed"
+                if signals.fork { "fork_confirmed" } else { "cup_confirmed" }
             } else if !detected && feeding.readiness.pending() {
                 "low_missing"
             } else if !detected
@@ -1129,8 +1129,10 @@ fn monitor(
                 "no_food"
             } else if signals.cup {
                 "cup_visible"
+            } else if signals.fork {
+                "fork_visible"
             } else if availability.consuming {
-                "cup_latched"
+                "meal_latched"
             } else if !check_feed {
                 "conflict"
             } else if !availability.ready {
@@ -1152,6 +1154,7 @@ fn monitor(
                     stamina: stamina.label(),
                     running: signals.running,
                     cup: signals.cup,
+                    fork: signals.fork,
                     consuming: availability.consuming,
                     empty,
                     allowed: check_feed,
@@ -1400,7 +1403,7 @@ fn monitor(
                 }
             }
         } else if let FeedAction::Cooldown(deadline) = action {
-            // Keep observing for a transient cup, lost stamina or empty food.
+            // Keep observing for a meal icon, lost stamina or empty food.
             // Never queue a press from a frame captured before the deadline.
             feed_frame = Some(frame.captured);
             wait = Some(
@@ -2006,7 +2009,7 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let step = |edges: &mut Edges, ms, hungry, running, cup| {
             let f = &mut edges.feeding;
-            let icons = feed::Icons { running, cup };
+            let icons = feed::Icons { running, cup, fork: false };
             let available = f.readiness.observe_sample(icons, at(ms), hungry);
             let action = f.decide(hungry, false, true, &available, at(ms));
             (action, available.confirmed)
@@ -2049,7 +2052,7 @@ mod tests {
             let mut step = |ms, low, running, missing| {
                 let icons = feed::Icons {
                     running,
-                    cup: false,
+                    ..feed::Icons::default()
                 };
                 let a = f
                     .readiness

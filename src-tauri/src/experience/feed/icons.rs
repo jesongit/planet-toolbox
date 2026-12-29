@@ -154,6 +154,37 @@ pub(crate) fn cup(frame: &[u8]) -> bool {
     CUP.visible(frame)
 }
 
+// Normalized green plane from the 2561×1439 lossless capture 20261229-020657-795,
+// [1128,1176) × [645,686). The mouse badge and remaining count are below it.
+// This is the left-click meal icon, separate from the empty slot above Z.
+const FORK: &[u8; 48 * 41] = include_bytes!("fork.bin");
+
+pub(crate) fn fork(frame: &[u8]) -> bool {
+    if frame.len() != 1280 * 720 * 4 {
+        return false;
+    }
+    // Keep the entire search within FEED_ICONS, even on cropped frames.
+    (663..=667).any(|y| {
+        (1150..=1154).any(|x| {
+            let green =
+                |dx: i32, dy: i32| frame[(((y + dy) * 1280 + x + dx) * 4 + 1) as usize] as i32;
+            // The three dark tines, two bright gaps and plate must align as
+            // a single glyph. A plain disc or another tool is not a meal.
+            let plate = green(0, -15).min(green(-18, 6)).min(green(18, 6));
+            if plate < 185 {
+                return false;
+            }
+            let light = plate.min(green(-6, 1)).min(green(3, 1));
+            let dark = green(-11, 1)
+                .max(green(-2, 1))
+                .max(green(8, 1))
+                .max(green(5, 12));
+            light - dark >= 27
+                && super::matches(frame, x as usize, y as usize, FORK, 48, false, 0.88)
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +200,36 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn meal_fork_requires_the_disc_tines_and_left_mouse_slot() {
+        // Replay the lossless icon plane, including its antialiased edge.
+        let at = |cx: usize, cy: usize| {
+            let mut frame = vec![0u8; 1280 * 720 * 4];
+            for (i, &green) in FORK.iter().enumerate() {
+                let offset = ((cy + i / 48 - 20) * 1280 + cx + i % 48 - 24) * 4;
+                frame[offset..offset + 3].fill(green);
+            }
+            frame
+        };
+        for (x, y) in [(1152, 665), (1150, 663), (1154, 667)] {
+            let frame = at(x, y);
+            assert!(fork(&frame));
+            assert!(!cup(&frame) && !running(&frame));
+        }
+        assert!(!fork(&at(1091, 572)) && !fork(&at(1221, 665)));
+        for (left, right) in [(1128, 1143), (1145, 1153), (1154, 1176)] {
+            let mut frame = at(1152, 665);
+            for y in 645..686 {
+                frame[(1280 * y + left) * 4..(1280 * y + right) * 4].fill(0);
+            }
+            assert!(!fork(&frame));
+        }
+        let mut cup_frame = vec![0; 1280 * 720 * 4];
+        draw(&mut cup_frame, &CUP, CUP.x, None);
+        assert!(!fork(&cup_frame));
+        assert!(!fork(&[]) && !fork(&vec![235; 1280 * 720 * 4]));
+    }
+
     #[test]
     fn independent_slots_require_whole_glyphs() {
         let mut frame = vec![0; 1280 * 720 * 4];
