@@ -196,6 +196,8 @@ struct State {
     deadline: Option<u64>,
     last_due: Option<u64>,
     message: Option<Message>,
+    // Current targets share the island but never the expiring task/receipt slots.
+    tracking: std::rc::Rc<str>,
     // Background reports must never replace an in-flight capture token or task.
     enhanced: Option<Message>,
     // Keep only the latest progress or receipt at each priority.
@@ -207,6 +209,7 @@ struct View {
     clock: String,
     fertilizer: String,
     engine: &'static str,
+    tracking: std::rc::Rc<str>,
     panel: status::Status,
     face: usize,
     dark: bool,
@@ -388,7 +391,9 @@ impl State {
     }
 
     fn has_enhanced(&self) -> bool {
-        self.enhanced.is_some() || self.pending_enhanced.iter().any(Option::is_some)
+        !self.tracking.is_empty()
+            || self.enhanced.is_some()
+            || self.pending_enhanced.iter().any(Option::is_some)
     }
 
     fn today(&self, now: u64) -> &[Creature] {
@@ -434,6 +439,7 @@ impl State {
             engine: activity(tick, reads, panel.source),
             clock: beijing_time(now),
             fertilizer: fertilizer(self.deadline, now),
+            tracking: self.tracking.clone(),
             panel,
             face: 0,
             dark: self.dark,
@@ -455,6 +461,46 @@ fn change(update: impl FnOnce(&mut State)) -> Result<(), String> {
     unsafe { refresh() };
     Ok(())
 }
+#[tauri::command]
+pub(crate) fn tracking_banner(
+    window: WebviewWindow,
+    session: u32,
+    message: String,
+) -> &'static str {
+    if window.label() != "main" {
+        return "failed";
+    }
+    #[cfg(local_module)]
+    let allowed = message.is_empty() || crate::enhanced::panel_allowed(session);
+    #[cfg(not(local_module))]
+    let allowed = {
+        let _ = session;
+        false
+    };
+    set_tracking(&message, allowed)
+}
+
+fn set_tracking(message: &str, allowed: bool) -> &'static str {
+    // A revoked session must still be able to remove its last visible targets.
+    let text = message.trim();
+    if !message.is_empty()
+        && (!allowed
+            || text.is_empty()
+            || text.chars().count() > 240
+            || text.lines().count() > 8
+            || text.chars().any(|c| c.is_control() && c != '\n'))
+    {
+        return "failed";
+    }
+    if STATE.with_borrow(|s| s.tracking.as_ref() == text)
+        || change(|s| s.tracking = text.into()).is_ok()
+    {
+        "accepted"
+    } else {
+        "failed"
+    }
+}
+
 #[tauri::command]
 pub(crate) fn enhanced_notice(
     window: WebviewWindow, feature: String, message: String, progress: bool,
@@ -812,7 +858,8 @@ unsafe fn animate(hwnd: HWND, finish: bool) {
 }
 unsafe fn transition(hwnd: HWND, view: &View, size: (i32, i32), reset: bool) {
     let now = Instant::now();
-    let expanded = !view.panel.name.is_empty() || view.roster.expanded();
+    let expanded =
+        !view.tracking.is_empty() || !view.panel.name.is_empty() || view.roster.expanded();
     let target = Frame::new(size, expanded);
     let base = Frame::new(paint::compact(view.dpi, size.0), false);
     let active = MOTION.with_borrow_mut(|slot| {
@@ -929,7 +976,7 @@ unsafe fn refresh() {
     // The island remains entirely click-through, including when the prompt is visible.
     if !s.continuous
         && s.message.is_none()
-        && (!s.enabled || (!EXCLUDED.get() && game_foreground()))
+        && ((!s.enabled && s.tracking.is_empty()) || (!EXCLUDED.get() && game_foreground()))
     {
         hide_unbound(hwnd);
         return;
@@ -987,6 +1034,7 @@ unsafe fn refresh() {
             v.as_ref().is_none_or(|old| {
                 old.dpi != dpi
                     || old.work != view.work
+                    || old.tracking != view.tracking
                     || old.panel != view.panel
                     || old.roster != view.roster
             })
@@ -1000,6 +1048,7 @@ unsafe fn refresh() {
                 dc,
                 dpi,
                 (r.right - r.left - px(12)).max(1),
+                &view.tracking,
                 view.panel.name,
                 &view.panel.summary,
                 &view.panel.detail,
@@ -1061,6 +1110,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             v.engine,
                             &v.clock,
                             &v.fertilizer,
+                            &v.tracking,
                             if opacity > 0. { body.name } else { "" },
                             &body.summary,
                             &body.detail,
@@ -1313,6 +1363,59 @@ mod tests {
         fertilizer_set(None).unwrap();
         assert!(!important::visible());
         assert!(WINDOW.get().is_null());
+    }
+    #[test]
+    fn tracking_survives_receipts_tasks_and_capture_without_enabling_the_idle_island() {
+        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        TEST_SCREEN.set(Some(monitor));
+        let first = "焕彩 · 三色锦鲤（右上）";
+        let second = "金色 · 黑鱼（中间）";
+        for text in [" ", "无效\0内容", &"字".repeat(241), &"行\n".repeat(9)] {
+            assert_eq!(set_tracking(text, true), "failed");
+        }
+        assert_eq!(set_tracking(first, false), "failed");
+        assert!(WINDOW.get().is_null());
+        assert_eq!(set_tracking(first, true), "accepted");
+        let hwnd = WINDOW.get();
+        assert!(!hwnd.is_null());
+        let view = || VIEW.with_borrow(|v| v.clone().unwrap());
+        assert_eq!(view().tracking.as_ref(), first);
+        assert_eq!(set_tracking(first, true), "accepted");
+        assert_eq!(report_enhanced("sync", "已同步", false), "accepted");
+        assert_eq!(view().panel.summary, "已同步");
+        STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
+        unsafe { refresh() }
+        assert_eq!(view().tracking.as_ref(), first);
+        assert!(continuous(true));
+        capture_progress(notice_anchor(), 72, "正在识别");
+        assert_eq!(set_tracking(second, true), "accepted");
+        assert_eq!(token(), Some(72));
+        assert_eq!(view().tracking.as_ref(), second);
+        assert_eq!(view().panel.name, "持续录入");
+        dismiss_capture(72);
+        assert!(continuous(false));
+        let task = Notice::Cooking.panel("等待出锅");
+        let snapshot = STATE.with_borrow(Clone::clone);
+        let v = snapshot.view(0, 0, [0; 6], task.clone(), 96, [0; 4]);
+        assert_eq!(v.panel, task);
+        assert_eq!(v.tracking.as_ref(), second);
+        TEST_SCREEN.set(Some(null_mut()));
+        unsafe { refresh() }
+        assert!(VIEW.with_borrow(Option::is_none));
+        TEST_SCREEN.set(Some(monitor));
+        unsafe { refresh() }
+        assert_eq!(WINDOW.get(), hwnd);
+        assert_eq!(view().tracking.as_ref(), second);
+        assert_eq!(set_tracking(first, false), "failed");
+        assert_eq!(view().tracking.as_ref(), second);
+        assert_eq!(set_tracking("", false), "accepted");
+        assert!(WINDOW.get().is_null());
+        change(|s| s.enabled = true).unwrap();
+        assert_eq!(set_tracking(first, true), "accepted");
+        assert_eq!(set_tracking("", true), "accepted");
+        assert!(view().tracking.is_empty());
+        assert!(STATE.with_borrow(|s| s.enabled));
+        shutdown();
     }
     #[test]
     fn enhanced_reports_leave_capture_continuous_and_tasks_in_control() {

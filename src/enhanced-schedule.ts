@@ -7,20 +7,27 @@ export function marketSchedule(
   stable: () => void,
   interval: () => number = () => 5000,
   scan: () => Promise<void> = async () => {},
+  alignScan: (delay: number) => number = delay => delay,
+  retryDelay: (delay: number) => number = delay => delay,
 ) {
   const refresh = 5 * 60_000
   const retry = [5000, 15000, 30000, 60000, 90000]
-  let generation = 0, failures = 0, deadline = 0
+  let generation = 0, failures = 0, deadline = 0, lastStart = 0
   let timer: number | undefined
   let reported = false
   function stop() {
     generation++
     clearTimeout(timer)
+    timer = undefined
     failures = deadline = 0
     reported = false
   }
   function next(id: number, delay: number) {
     if (id === generation) timer = window.setTimeout(() => tick(id), delay)
+  }
+  function scanDelay(start: number) {
+    const now = Date.now()
+    return Math.max(0, Math.min(deadline - now, alignScan(start + interval() - now)))
   }
   function finish(id: number, success: boolean, start: number) {
     if (id !== generation) return
@@ -28,16 +35,18 @@ export function marketSchedule(
     if (success) {
       deadline = Date.now() + refresh
       failures = 0
-      next(id, Math.min(refresh, Math.max(0, start + interval() - Date.now())))
+      next(id, scanDelay(start))
     } else {
       deadline = 0
-      next(id, retry[Math.min(failures++, retry.length - 1)])
+      next(id, retryDelay(retry[Math.min(failures++, retry.length - 1)]))
     }
   }
   async function tick(id: number) {
     if (id !== generation) return
-    if (busy()) return next(id, interval())
+    timer = undefined
+    if (busy()) return next(id, retryDelay(interval()))
     const start = Date.now()
+    lastStart = start
     let reason: Parameters<typeof read>[0] = failures ? 'retry' : deadline ? 'timer' : 'start'
     if (deadline && Date.now() < deadline) {
       const same = await sameWorld().catch(() => false)
@@ -46,9 +55,9 @@ export function marketSchedule(
         if (!reported) stable()
         reported = true
         if (!busy()) await scan()
-        return next(id, Math.max(0, Math.min(start + interval(), deadline) - Date.now()))
+        return next(id, scanDelay(start))
       }
-      if (busy()) return next(id, interval())
+      if (busy()) return next(id, retryDelay(interval()))
       reason = 'switch'
     }
     finish(id, await read(reason), start)
@@ -57,11 +66,18 @@ export function marketSchedule(
     stop()
     next(generation, delay)
   }
+  // 仅调整下一帧。已在途的一轮会自行读取新间隔，不重置行情复查期限或失败退避。
+  function retime(immediate = false) {
+    if (timer === undefined || (!deadline && !(immediate && failures))) return
+    clearTimeout(timer)
+    next(generation, immediate ? 0 : scanDelay(lastStart))
+  }
   async function manual(refreshNow: () => Promise<boolean>) {
     stop()
     const id = generation
     const start = Date.now()
+    lastStart = start
     finish(id, await refreshNow(), start)
   }
-  return { start, stop, manual }
+  return { start, stop, manual, retime }
 }

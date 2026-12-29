@@ -498,17 +498,26 @@ unsafe fn extent(dc: HDC, text: &str) -> i32 {
     size.cx
 }
 struct Body {
+    divider: i32,
     badge: RECT,
     name: Block,
     summary: Block,
     detail: Option<Block>,
     bottom: i32,
 }
-unsafe fn body(dc: HDC, dpi: i32, width: i32, name: &str, summary: &str, detail: &str) -> Body {
+unsafe fn body(
+    dc: HDC,
+    dpi: i32,
+    width: i32,
+    divider: i32,
+    name: &str,
+    summary: &str,
+    detail: &str,
+) -> Body {
     let px = |n| scaled(n, dpi);
     let pad = px(12);
     let content = (width - 2 * pad).max(1);
-    let top = px(HEAD + 7);
+    let top = divider + (px(HEAD + 7) - px(HEAD));
     let tag_w = {
         let _font = Font::select(dc, px(12), 600);
         (extent(dc, name) + px(14)).min(content / 2).max(1)
@@ -545,6 +554,7 @@ unsafe fn body(dc: HDC, dpi: i32, width: i32, name: &str, summary: &str, detail:
         .then(|| Block::new(dc, detail, px(12), 400, pad, first + px(4), content));
     let bottom = detail.as_ref().map_or(first, |d| d.rect.bottom) + px(9);
     Body {
+        divider,
         badge,
         name,
         summary,
@@ -553,10 +563,39 @@ unsafe fn body(dc: HDC, dpi: i32, width: i32, name: &str, summary: &str, detail:
     }
 }
 
+// Use the same wrapping for sizing and painting. The top block can change height
+// at any DPI without moving the clock or covering the receipt below it.
+unsafe fn stack(
+    dc: HDC,
+    dpi: i32,
+    width: i32,
+    tracking: &str,
+    name: &str,
+    summary: &str,
+    detail: &str,
+) -> [Option<Body>; 2] {
+    let top = scaled(HEAD, dpi);
+    let banner = (!tracking.is_empty()).then(|| {
+        body(
+            dc,
+            dpi,
+            width,
+            top,
+            super::Notice::Tracking.title(),
+            tracking,
+            "",
+        )
+    });
+    let divider = banner.as_ref().map_or(top, |b| b.bottom);
+    let task = (!name.is_empty()).then(|| body(dc, dpi, width, divider, name, summary, detail));
+    [banner, task]
+}
+
 pub(super) unsafe fn measure(
     dc: HDC,
     dpi: i32,
     max_width: i32,
+    tracking: &str,
     name: &str,
     summary: &str,
     detail: &str,
@@ -564,13 +603,9 @@ pub(super) unsafe fn measure(
 ) -> (i32, i32) {
     let px = |n| scaled(n, dpi);
     let limit = max_width.max(1).min(px(404));
-    if name.is_empty() && !roster.expanded() {
+    if tracking.is_empty() && name.is_empty() && !roster.expanded() {
         return compact(dpi, limit);
     }
-    let tag = {
-        let _font = Font::select(dc, px(12), 600);
-        extent(dc, name) + px(14)
-    };
     let natural = |text: &str, size, weight| {
         let weight = if text.starts_with("已录入") {
             400
@@ -591,15 +626,20 @@ pub(super) unsafe fn measure(
             .max()
             .unwrap_or(0)
     };
-    let row = tag + px(8) + natural(summary, 13, 600);
-    let width = (px(26) + row.max(natural(detail, 12, 400)))
-        .max(px(306))
-        .min(limit);
-    let bottom = if name.is_empty() {
-        px(HEAD)
-    } else {
-        body(dc, dpi, width, name, summary, detail).bottom
+    let row = |label: &str, text: &str| {
+        let _font = Font::select(dc, px(12), 600);
+        extent(dc, label) + px(14) + px(8) + natural(text, 13, 600)
     };
+    let mut content = row(name, summary).max(natural(detail, 12, 400));
+    if !tracking.is_empty() {
+        content = content.max(row(super::Notice::Tracking.title(), tracking));
+    }
+    let width = (px(26) + content).max(px(306)).min(limit);
+    let bottom = stack(dc, dpi, width, tracking, name, summary, detail)
+        .iter()
+        .flatten()
+        .next_back()
+        .map_or(px(HEAD), |b| b.bottom);
     (width, bottom + roster_height(roster, dpi))
 }
 
@@ -858,6 +898,7 @@ pub(super) unsafe fn draw(
     engine: &str,
     clock: &str,
     fertilizer: &str,
+    tracking: &str,
     name: &str,
     summary: &str,
     detail: &str,
@@ -903,7 +944,13 @@ pub(super) unsafe fn draw(
         },
         t.ink,
     ];
-    let body = (!name.is_empty()).then(|| body(canvas.dc, dpi, width, name, summary, detail));
+    let bodies = stack(canvas.dc, dpi, width, tracking, name, summary, detail);
+    let sections = || {
+        bodies
+            .iter()
+            .zip([t.green, t.blue])
+            .filter_map(|(body, color)| body.as_ref().map(|b| (b, color)))
+    };
     let _font = Font::select(canvas.dc, px(12), 600);
     let pixels = canvas.pixels();
     pixels.fill(t.card);
@@ -923,8 +970,8 @@ pub(super) unsafe fn draw(
                     }
                 }
             }
-        } else if let Some(b) = &body {
-            if y < top + px(1).max(1) && width > 2 * px(12) {
+        } else if let Some((b, accent)) = sections().find(|(b, _)| y >= b.divider && y < b.bottom) {
+            if y < b.divider + px(1).max(1) && width > 2 * px(12) {
                 row[px(12) as usize..(width - px(12)) as usize].fill(mix(t.card, t.line, 0.76));
             }
             let r = b.badge;
@@ -938,7 +985,7 @@ pub(super) unsafe fn draw(
                     let coverage = radius + 0.5 - v.hypot(dist(x, r.left, r.right));
                     row[x as usize] = mix(
                         t.card,
-                        mix(t.card, t.blue, if dark { 0.17 } else { 0.11 }),
+                        mix(t.card, accent, if dark { 0.17 } else { 0.11 }),
                         coverage,
                     );
                 }
@@ -960,11 +1007,12 @@ pub(super) unsafe fn draw(
             DT_SINGLELINE | DT_VCENTER,
         );
     }
-    let list_top = body.as_ref().map_or(top, |b| b.bottom);
-    if let Some(b) = body {
-        b.name.paint(canvas.dc, t.blue, true);
+    let mut list_top = top;
+    for (b, accent) in sections() {
+        list_top = b.bottom;
+        b.name.paint(canvas.dc, accent, true);
         b.summary.paint(canvas.dc, t.ink, false);
-        if let Some(detail) = b.detail {
+        if let Some(detail) = &b.detail {
             detail.paint(canvas.dc, mix(t.ink, t.muted, 0.42), false);
         }
     }
@@ -1129,7 +1177,7 @@ mod tests {
                     ("手动识别", result.lines().next().unwrap(), ""),
                     ("自动录入", "已录入生物 1 个　新增 银鱼 1星", ""),
                 ] {
-                    let card = body(sheet.dc, dpi, 360, name, summary, detail);
+                    let card = body(sheet.dc, dpi, 360, scaled(HEAD, dpi), name, summary, detail);
                     let block = card.detail.as_ref().unwrap_or(&card.summary);
                     let mut bold = String::new();
                     let mut full = String::new();
@@ -1175,6 +1223,7 @@ mod tests {
                     sheet.dc,
                     dpi,
                     360,
+                    "",
                     receipt.name,
                     &receipt.summary,
                     &receipt.detail,
@@ -1184,6 +1233,7 @@ mod tests {
                     sheet.dc,
                     dpi,
                     width,
+                    scaled(HEAD, dpi),
                     receipt.name,
                     &receipt.summary,
                     &receipt.detail,
@@ -1243,11 +1293,12 @@ mod tests {
                 let width = scaled(360, dpi);
                 let mut sheet = Surface::new(null_mut(), width * 2, scaled(480, dpi)).unwrap();
                 let dc = sheet.dc;
-                let (w, h) = measure(dc, dpi, width, "持续录入", status, result, &list);
+                let (w, h) = measure(dc, dpi, width, "", "持续录入", status, result, &list);
                 assert!(w <= width && h <= sheet.height);
                 assert_eq!(
                     h,
-                    body(dc, dpi, w, "持续录入", status, result).bottom + roster_height(&list, dpi)
+                    body(dc, dpi, w, scaled(HEAD, dpi), "持续录入", status, result).bottom
+                        + roster_height(&list, dpi)
                 );
                 sheet.pixels().fill(0xe2e8ef);
                 for (cx, dark) in [(width / 2, false), (width * 3 / 2, true)] {
@@ -1269,6 +1320,7 @@ mod tests {
                         "WGC",
                         "11:08",
                         "1:12:34",
+                        "",
                         "持续录入",
                         status,
                         result,
@@ -1288,6 +1340,81 @@ mod tests {
                         .join("../artifacts/tasks/capture-bold");
                     fs::create_dir_all(&dir).unwrap();
                     let file = fs::File::create(dir.join("浮窗预览.png")).unwrap();
+                    let mut encoder = png::Encoder::new(file, sheet.width as u32, (h + 32) as u32);
+                    encoder.set_color(png::ColorType::Rgb);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    encoder
+                        .write_header()
+                        .unwrap()
+                        .write_image_data(&rgb)
+                        .unwrap();
+                }
+            }
+        }
+    }
+    #[test]
+    fn tracking_wraps_above_the_task_and_roster_in_both_themes() {
+        let tracking = "焕彩 / 新图鉴 · 美丽月蝶鱼（左上）\n金色 · 三色锦鲤（右下）\n可升星 · 青鳉 1→3 星（中间）\n另有 2 个目标";
+        let (name, summary, detail) = (
+            "烹饪",
+            "第 2 / 5 轮 · 等待出锅",
+            "高品质开启 · 食材变化时停止",
+        );
+        let list = Roster::new(&[], Some(0));
+        for dpi in [96, 120, 144, 192] {
+            unsafe {
+                let width = scaled(360, dpi);
+                let mut sheet = Surface::new(null_mut(), width * 2, scaled(400, dpi)).unwrap();
+                let dc = sheet.dc;
+                let (w, h) = measure(dc, dpi, width, tracking, name, summary, detail, &list);
+                let [Some(banner), Some(task)] = stack(dc, dpi, w, tracking, name, summary, detail)
+                else {
+                    panic!("缺少追踪或任务")
+                };
+                assert_eq!(banner.divider, scaled(HEAD, dpi));
+                assert!(banner.summary.rect.bottom < task.divider);
+                assert!(task.divider < task.badge.top);
+                assert_eq!(task.bottom + roster_height(&list, dpi), h);
+                assert!(w <= width && h + 32 <= sheet.height);
+                assert_eq!(String::from_utf16(&banner.summary.text).unwrap(), tracking);
+                let (_, only) = measure(dc, dpi, width, tracking, "", "", "", &Roster::default());
+                assert_eq!(only, banner.bottom);
+                sheet.pixels().fill(0xe2e8ef);
+                for (cx, dark) in [(width / 2, false), (width * 3 / 2, true)] {
+                    let x = cx - w / 2;
+                    let radius = scaled(24, dpi);
+                    let clip = CreateRoundRectRgn(x, 16, x + w + 1, h + 17, radius, radius);
+                    SelectClipRgn(dc, clip);
+                    DeleteObject(clip);
+                    SetViewportOrgEx(dc, x, 16, null_mut());
+                    draw(
+                        dc, w, w, 1., h, dpi, dark, 4, "WGC", "11:08", "1:12:34", tracking, name,
+                        summary, detail, &list,
+                    );
+                    SetViewportOrgEx(dc, 0, 0, null_mut());
+                    SelectClipRgn(dc, null_mut());
+                    GdiFlush();
+                    let pixels = sheet.pixels();
+                    let theme = if dark { &NIGHT } else { &DAY };
+                    for (b, accent) in [(&banner, theme.green), (&task, theme.blue)] {
+                        let row = (16 + b.badge.top + 2) * width * 2 + x;
+                        let at = row + (b.badge.left + b.badge.right) / 2;
+                        assert_eq!(
+                            pixels[at as usize] & 0xffffff,
+                            mix(theme.card, accent, if dark { 0.17 } else { 0.11 })
+                        );
+                    }
+                }
+                if dpi == 144 && std::env::var_os("TOOLBOX_TRACKING_PREVIEW").is_some() {
+                    let count = ((h + 32) * sheet.width) as usize;
+                    let rgb: Vec<_> = sheet.pixels()[..count]
+                        .iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                        .collect();
+                    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../artifacts/tasks/tracking-broadcast");
+                    fs::create_dir_all(&dir).unwrap();
+                    let file = fs::File::create(dir.join("tracking.png")).unwrap();
                     let mut encoder = png::Encoder::new(file, sheet.width as u32, (h + 32) as u32);
                     encoder.set_color(png::ColorType::Rgb);
                     encoder.set_depth(png::BitDepth::Eight);
@@ -1343,6 +1470,7 @@ mod tests {
                         "WGC",
                         "18:28",
                         "1:12:34",
+                        "",
                         "烹饪",
                         "等待出锅",
                         "高品质开",
@@ -1392,6 +1520,7 @@ mod tests {
                     sheet.dc,
                     dpi,
                     600,
+                    "",
                     panel.name,
                     &panel.summary,
                     &panel.detail,
@@ -1439,6 +1568,7 @@ mod tests {
                         "WGC",
                         "18:28",
                         "1:12:34",
+                        "",
                         panel.name,
                         &panel.summary,
                         &panel.detail,
@@ -1498,7 +1628,7 @@ mod tests {
                 ),
                 (Roster::new(&[], Some(0)), "", "", ""),
             ] {
-                let (w, h) = measure(dc, dpi, 480, name, summary, detail, &list);
+                let (w, h) = measure(dc, dpi, 480, "", name, summary, detail, &list);
                 assert!(y + h < sheet.height);
                 for (cx, dark) in [(258, false), (774, true)] {
                     let x = cx - w / 2;
@@ -1523,6 +1653,7 @@ mod tests {
                         "WGC",
                         "11:08",
                         "1:12:34",
+                        "",
                         name,
                         summary,
                         detail,
@@ -1601,6 +1732,7 @@ mod tests {
                     dc,
                     d,
                     max,
+                    "",
                     "游戏截图",
                     "保存成功",
                     &"W".repeat(150),
@@ -1608,7 +1740,7 @@ mod tests {
                 );
                 assert!(w <= max && h > scaled(90, d));
                 assert_eq!(
-                    measure(dc, d, max, "", "隐藏", "隐藏", &Roster::default()),
+                    measure(dc, d, max, "", "", "隐藏", "隐藏", &Roster::default()),
                     (scaled(BASE, d), scaled(HEAD, d))
                 );
             }
@@ -1617,7 +1749,7 @@ mod tests {
             for (face, (engine, clock, fertilizer, name, summary, detail)) in
                 samples.into_iter().enumerate()
             {
-                let (w, h) = measure(dc, dpi, 520, name, summary, detail, &Roster::default());
+                let (w, h) = measure(dc, dpi, 520, "", name, summary, detail, &Roster::default());
                 assert!(w <= 520 && y + h + 24 <= sheet.height);
                 for (center, dark) in [(285, false), (855, true)] {
                     let x = center - w / 2;
@@ -1638,6 +1770,7 @@ mod tests {
                         engine,
                         clock,
                         fertilizer,
+                        "",
                         name,
                         summary,
                         detail,

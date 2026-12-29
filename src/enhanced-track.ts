@@ -6,27 +6,28 @@ const zones = ['左上', '上方', '右上', '左侧', '中间', '右侧', '左�
 export type Sighting = {
   id: number; key: string; rainbow: boolean | null; star: number | null; codex: number | null; zone: string
 }
-export type Tracking = { enabled: boolean; interval: number; rainbow: boolean; gold: boolean; journal: boolean }
-export const trackingDefaults: Tracking = { enabled: false, interval: 5, rainbow: true, gold: false, journal: true }
+export type Tracking = { enabled: boolean; interval: number; rainbow: boolean; gold: boolean; skipSelf: boolean }
+export const trackingDefaults: Tracking = { enabled: false, interval: 5, rainbow: false, gold: true, skipSelf: false }
 export const validInterval = (n: number) => Number.isInteger(n) && n >= 1 && n <= 3600
 
 export function readTracking(raw: string | null): Tracking {
   const saved = JSON.parse(raw ?? '{}')
+  // 旧图鉴字段仅用于辨认金色上线前的设置，升级时不替旧账号开通新播报。
+  const legacy = !('gold' in saved) && ('rainbow' in saved || 'journal' in saved)
   return { enabled: saved.enabled === true, interval: validInterval(saved.interval) ? saved.interval : 5,
-    rainbow: saved.rainbow !== false, gold: saved.gold === true, journal: saved.journal !== false }
+    rainbow: legacy ? saved.rainbow !== false : saved.rainbow === true,
+    gold: saved.gold === undefined ? !legacy : saved.gold === true,
+    skipSelf: saved.skipSelf === true }
 }
 
-export type TrackingOwner = Pick<Profile, 'uid' | 'nick'> & { starCode?: string }
+export type TrackingOwner = Pick<Profile, 'uid'> & { starCode?: string }
 
 // 只使用当前快照明确提供的房主信息，换图或缺少星空码都不补用上次的值。
 export function trackingOwner(profile?: TrackingOwner): TrackingOwner | undefined {
   const uid = profile?.uid
   if (typeof uid !== 'string' || !/^\d{9}$/.test(uid) || uid === '000000000') return
-  const raw = typeof profile?.nick === 'string' ? profile.nick : ''
-  const safe = [...raw].length <= 16 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(raw.replaceAll('\u200d', ''))
-  const nick = safe ? raw.trim().replaceAll('@', '＠').replaceAll('<', '＜').replaceAll('>', '＞') : ''
   const code = profile?.starCode
-  return typeof code === 'string' && /^[A-Z0-9]{8}$/.test(code) ? { uid, nick, starCode:code } : { uid, nick }
+  return typeof code === 'string' && /^[A-Z0-9]{8}$/.test(code) ? { uid, starCode:code } : { uid }
 }
 
 // 个体标识保留为字符串，避免长整数丢失精度。实例序号变化不应重新提醒同一个体。
@@ -35,23 +36,44 @@ function individualKey(row: Sighting) {
   return parts && parts[1] === String(row.id) ? parts[1] + '/' + parts[2] : row.key
 }
 
+type Label = { rank: number; text: string }
+type Target = Label & { key: string; groupText?: string }
+function grouped(targets: Label[]) {
+  const groups = new Map<string, { rank: number; count: number }>()
+  for (const {text,rank} of targets) groups.set(text, { rank, count: (groups.get(text)?.count ?? 0) + 1 })
+  return [...groups].sort((a, b) => a[1].rank - b[1].rank)
+}
+const more = (n: number) => '另有 ' + n + ' 个目标'
+const quantity = (n: number) => n > 1 ? ' ×' + n : ''
+
+// 常驻区始终反映当前目标，群里已通知过的个体仍可更新位置。
+export function targetBanner(targets: Target[]) {
+  const lines: string[] = []
+  let remaining = targets.length
+  for (const [text,group] of grouped(targets)) {
+    const line = text + quantity(group.count)
+    if (lines.length === 3 || [...lines.join('\n') + line].length > 215) break
+    lines.push(line)
+    remaining -= group.count
+  }
+  if (remaining) lines.push(more(remaining))
+  return lines.join('\n')
+}
+
 export function creatureAlerts(items: Item[]) {
   const catalog = new Map(items.filter(x => x.kind === 'creatures').map(x => [Number(x.id), x]))
   const seen = new Set<string>()
-  function collect(rows: Sighting[], settings: Tracking, profile: TrackingOwner, onDuplicate?: () => void) {
-    const owner = trackingOwner(profile)
-    if (!settings.enabled || !owner) return
-    const groups = new Map<string, { rank: number; count: number }>()
-    let count = 0, gold = false, duplicate = false
+  function match(rows: Sighting[], settings: Tracking) {
+    if (!settings.enabled) return []
+    const matches = new Map<string, Target>()
     for (const row of rows) {
       const item = catalog.get(row.id)
       if (!item?.name || !row.key || !zones.includes(row.zone)) continue
       const { star, codex } = row
-      const tags = []
+      const quality = row.rainbow === true ? '焕彩' : row.rainbow === false && item.qualityRank === 3 ? '金色' : ''
+      const tags = quality ? [quality] : []
       let upgrade = ''
-      if (row.rainbow === true && settings.rainbow) tags.push('焕彩')
-      if (row.rainbow === false && settings.gold && item.qualityRank === 3) tags.push('金色')
-      if (settings.journal && star !== null && [1,2,3].includes(star)) {
+      if (star !== null && [1,2,3].includes(star)) {
         if (codex === 0) tags.push('新图鉴')
         else if (codex !== null && [1,2].includes(codex) && star > codex) {
           tags.push('可升星')
@@ -59,37 +81,45 @@ export function creatureAlerts(items: Item[]) {
         }
       }
       if (!tags.length) continue
-      const key = owner.uid + ':' + individualKey(row)
-      if (seen.has(key)) {
-        duplicate = true
-        continue
-      }
-      // 提交前占用，等待回执或结果不明时也不重发。
-      seen.add(key)
-      if (tags[0] === '金色') gold = true
-      count++
-      const text = tags.join(' / ') + ' · ' + item.name + upgrade + '（' + row.zone + '）'
+      const key = individualKey(row)
+      if (matches.has(key)) continue
+      const zone = '（' + row.zone + '）'
+      const text = tags.join(' / ') + ' · ' + item.name + upgrade + zone
       const rank = tags[0] === '焕彩' ? 0 : tags[0] === '金色' ? 1 : tags[0] === '新图鉴' ? 2 : 3
-      groups.set(text, { rank, count: (groups.get(text)?.count ?? 0) + 1 })
+      // 群消息只用选中的品质、名称和区域，绝不复用含个人图鉴进度的本地文案。
+      const broadcast = quality === '焕彩' ? settings.rainbow : quality === '金色' && settings.gold
+      const groupText = broadcast ? quality + ' · ' + item.name + zone : undefined
+      matches.set(key, {key, text, rank, groupText})
     }
-    if (!count) {
-      if (duplicate) onDuplicate?.()
-      return
+    return [...matches.values()]
+  }
+  // 只有实际准备发群时才占用个体。跳过本岛、限流和本机显示均不消费群提醒。
+  function collect(targets: Target[], profile: TrackingOwner) {
+    const owner = trackingOwner(profile)
+    if (!owner) return
+    const fresh: Label[] = []
+    for (const target of targets) {
+      if (!target.groupText) continue
+      const key = owner.uid + ':' + target.key
+      if (seen.has(key)) continue
+      seen.add(key)
+      fresh.push({ text: target.groupText, rank: target.rank })
     }
-    const header = '房主 ' + (owner.nick ? owner.nick + ' · ' : '') + 'UID ' + owner.uid +
-      (owner.starCode ? ' · 星空码 ' + owner.starCode : '')
+    const count = fresh.length
+    if (!count) return
+    const gold = fresh.some(target => target.rank === 1)
+    const header = 'UID ' + owner.uid + (owner.starCode ? ' · 星空码 ' + owner.starCode : '')
     const lines: QqLine[] = [{ text: header, style: 'quote' }]
-    const icons = ['✨', '🟡', '📖', '⭐']
-    const more = (n: number) => '另有 ' + n + ' 个目标'
+    const icons = ['✨', '🟡']
     // 无有效星空码时，给 Bot 核对该 UID 后补充的首行后缀留出空间。
     const reserve = owner.starCode ? 0 : ' · 星空码 XXXXXXXX'.length
     let remaining = count, length = [...header].length + reserve
-    for (const [label, group] of [...groups].sort((a, b) => a[1].rank - b[1].rank)) {
-      const text = icons[group.rank] + ' ' + label + (group.count > 1 ? ' ×' + group.count : '')
+    for (const [label, group] of grouped(fresh)) {
+      const text = icons[group.rank] + ' ' + label + quantity(group.count)
       const rest = remaining - group.count
       const next = length + Array.from(text).length
       if ((lines.length === 9 && rest) || next + (rest ? more(rest).length : 0) > 300) break
-      lines.push({ text, style: group.rank <= 1 ? 'bold' : 'text' })
+      lines.push({ text, style: 'bold' })
       length = next
       remaining = rest
     }
@@ -97,5 +127,5 @@ export function creatureAlerts(items: Item[]) {
     const message = { title: '生物追踪 · ' + count + ' 个目标', lines, ...(!owner.starCode && { ownerUid:owner.uid }) }
     return { message, count, gold }
   }
-  return { collect, reset: () => seen.clear() }
+  return { match, collect, reset: () => seen.clear() }
 }

@@ -8,9 +8,11 @@ import { readLocalProfile } from '../shop-publish'
 import { journalTrace } from '../journal-actions'
 import { marketSchedule } from '../enhanced-schedule'
 import { enhancedNotices } from '../enhanced-notice'
+import { panelHotkey, panelKeyIssue, useLocalPanel } from '../enhanced-panel'
 import { masterEnabled, switchMaster, type MasterAction } from '../enhanced-master'
 import { useQqGroup } from '../qq-group'
 import { useTracking } from './useTracking'
+import type { Sighting } from '../enhanced-track'
 import { useTrackingAccess } from './useTrackingAccess'
 import { update } from '../updates'
 import { syncPreview, type GameJournal, type SyncPreview } from '../enhanced-sync'
@@ -69,13 +71,23 @@ const access = proxyRefs(useTrackingAccess({
   // 启动时两项验证可先后完成。手动开启后才首次获权则仍须用户主动开启追踪。
   granted: () => { if (!restored && (session.value || switching.value)) track.turnOff(false) },
 }))
+const panel = proxyRefs(useLocalPanel({
+  account: () => qq.binding?.uid ?? '',
+  authorized: () => access.allowed, currentAccess: access.current, rejected: access.rejected, invalid: qq.invalid,
+  session: () => valid(session.value) ? session.value : 0,
+  items, show: notices.show, schedule: panelSchedule,
+}))
 const track = proxyRefs(useTracking({
+  panel,
   items, show: notices.show, notify: qq.notify, notifyError: qq.notifyError, failure,
   account: () => qq.binding?.uid ?? '',
   authorized: () => access.allowed, currentAccess: access.current, rejected: access.rejected,
   session: () => valid(session.value) ? session.value : 0,
-  schedule: () => schedule(0),
-  read: session => invoke('enhanced_track', { session }),
+  schedule: () => panel.open ? watch.retime(true) : schedule(0),
+  banner: (session, message) => invoke('tracking_banner', { session, message }),
+  read: (session, draw) => draw
+    ? panel.deliver(invoke<Sighting[]>('enhanced_track', { session, panel:true }))
+    : invoke('enhanced_track', { session }),
 }))
 observe(() => qq.comparison, draft => {
   if (draft) botDialog.value?.showModal()
@@ -112,13 +124,16 @@ async function startBinding() {
   }
   await setEnabled('restore')
 }
+const sameWorld = () => invoke<boolean>('enhanced_watch',{session:session.value})
 const watch = marketSchedule(
-  () => invoke<boolean>('enhanced_watch',{session:session.value}),
+  () => track.active && !track.hasWorld() ? Promise.resolve(false) : sameWorld(),
   reason => poll(reason),
   () => !valid(session.value) || polling.value || reading.value || !!preview.value || props.resetting || track.scanning,
   () => journalTrace()('enhanced_watch_stable'),
-  () => track.active ? track.settings.interval * 1000 : 5000,
+  () => track.period,
   track.scan,
+  track.alignScan,
+  track.retryDelay,
 )
 function disable() {
   restored = false
@@ -151,6 +166,11 @@ function failure(e: unknown, log: ReturnType<typeof journalTrace>) {
 function schedule(delay: number) {
   if (!session.value || disposed || (!labels.value.length && !track.active)) watch.stop()
   else watch.start(delay)
+}
+function panelSchedule(opening: boolean) {
+  if (disposed || !valid(session.value) || (!track.active && !labels.value.length)) watch.stop()
+  else if (opening && !track.monitoring) schedule(0)
+  else watch.retime(opening)
 }
 function preference(key: Channel) {
   if (!session.value || switching.value) return
@@ -295,7 +315,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
   const manual = reason === 'manual'
   const id = session.value
   if (!valid(id) || (!labels.value.length && !track.active) || polling.value || reading.value || preview.value || props.resetting) return false
-  let captured = false
+  let captured = false, verified = false
   polling.value = true
   const log = journalTrace()
   log('enhanced_poll')
@@ -303,6 +323,17 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
   if (manual) notices.show(log, 'market', '正在检查行情', true)
   const current = () => valid(id) && (!!labels.value.length || track.active)
   try {
+    // 定时、手动和重试的整轮读取没有经过轻量探测。仅在确认仍是同一地图后允许短时保留旧帧。
+    let switched = reason === 'switch'
+    if (!switched && panel.open && track.hasWorld()) {
+      verified = await sameWorld().catch(() => false)
+      if (!current()) throw 'disabled'
+      switched = !verified
+    }
+    if (switched && track.active) {
+      await track.leaveWorld(log)
+      if (!current()) throw 'disabled'
+    }
     const tracking = track.active && access.current()
     if (!tracking && !labels.value.length) throw 'disabled'
     const world = await invoke<World>('enhanced_read',{session:id,sync:false,tracking,market:!!labels.value.length})
@@ -311,7 +342,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
     captured = true
     const { profile, visiting, gather } = world
     log(visiting ? 'enhanced_visit' : 'enhanced_home')
-    if (tracking && track.active) await track.scan(visiting ? { uid:profile.uid, nick:profile.nick } : profile, reason === 'switch')
+    if (tracking && track.active) await track.scan(visiting ? { uid:profile.uid } : profile, switched)
     if (!current()) throw 'disabled'
     if (!labels.value.length) {
       log('enhanced_done')
@@ -377,12 +408,12 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry') {
     if (access.rejected(e)) { log('enhanced_cancelled'); return false }
     const message = failure(e,log)
     if (current()) {
+      const trackingFailure = track.active && !captured
+      const retained = trackingFailure && await track.worldFailed(log, e, message, verified)
+      if (!current()) { log('enhanced_cancelled'); return false }
       report.value = message
-      host.value = ''
-      if (track.active && !captured) {
-        if (track.status !== message) notices.show(log, 'tracking', '等待扫描 · ' + message)
-        track.status = message
-      } else notices.failed(log, message, manual)
+      if (!retained) host.value = ''
+      if (!trackingFailure || (manual && retained)) notices.failed(log, message, manual)
     }
   } finally { polling.value = false }
   return captured
@@ -423,14 +454,30 @@ onUnmounted(() => {
         <template v-if="access.allowed && session && track.settings.enabled">
           <label class="interval">扫描间隔<span><input type="number" min="1" max="3600" step="1" :value="track.settings.interval"
             :disabled="switching" @change="track.editInterval" /> 秒</span></label>
+          <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.skipSelf"
+            title="自己的星球只在本机提醒，不向群里播报" @click="track.set({ skipSelf: !track.settings.skipSelf })">不播报自己<span /></button>
           <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.rainbow"
-            @click="track.set({ rainbow: !track.settings.rainbow })">焕彩提醒<span /></button>
+            @click="track.set({ rainbow: !track.settings.rainbow })">焕彩提醒（群）<span /></button>
           <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.gold"
-            @click="track.set({ gold: !track.settings.gold })">金色提醒<span /></button>
-          <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.journal"
-            @click="track.set({ journal: !track.settings.journal })">图鉴提醒（新图鉴、升星）<span /></button>
+            @click="track.set({ gold: !track.settings.gold })">金色提醒（群）<span /></button>
         </template>
         <p v-if="access.allowed && track.status" role="status">{{ track.status }}</p>
+        <template v-if="access.allowed && panel.available">
+          <button class="toggle" role="switch" aria-label="插件窗口" :disabled="!session || switching || panel.busy"
+            :aria-keyshortcuts="panelHotkey === 'ready' ? 'Alt+M' : undefined"
+            :aria-checked="panel.open" @click="panel.toggle()">
+            插件窗口<kbd :class="{ danger: panelKeyIssue }">Alt+M{{ panelKeyIssue && ' · ' + panelKeyIssue }}</kbd><span />
+          </button>
+          <template v-if="session && panel.open">
+            <label class="interval">窗口刷新间隔<span><input type="number" min="0.2" max="60" step="0.1"
+              :value="panel.settings.interval" :disabled="switching || panel.busy" @change="panel.edit($event,'interval')" /> 秒</span></label>
+            <button class="toggle" role="switch" :disabled="switching || panel.busy" :aria-checked="panel.settings.pinned"
+              @click="panel.set({pinned: !panel.settings.pinned})">窗口置顶<span /></button>
+            <label class="interval">窗口透明度<span><input type="number" min="50" max="100" step="1"
+              :value="panel.settings.opacity" :disabled="switching || panel.busy" @change="panel.edit($event,'opacity')" /> %</span></label>
+          </template>
+          <p v-if="panel.status" role="status">{{ panel.status }}</p>
+        </template>
         <template v-if="session && labels.length">
           <p v-if="host">{{ host }}</p>
           <p v-if="report" role="status">{{ report }}</p>
@@ -481,7 +528,7 @@ onUnmounted(() => {
       <p>总开关会记住你的选择。下次启动时，同一账号通过绑定验证后会自动开启。</p>
       <p>选择经 Bot 自动上传的内容。</p>
       <p v-if="qq.binding?.fertilizer && qq.listening">肥料发酵到期时会通知绑定的 QQ 群，群友可见。</p>
-      <p v-if="access.allowed">生物追踪提醒会在 QQ 群公开房主昵称、UID、可用的星空码、生物名称和大致方位。{{ track.active ? '本次将恢复追踪。' : '' }}</p>
+      <p v-if="access.allowed">焕彩和金色群提醒会公开房主 UID、可用的星空码、生物名称和大致方位。新图鉴和升星仅在本机显示。{{ track.settings.skipSelf ? '自己的星球仅在本机提醒。' : '' }}{{ track.monitoring ? '本次将恢复追踪。' : '' }}</p>
       <div class="choices">
         <label v-for="(label,key) in channels" :key="key"><input type="checkbox" v-model="choices[key]" />{{ label }}</label>
       </div>
@@ -536,6 +583,7 @@ details details { margin-left:8px }
 .qq-status { white-space:pre-line; color:var(--ink-2); margin:0 }
 .toggle, .actions { display:flex; align-items:center; justify-content:space-between; gap:8px }
 .toggle { padding: 0; min-height: 28px }
+.toggle kbd { margin-right:auto; font-size:12px }
 .toggle span { background:var(--line-strong); border-radius:16px; width:36px; padding:3px }
 .toggle span::after { content:''; display:block; border-radius:50%; background:white; width:14px; height:14px }
 [aria-checked=true] span { background:var(--blue-book) }

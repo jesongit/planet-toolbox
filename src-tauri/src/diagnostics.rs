@@ -378,11 +378,14 @@ impl Metrics {
             | "enhanced_panel_stale" | "enhanced_panel_copy_failed" => ("local_panel", "stop"),
             "enhanced_track_scan" | "enhanced_track_on" => ("tracking", "start"),
             "enhanced_track_preferences" | "enhanced_track_alert" | "enhanced_track_map_changed"
+            | "enhanced_track_skip_self_on" | "enhanced_track_skip_self_off"
+            | "enhanced_track_banner_set" | "enhanced_track_banner_clear"
             | "enhanced_track_deferred" | "enhanced_track_resumed"
             | "enhanced_track_gold_on" | "enhanced_track_gold_off" | "enhanced_track_gold_hit"
-            | "enhanced_track_owner_uid" | "enhanced_track_owner_named" | "enhanced_track_owner_code" => ("tracking", "applied"),
-            "enhanced_track_owner_missing" => ("tracking", "stop"),
+            | "enhanced_track_owner_uid" | "enhanced_track_owner_code" => ("tracking", "applied"),
+            "enhanced_track_owner_missing" | "enhanced_track_banner_failed" => ("tracking", "stop"),
             "enhanced_track_sent" | "enhanced_track_unchanged" | "enhanced_track_suppressed"
+            | "enhanced_track_self_skipped"
             | "enhanced_track_skipped" | "enhanced_track_off" | "enhanced_track_individual_seen" => ("tracking", "complete"),
             "enhanced_account_mismatch" => ("enhanced", "stop"),
             "enhanced_qq_verify" | "enhanced_qq_preview" => ("qq", "start"),

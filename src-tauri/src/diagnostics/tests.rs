@@ -242,8 +242,10 @@ fn local_panel_only_records_fixed_decisions() {
 fn visit_sync_and_tracking_record_only_fixed_event_names() {
     let replay = |m: &Metrics| {
         for reason in ["sync_home", "sync_visit", "track_gold_on", "track_gold_hit",
-            "track_owner_named", "track_owner_uid", "track_gold_off", "track_owner_missing",
-            "track_owner_code", "world_relay", "track_owner_001234567", "track_owner_Nickname", "sync_visit_PRIVATE1"] {
+            "track_skip_self_on", "track_owner_uid", "track_gold_off", "track_owner_missing",
+            "track_owner_code", "world_relay", "track_owner_001234567", "track_owner_Nickname", "sync_visit_PRIVATE1",
+            "track_banner_set", "track_self_skipped", "track_banner_clear", "track_banner_failed",
+            "track_skip_self_off", "track_banner_PRIVATE", "track_owner_named", "track_skipped"] {
             m.record_journal(84, &format!("enhanced_{reason}"), 6);
         }
     };
@@ -251,13 +253,20 @@ fn visit_sync_and_tracking_record_only_fixed_event_names() {
     replay(&off);
     assert_eq!(off.drain(), json!({}));
     let events = event_log("journal", replay);
-    assert_eq!(events.len(), 10);
+    assert_eq!(events.len(), 16);
     assert_eq!(events[1]["stage"], "enhanced");
     assert_eq!(events[3]["reason"], "enhanced_track_gold_hit");
     assert_eq!(events[4]["stage"], "tracking");
     assert_eq!(events[7]["event"], "stop");
     assert_eq!(events[8]["reason"], "enhanced_track_owner_code");
     assert_eq!(events[9]["reason"], "enhanced_world_relay");
+    assert_eq!(events[10]["event"], "applied");
+    assert_eq!(events[11]["event"], "complete");
+    assert_eq!(events[12]["reason"], "enhanced_track_banner_clear");
+    assert_eq!(events[13]["event"], "stop");
+    assert_eq!(events[14]["reason"], "enhanced_track_skip_self_off");
+    assert_eq!(events[15]["reason"], "enhanced_track_skipped");
+    assert_eq!(events[15]["event"], "complete");
     assert!(events.iter().all(|event| event["run_id"] == 84));
 }
 

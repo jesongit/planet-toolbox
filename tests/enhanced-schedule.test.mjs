@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { marketSchedule } from '../src/enhanced-schedule.ts'
 
-function setup(t) {
+function setup(t,retryDelay) {
   let now = 1000, scheduled, serial = 0
   const state = { same:true, busy:false, success:true, scans:0, interval:5000, probes:0, stable:0, reads:[] }
   const old = globalThis.window
@@ -17,7 +17,8 @@ function setup(t) {
   t.mock.method(globalThis, 'clearTimeout', id => { if (scheduled?.id === id) scheduled = undefined })
   const watch = marketSchedule(async () => { state.probes++; return state.same },
     async reason => { state.reads.push(reason); return state.success },
-    () => state.busy, () => state.stable++, () => state.interval, async () => { state.scans++ })
+    () => state.busy, () => state.stable++, () => state.interval, async () => { state.scans++ },
+    undefined,retryDelay)
   function advance(delay) {
     assert.equal(scheduled?.delay,delay)
     const {fn} = scheduled
@@ -81,6 +82,26 @@ test('手动刷新和关闭会废弃仍在途的旧探测结果',async t=>{
   assert.ok(idle())
 })
 
+test('长周期窗口在整轮读失败时按短间隔重试，成功后恢复原周期，重新开启可提前重试',async t=>{
+  const {watch,state,advance,idle}=setup(t,delay=>Math.min(delay,1000))
+  state.interval=60000
+  watch.start(0)
+  await advance(0)
+  state.same=false
+  state.success=false
+  await advance(60000)
+  await advance(1000)
+  state.success=true
+  state.same=true
+  watch.retime(true)
+  await advance(0)
+  await advance(60000)
+  assert.deepEqual(state.reads,['start','switch','retry','retry'])
+  assert.equal(state.scans,1)
+  watch.stop()
+  assert.ok(idle())
+})
+
 
 test('同一时钟按用户间隔调整，仍在五分钟准时刷新行情',async t=>{
   const {watch,state,advance}=setup(t)
@@ -93,4 +114,28 @@ test('同一时钟按用户间隔调整，仍在五分钟准时刷新行情',asy
   assert.equal(state.scans,2)
   assert.deepEqual(state.reads,['start','timer'])
   watch.stop()
+})
+
+test('切换刷新频率保留原行情期限，在途读取不叠加定时器，关闭后不唤醒', async t=>{
+  const {watch,state,advance,idle}=setup(t)
+  watch.start(0)
+  await advance(0)
+  state.interval=500
+  watch.retime(true)
+  await advance(0)
+  const underway=advance(500)
+  state.interval=121000
+  watch.retime()
+  await underway
+  await advance(121000)
+  await advance(121000)
+  await advance(57500)
+  assert.deepEqual(state.reads,['start','timer'])
+  assert.equal(state.scans,4)
+  state.interval=5000
+  watch.retime()
+  await advance(5000)
+  watch.stop()
+  watch.retime(true)
+  assert.ok(idle())
 })

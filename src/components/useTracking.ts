@@ -1,7 +1,7 @@
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import type { Item } from '../catalog-core.ts'
 import { journalTrace } from '../journal-actions.ts'
-import { creatureAlerts, readTracking, trackingDefaults, trackingOwner, validInterval,
+import { creatureAlerts, readTracking, targetBanner, trackingDefaults, trackingOwner, validInterval,
   type Sighting, type Tracking, type TrackingOwner } from '../enhanced-track.ts'
 import type { enhancedNotices } from '../enhanced-notice.ts'
 import type { useQqGroup } from '../qq-group.ts'
@@ -9,6 +9,8 @@ import type { useQqGroup } from '../qq-group.ts'
 type Group = ReturnType<typeof useQqGroup>
 type Trace = ReturnType<typeof journalTrace>
 const ownerMissing = '未确认房主，已跳过追踪'
+const transient = (error: unknown) =>
+  error === 'changed' || error === 'incomplete' || error === 'busy' || error === 'timeout'
 type Options = {
   account(): string
   session(): number
@@ -16,7 +18,15 @@ type Options = {
   currentAccess(): boolean
   rejected(error: unknown): boolean
   schedule(): void
-  read(session: number): Promise<Sighting[]>
+  panel?: {
+    open: boolean
+    settings: { interval: number }
+    hold(log: Trace, reason: string): boolean
+    wait(log: Trace): Promise<void>
+    ready(log: Trace): void
+  }
+  read(session: number, panel: boolean): Promise<Sighting[]>
+  banner(session: number, message: string): Promise<'accepted' | 'failed'>
   notify: Group['notify']
   notifyError: Group['notifyError']
   failure(error: unknown, trace: Trace): string
@@ -27,18 +37,51 @@ type Options = {
 export function useTracking(options: Options) {
   const settings = ref<Tracking>({ ...trackingDefaults })
   const alerts = creatureAlerts(options.items)
-  const active = computed(() => options.authorized() && settings.value.enabled &&
-    (settings.value.rainbow || settings.value.gold || settings.value.journal))
+  const monitoring = computed(() => options.authorized() && settings.value.enabled)
+  const active = computed(() => monitoring.value || !!(options.authorized() && options.panel?.open))
+  const period = computed(() => active.value ? Math.min(
+    monitoring.value ? settings.value.interval : Infinity,
+    options.panel?.open ? options.panel.settings.interval : Infinity,
+  ) * 1000 : 5000)
   const status = ref('')
   const scanning = ref(false)
-  let generation = 0, mutedUntil = 0, lastError = ''
+  let generation = 0, mutedUntil = 0, lastError = '', worldError = '', notifyAt = 0
+  let panelId = 0, retryFrame = false, deferred = false
   let world: TrackingOwner | undefined
+  let bannerText: string | undefined = '', bannerRevision = 0
+  let bannerQueue = Promise.resolve()
+  let expiry: ReturnType<typeof setTimeout> | undefined
+  // 有变化才更新，按顺序交给原生浮窗。旧帧不能在切图或停用后再显示。
+  function display(text: string, log = journalTrace()) {
+    clearTimeout(expiry)
+    expiry = undefined
+    if (text === bannerText) return
+    bannerText = text
+    const version = ++bannerRevision, session = options.session()
+    bannerQueue = bannerQueue.then(async () => {
+      if (text && (version !== bannerRevision || !session || session !== options.session() || !options.currentAccess())) return
+      const result = await options.banner(session, text).catch(() => 'failed')
+      if (result === 'accepted') {
+        log(text ? 'enhanced_track_banner_set' : 'enhanced_track_banner_clear')
+      } else {
+        if (version === bannerRevision) bannerText = undefined
+        log('enhanced_track_banner_failed')
+      }
+    })
+  }
+  function holdBanner(log: Trace) {
+    if (bannerText && expiry === undefined) expiry = setTimeout(() => display('', log), 3000)
+  }
+  onScopeDispose(() => display(''))
   const storageKey = () => 'xingjian.toolbox.enhanced.tracking.v1.' + options.account()
   function reset() {
+    display('')
     generation++
     mutedUntil = 0
+    notifyAt = 0
+    retryFrame = deferred = false
     world = undefined
-    lastError = status.value = ''
+    worldError = lastError = status.value = ''
   }
   watch(options.account, account => {
     reset()
@@ -49,8 +92,15 @@ export function useTracking(options: Options) {
     try { settings.value = readTracking(localStorage.getItem(storageKey())) }
     catch { status.value = '读取偏好失败，生物追踪已关闭' }
   }, { immediate: true, flush: 'sync' })
-  watch(options.authorized, allowed => {
-    if (!allowed) generation++
+  watch([options.authorized, options.session], ([allowed, session]) => {
+    if (!allowed || !session) {
+      generation++
+      display('')
+    }
+  }, { flush: 'sync' })
+  watch(() => options.panel?.open, () => {
+    panelId++
+    retryFrame = false
   }, { flush: 'sync' })
   function turnOff(save: boolean) {
     reset()
@@ -70,7 +120,7 @@ export function useTracking(options: Options) {
       status.value = '扫描间隔需为 1 至 3600 的整数秒'
       return options.show(log, 'tracking', status.value)
     }
-    const before = active.value
+    const before = monitoring.value
     let saved = true
     try { localStorage.setItem(storageKey(), JSON.stringify(next)) }
     catch {
@@ -83,16 +133,21 @@ export function useTracking(options: Options) {
     }
     settings.value = next
     generation++
+    notifyAt = 0
+    deferred = false
     if ('enabled' in change) log(next.enabled ? 'enhanced_track_on' : 'enhanced_track_off')
     else if ('gold' in change) log(next.gold ? 'enhanced_track_gold_on' : 'enhanced_track_gold_off')
+    else if ('skipSelf' in change) log(next.skipSelf ? 'enhanced_track_skip_self_on' : 'enhanced_track_skip_self_off')
     else log('enhanced_track_preferences')
-    const label = 'enabled' in change ? '生物追踪' : 'rainbow' in change ? '焕彩提醒' : 'gold' in change ? '金色提醒' : '图鉴提醒'
+    const label = 'enabled' in change ? '生物追踪' : 'skipSelf' in change ? '不播报自己'
+      : 'rainbow' in change ? '焕彩提醒（群）' : '金色提醒（群）'
     const summary = 'interval' in change ? '扫描间隔 ' + next.interval + ' 秒' :
       label + (Object.values(change)[0] ? '已开启' : '已关闭')
-    status.value = !saved ? '设置未保存，重启后请核对' : next.enabled && !active.value ? '已暂停扫描，所有提醒都已关闭' : ''
+    status.value = !saved ? '设置未保存，重启后请核对' : next.enabled && !next.rainbow && !next.gold ? '仅在本机提醒' : ''
     if (!active.value) world = undefined
+    if (!monitoring.value) display('', log)
     options.show(log, 'tracking', [summary, status.value].filter(Boolean).join('\n'))
-    if (before !== active.value || 'interval' in change) options.schedule()
+    if (before !== monitoring.value || 'interval' in change) options.schedule()
   }
   function editInterval(event: Event) {
     const input = event.target as HTMLInputElement
@@ -103,38 +158,113 @@ export function useTracking(options: Options) {
     status.value = message
     if (message === lastError) return log('enhanced_notice_unchanged')
     lastError = message
-    options.show(log, 'tracking', message)
+    options.show(log, monitoring.value ? 'tracking' : 'panel', message)
+  }
+  function waitingForWorld(log: Trace, message: string) {
+    if (status.value !== message) options.show(log, monitoring.value ? 'tracking' : 'panel', '等待扫描 · ' + message)
+    worldError = status.value = message
+  }
+  function defer(log: Trace) {
+    if (monitoring.value && !deferred && performance.now() >= notifyAt) {
+      deferred = true
+      log('enhanced_track_deferred')
+    }
+  }
+  function hasWorld() { return !!world }
+  async function leaveWorld(log: Trace) {
+    display('', log)
+    generation++
+    world = undefined
+    notifyAt = 0
+    deferred = false
+    if (options.panel?.open) await options.panel.wait(log)
+  }
+  async function worldFailed(log: Trace, error: unknown, message: string, verified: boolean) {
+    if (verified && world && transient(error) && options.panel?.open) {
+      defer(log)
+      holdBanner(log)
+      if (options.panel.hold(log, message)) return true
+    } else await leaveWorld(log)
+    if (active.value && options.session()) waitingForWorld(log, message)
+    return false
+  }
+  function retryDelay(fallback: number) {
+    // 仍在用插件窗口时及时复核，避免上次的长间隔或已过期的提醒形成长时间空白或忙循环。
+    return options.panel?.open ? Math.max(200, Math.min(1000, period.value, fallback)) : fallback
+  }
+  function alignScan(delay: number) {
+    if (retryFrame && options.panel?.open) return retryDelay(delay)
+    if (deferred) return Math.max(200, delay)
+    if (!monitoring.value || !notifyAt) return delay
+    const remaining = Math.ceil(notifyAt - performance.now())
+    // 4 秒窗口刷新和 5 秒提醒应在第 4、5 秒各读一次。原本重合的轮次若只差一次探测的
+    // 少量耗时，稍等到提醒到期，共用一帧，避免紧接着再读一遍。
+    const tolerance = options.panel?.open ? Math.min(50, period.value / 10) : 0
+    return remaining <= delay + tolerance ? Math.max(0, remaining) : delay
   }
   async function scan(profile?: TrackingOwner, switched = false) {
     const session = options.session()
     if (!session || !active.value || !options.currentAccess()) return
     const owner = profile === undefined && !switched ? world : trackingOwner(profile)
     const changed = !!world && !!owner && owner.uid !== world.uid
-    if (switched || owner?.uid !== world?.uid || owner?.nick !== world?.nick || owner?.starCode !== world?.starCode) generation++
+    if (switched || owner?.uid !== world?.uid || owner?.starCode !== world?.starCode) generation++
     world = owner
-    if (scanning.value) return
     const id = generation
     const current = () => session === options.session() && id === generation && active.value && options.currentAccess()
     const log = journalTrace()
-    log('enhanced_track_scan')
+    if (switched || changed || !owner) display('', log)
+    const panel = options.panel?.open ? options.panel : undefined
+    const windowId = panelId
+    if (panel && (switched || changed || !owner)) {
+      await panel.wait(log)
+      if (!current() || windowId !== panelId) return log('enhanced_cancelled')
+    }
+    if (scanning.value) return
+    // 窗口刷新和追踪共享采集。到达追踪周期时更新浮窗，仅群播报参与个体去重。
+    const start = performance.now()
+    const due = monitoring.value && (deferred || !panel || switched || changed || start >= notifyAt)
+    if (due) log('enhanced_track_scan')
     if (changed) log('enhanced_track_map_changed')
     if (!owner) {
+      retryFrame = !!panel
+      notifyAt = 0
+      defer(log)
       log('enhanced_track_owner_missing')
       return fail(log, ownerMissing)
     }
+    if (worldError && status.value === worldError) status.value = ''
+    worldError = ''
     if (lastError === ownerMissing) {
       lastError = ''
       if (status.value === ownerMissing) status.value = ''
     }
     scanning.value = true
     try {
-      const rows = await options.read(session)
-      if (!current()) return log('enhanced_cancelled')
+      const rows = await options.read(session, !!panel)
+      // 提醒偏好改变会使旧提醒失效。同期已经送达同一窗口、同一房主的有效帧仍能取消过期清理。
+      if (panel && panelId === windowId && world === owner && session === options.session() && options.currentAccess()) {
+        panel.ready(log)
+      }
+      if (!current() || (panel && windowId !== panelId)) return log('enhanced_cancelled')
+      retryFrame = false
+      if (lastError.startsWith('扫描未完成')) {
+        if (status.value === lastError) status.value = ''
+        lastError = ''
+      }
+      if (!due && expiry === undefined) return
+      const targets = alerts.match(rows, settings.value)
+      display(targetBanner(targets), log)
+      if (!due) return
+      if (deferred) log('enhanced_track_resumed')
+      deferred = false
+      notifyAt = start + settings.value.interval * 1000
+      if (!targets.length) return log('enhanced_track_unchanged')
+      if (!targets.some(target => target.groupText)) return log('enhanced_track_skipped')
+      if (settings.value.skipSelf && owner.uid === options.account()) return log('enhanced_track_self_skipped')
       if (Date.now() < mutedUntil) return log('enhanced_track_suppressed')
-      let duplicate = false
-      const result = alerts.collect(rows, settings.value, owner, () => { duplicate = true })
-      if (!result) return log(duplicate ? 'enhanced_track_individual_seen' : 'enhanced_track_unchanged')
-      log(owner.nick ? 'enhanced_track_owner_named' : 'enhanced_track_owner_uid')
+      const result = alerts.collect(targets, owner)
+      if (!result) return log('enhanced_track_individual_seen')
+      log('enhanced_track_owner_uid')
       if (owner.starCode) log('enhanced_track_owner_code')
       if (result.gold) log('enhanced_track_gold_hit')
       log('enhanced_track_alert')
@@ -154,9 +284,26 @@ export function useTracking(options: Options) {
         fail(log, '群提醒未确认 · ' + reason)
       })
     } catch (e) {
-      if (!current() || options.rejected(e)) return log('enhanced_cancelled')
-      fail(log, '扫描未完成 · ' + options.failure(e, log))
+      if (!current() || (panel && windowId !== panelId) || options.rejected(e)) return log('enhanced_cancelled')
+      const message = options.failure(e, log)
+      if (!current()) return log('enhanced_cancelled')
+      retryFrame = !!panel
+      if (due) notifyAt = 0
+      defer(log)
+      if (transient(e) && !switched && !changed) {
+        holdBanner(log)
+        if (panel && panel.hold(log, message)) return
+      } else display('', log)
+      if (panel && (e === 'world' || e === 'profile' || e === 'loading' || e === 'missing' || e === 'multiple')) {
+        // 必须重新读取房主，不能在下轮轻量检查后继续沿用先前身份。
+        world = undefined
+        notifyAt = 0
+      }
+      if (panel) await panel.wait(log)
+      if (!current() || (panel && windowId !== panelId)) return log('enhanced_cancelled')
+      fail(log, '扫描未完成 · ' + message)
     } finally { scanning.value = false }
   }
-  return { settings, active, status, scanning, scan, set, editInterval, reset, turnOff }
+  return { settings, active, monitoring, period, status, scanning, scan, alignScan, waitingForWorld,
+    hasWorld, leaveWorld, worldFailed, retryDelay, set, editInterval, reset, turnOff }
 }
