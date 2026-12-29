@@ -342,6 +342,7 @@ impl WindowReader {
         let requested = usage;
         let usage = usage.resolve(std::thread::current().name());
         let (wgc_label, gdi_label) = usage.labels();
+        let _step = capture_watch::stage("capture_validate");
         check()?;
         let policy = Policy::current();
         if std::mem::take(&mut self.rebuild_pending) {
@@ -361,8 +362,20 @@ impl WindowReader {
             if let Some(reason) = skip_wgc(policy, Instant::now(), retry) {
                 self.fallback(usage, reason, policy)?;
             } else {
+                let opening = Instant::now();
                 match wgc::Engine::new(hwnd, client) {
                     Ok(engine) => self.backend = Backend::Wgc(engine),
+                    Err(wgc::OPEN_BUSY) => {
+                        diag::capture_step(
+                            "wgc",
+                            0,
+                            0,
+                            "timeout",
+                            "wgc_open_wait",
+                            opening.elapsed(),
+                        );
+                        self.fallback(usage, Reason::Busy, policy)?;
+                    }
                     Err(_) => self.fallback(usage, Reason::Init, policy)?,
                 }
             }
@@ -485,7 +498,10 @@ impl WindowReader {
             return Err(REVOKED);
         }
         let captured = Instant::now();
-        let pixels = dib.capture(area)?;
+        let pixels = {
+            let _step = capture_watch::stage("gdi_bitblt");
+            dib.capture(area)?
+        };
         if !Policy::current().accepts(*session) {
             return Err(REVOKED);
         }

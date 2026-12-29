@@ -27,6 +27,7 @@ pub(crate) struct SavedScan {
 
 struct CaptureRequest {
     start: Instant,
+    focus: u64,
     claimed: bool,
     publish_available: bool,
     publishing: bool,
@@ -52,6 +53,7 @@ impl CaptureSlot {
         self.token = self.token.wrapping_add(1).max(1);
         self.request = Some(CaptureRequest {
             start: now,
+            focus: win::focus_generation(),
             claimed: false,
             publish_available: false,
             publishing: false,
@@ -98,7 +100,8 @@ impl CaptureState {
         let Some(request) = slot.request.as_mut() else {
             return false;
         };
-        if request.start.elapsed() >= Duration::from_secs(20)
+        if request.focus != win::focus_generation()
+            || request.start.elapsed() >= Duration::from_secs(20)
             || !std::mem::take(&mut request.publish_available)
         {
             return false;
@@ -191,12 +194,14 @@ pub fn codex_valid(window: WebviewWindow, token: u32, state: State<'_, CaptureSt
         && slot.token == token
         && slot.run.is_some_and(|r| Some(r.game) == game)
         && slot.request.as_ref().is_some_and(|r| {
-            r.claimed && r.start.elapsed() < crate::timing::capture::REQUEST_TIMEOUT
+            r.claimed
+                && r.focus == win::focus_generation()
+                && r.start.elapsed() < crate::timing::capture::REQUEST_TIMEOUT
         })
 }
 
 #[tauri::command]
-pub fn capture_codex(
+pub async fn capture_codex(
     window: WebviewWindow,
     token: u32,
     state: State<'_, CaptureState>,
@@ -204,55 +209,88 @@ pub fn capture_codex(
     if window.label() != "main" {
         return Err("仅限工具箱主窗口调用".into());
     }
-    #[cfg(windows)]
-    let anchor;
-    {
+    let (target, trace) = {
         let game = continuous::foreground();
         let mut request = state.request.lock().unwrap();
-        if request.run.is_none_or(|run| game != Some(run.game)) {
-            return Err(win::FOREGROUND.into());
-        }
-        let Some(r) = request.claim(token, Instant::now()) else {
-            return Err("截图请求已处理或过期，请重试".into());
-        };
-        #[cfg(windows)]
-        {
-            anchor = r.anchor;
-        }
-    }
-    #[cfg(windows)]
-    {
-        let bytes = win::capture_frame(&window).map_err(|error| {
-            let reason = match error {
-                win::FOREGROUND => "focus_lost",
-                win::OBSCURED => "obscured",
-                win::OFFSCREEN => "offscreen",
-                win::MOVED => "moved",
-                _ => "capture_failed",
-            };
-            let slot = state.request.lock().unwrap();
-            if let Some(run) = slot
-                .run
-                .filter(|r| slot.token == token && r.previous != Some("frame_failed"))
-            {
-                run.log("frame_failed", reason);
-            }
-            drop(slot);
-            win::explain(error).into_owned()
-        })?;
-        let mut slot = state.request.lock().unwrap();
-        let Some(run) = slot.run.filter(|_| slot.token == token) else {
+        let Some(run) = request.run.filter(|_| request.token == token) else {
             return Err("录入已停止".into());
         };
-        let Some(request) = slot.request.as_mut() else {
+        let Some(pending) = request.request.as_ref() else {
+            return Err("录入已停止".into());
+        };
+        let trace = run.capture_trace(pending);
+        if game != Some(run.game) || pending.focus != win::focus_generation() {
+            trace.log("rejected", "focus_lost");
+            return Err(win::FOREGROUND.into());
+        }
+        if request.claim(token, Instant::now()).is_none() {
+            trace.log("rejected", "claim_expired");
+            return Err("截图请求已处理或过期，请重试".into());
+        }
+        (run.game, trace)
+    };
+    #[cfg(windows)]
+    {
+        trace.log("progress", "claimed");
+        let bytes = win::capture_frame(&window, target, trace)
+            .await
+            .map_err(|error| {
+                let slot = state.request.lock().unwrap();
+                if let Some(run) = slot
+                    .run
+                    .filter(|r| slot.token == token && r.previous != Some("frame_failed"))
+                {
+                    run.log("frame_failed", error.reason);
+                }
+                drop(slot);
+                if matches!(error.reason, "capture_timeout" | "worker_stalled") {
+                    let handle = window.app_handle().clone();
+                    let _ = window.run_on_main_thread(move || {
+                        let current = handle.state::<CaptureState>();
+                        let stop_current = {
+                            let slot = current.request.lock().unwrap();
+                            slot.token == token && slot.run.is_some_and(|r| r.continuous)
+                        };
+                        if stop_current {
+                            stop(&handle, "capture_timeout", "截图未响应，已停止持续录入");
+                        }
+                    });
+                }
+                error.message
+            })?;
+        if !trace.valid(target) {
+            trace.log("cancelled", "focus_lost");
+            return Err(win::FOREGROUND.into());
+        }
+        let mut slot = state.request.lock().unwrap();
+        let Some(run) = slot.run.filter(|_| slot.token == token) else {
+            trace.log("cancelled", "token_changed");
+            return Err("录入已停止".into());
+        };
+        let Some(request) = slot.request.as_mut().filter(|r| r.claimed) else {
+            trace.log("cancelled", "request_ended");
             return Err("录入已停止".into());
         };
         request.publish_available = true;
         let single = !run.continuous;
         drop(slot);
         if single {
-            win::capture_progress(anchor, token, "正在识别…");
+            let handle = window.app_handle().clone();
+            let _ = window.run_on_main_thread(move || {
+                let state = handle.state::<CaptureState>();
+                let anchor = {
+                    let slot = state.request.lock().unwrap();
+                    slot.request
+                        .as_ref()
+                        .filter(|_| slot.token == token && slot.run.is_some_and(|r| !r.continuous))
+                        .map(|r| r.anchor)
+                };
+                if let Some(anchor) = anchor {
+                    win::capture_progress(anchor, token, "正在识别…");
+                }
+            });
         }
+        trace.log("complete", "frame_returned");
         Ok(tauri::ipc::Response::new(bytes))
     }
     #[cfg(not(windows))]

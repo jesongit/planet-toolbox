@@ -192,13 +192,13 @@ pub fn join() {
         unsafe {
             KillTimer(std::ptr::null_mut(), worker.timer);
         }
-        record_outcome(
-            worker
-                .task
-                .join()
-                .unwrap_or_else(|_| Err(failure("烹饪线程异常退出")))
-                .map_err(|e| e.0),
-        );
+        if let Some(result) = win::capture_watch::finish_worker(worker.task, "wgc_cooking") {
+            record_outcome(
+                result
+                    .unwrap_or_else(|_| Err(failure("烹饪线程异常退出")))
+                    .map_err(|e| e.0),
+            );
+        }
     }
 }
 unsafe extern "system" fn completed(_: HWND, _: u32, timer: usize, _: u32) {

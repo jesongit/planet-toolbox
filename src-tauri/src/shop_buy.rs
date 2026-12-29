@@ -25,9 +25,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use trace::Trace;
-use windows_sys::Win32::{
-    Foundation::HWND, Graphics::Dwm::DwmFlush, UI::WindowsAndMessaging::GetForegroundWindow,
-};
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetForegroundWindow};
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub struct Config {
@@ -127,7 +125,7 @@ pub fn interrupt() {
 }
 pub fn join() {
     if let Some(worker) = WORKER.take() {
-        let _ = worker.join();
+        let _ = win::capture_watch::finish_worker(worker, "wgc_shop");
     }
 }
 pub fn request_start(app: &AppHandle, id: usize, pid: u32) {
@@ -269,7 +267,7 @@ fn run(
         thread::sleep(timing::SHORTCUT_POLL);
     }
     trace.begin(session);
-    if unsafe { DwmFlush() } < 0 {
+    if !win::capture_watch::flush_compositor() {
         return Err("无法确认游戏画面");
     }
     let control = app.state::<cooking::Control>();

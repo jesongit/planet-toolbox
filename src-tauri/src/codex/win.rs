@@ -20,6 +20,9 @@ use windows_sys::{
 };
 
 pub(crate) mod island;
+pub(crate) mod capture_watch;
+mod manual;
+pub(crate) use manual::{capture_frame, focus_generation, track_focus, CaptureTrace};
 pub use island::{fertilizer_set, on_confirm};
 mod obstruction;
 pub(crate) mod reader;
@@ -411,10 +414,18 @@ impl ScreenDib {
     }
 }
 
-unsafe fn read_screen(game: HWND, pid: u32, rect: RECT) -> Result<Vec<u8>, &'static str> {
+unsafe fn read_screen(
+    game: HWND,
+    pid: u32,
+    rect: RECT,
+    current: impl Fn() -> bool,
+) -> Result<Vec<u8>, &'static str> {
     let (width, height) = capture_size(rect)?;
     let mut reader = WindowReader::default();
     let (raw, _) = reader.capture(game, rect, rect, CaptureUse::Manual, || {
+        if !current() {
+            return Err(FOREGROUND);
+        }
         if EqualRect(&rect, &visible_client(game, pid)?) == 0 {
             Err(MOVED)
         } else {
@@ -460,36 +471,6 @@ pub(crate) fn restore_after_cooking(app: &tauri::AppHandle) {
         unsafe {
             ShowWindow(hwnd.0, SW_SHOWNA);
         }
-    }
-}
-
-pub fn capture(window: &WebviewWindow) -> Result<Vec<u8>, String> {
-    capture_frame(window).map_err(|reason| explain(reason).into_owned())
-}
-
-pub(super) fn capture_frame(window: &WebviewWindow) -> Result<Vec<u8>, &'static str> {
-    // Synchronous Tauri commands run on the window thread, as do the notice timers.
-    unsafe {
-        let (game, pid) = foreground_game().ok_or(FOREGROUND)?;
-        let _overlay = island::hide_for_capture();
-        let hidden = window.hwnd().ok().filter(|w| {
-            IsIconic(w.0) == 0 && IsWindowVisible(w.0) != 0 && ShowWindow(w.0, SW_HIDE) != 0
-        });
-        let result = (|| {
-            if DwmFlush() < 0 {
-                return Err(FAILED);
-            }
-            let rect = visible_client(game, pid)?;
-            let data = read_screen(game, pid, rect)?;
-            if EqualRect(&rect, &visible_client(game, pid)?) == 0 {
-                return Err(MOVED);
-            }
-            Ok(data)
-        })();
-        if let Some(w) = hidden {
-            ShowWindow(w.0, SW_SHOWNA);
-        }
-        result
     }
 }
 

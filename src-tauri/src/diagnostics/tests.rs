@@ -383,6 +383,77 @@ fn alt_w_log_keeps_outcomes_and_stop_reasons_without_recognized_text() {
 }
 
 #[test]
+fn capture_flow_reports_stalls_and_recovery_without_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Metrics::default();
+    let log = m.runtime.get_or_init(|| runtime::Log::start(Some(dir.path().to_owned())));
+    let record = |id, event, reason| {
+        m.record_capture_step("alt_w", id, 1, event, reason, Duration::from_millis(1250))
+    };
+    record(1, "start", "capture");
+    record(1, "complete", "frame_ready");
+    record(2, "rejected", "busy");
+    for id in 3..=5 {
+        record(id, "timeout", "wgc_init");
+    }
+    record(5, "recovered", "wgc_init");
+    record(6, "timeout", "wgc_init");
+    record(7, "failed", "readback");
+    m.record_capture_step("wgc", 8, 0, "stalled", "session_close", Duration::from_secs(5));
+    assert_eq!(m.drain(), json!({}));
+    log.stop();
+    let rows = read(&dir.path().join("logs/runtime-0.jsonl"));
+    let records: Vec<_> = rows.iter().filter(|row| row["stage"] != "app").collect();
+    assert_eq!(records.len(), 6);
+    assert_eq!(records[0]["stage"], "alt_w");
+    assert_eq!(records[0]["event"], "timeout");
+    assert_eq!(records[0]["run_id"], 3);
+    assert_eq!(records[0]["elapsed_ms"], 1250);
+    assert_eq!(records[1]["run_id"], 5);
+    assert_eq!(records[1]["count"], 2);
+    assert_eq!(records[2]["event"], "recovered");
+    assert_eq!(records[3]["run_id"], 6);
+    assert_eq!(records[4]["event"], "failed");
+    assert_eq!(records[5]["stage"], "wgc");
+    assert_eq!(records[5]["event"], "stalled");
+    assert_eq!(records[5]["reason"], "session_close");
+    assert!(!dir.path().join("logs/toolbox-0.jsonl").exists());
+}
+
+#[test]
+fn capture_flow_preserves_failures_without_crowding_out_alt_w() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut svc = service(dir.path());
+    assert!(svc.set(true).enabled);
+    let m = &svc.metrics;
+    m.record_capture(11, 2, Duration::ZERO, "route", "single_press");
+    m.record_capture_step("alt_w", 11, 2, "timeout", "wgc_init", Duration::from_secs(2));
+    for id in 1..=140 {
+        m.record_capture_step("tray", id, 0, "complete", "show", Duration::ZERO);
+    }
+    m.record_capture_step("wgc", 23, 0, "stalled", "session_close", Duration::from_secs(5));
+    assert!(!svc.set(false).enabled);
+    let rows = read(&dir.path().join("logs/toolbox-0.jsonl"));
+    let actions = &rows.last().unwrap()["actions"];
+    assert_eq!(actions["alt_w"]["events"].as_array().unwrap().len(), 1);
+    let flow = &actions["capture_flow"]["events"];
+    assert_eq!(flow.as_array().unwrap().len(), 128);
+    assert_eq!(flow[0]["source"], "alt_w");
+    assert_eq!(flow[0]["run_id"], 11);
+    assert_eq!(flow[0]["round"], 2);
+    assert_eq!(flow[0]["elapsed_ms"], 2000);
+    assert_eq!(flow[0]["event"], "timeout");
+    assert_eq!(flow[0]["reason"], "wgc_init");
+    assert!(flow[0]["unix_ms"].as_u64().unwrap() > 0);
+    assert_eq!(flow[0].as_object().unwrap().len(), 7);
+    assert_eq!(flow[127]["event"], "stalled");
+    let incidents = read(&dir.path().join("logs/incidents-0.jsonl"));
+    assert_eq!(&incidents[0]["actions"]["capture_flow"]["events"], flow);
+    assert!(incidents[0]["actions"].get("alt_w").is_none());
+    assert_eq!(svc.metrics.drain(), json!({}));
+}
+
+#[test]
 fn enhanced_preview_records_only_aggregate_coverage() {
     let replay = |m: &Metrics| {
         for action in ["enhanced_preview", "enhanced_saved"] {

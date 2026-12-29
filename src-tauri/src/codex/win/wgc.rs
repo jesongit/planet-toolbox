@@ -1,4 +1,5 @@
 //! 只捕获调用方已验证的 HWND。client 和 area 均为屏幕物理像素坐标。
+use super::capture_watch;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -43,15 +44,17 @@ struct Apartment(bool);
 impl Drop for Apartment {
     fn drop(&mut self) {
         if self.0 {
+            let _step = capture_watch::stage("wgc_uninitialize");
             unsafe { RoUninitialize() }
         }
     }
 }
 
 // 初始化中途失败也关闭已创建的会话、帧池和帧。
-struct Close<T: Interface>(T);
+struct Close<T: Interface>(T, &'static str);
 impl<T: Interface> Drop for Close<T> {
     fn drop(&mut self) {
+        let _step = capture_watch::stage(self.1);
         if let Ok(c) = self.0.cast::<IClosable>() {
             let _ = c.Close();
         }
@@ -224,10 +227,14 @@ impl Inbox {
         frequency: i64,
         window: usize,
     ) -> windows::core::Result<()> {
-        let _guard = self.dequeue.lock().unwrap_or_else(|e| e.into_inner());
+        // 保留取帧和发布时间的顺序。释放旧帧时不持有取帧锁，避免 Close 等待回调。
+        let frame;
+        let _step = capture_watch::stage("wgc_dequeue_lock");
+        let guard = self.dequeue.lock().unwrap_or_else(|e| e.into_inner());
+        let _step = capture_watch::stage("wgc_dequeue");
         let began = Instant::now();
-        let frame = match pool.TryGetNextFrame() {
-            Ok(f) => Close(f),
+        frame = match pool.TryGetNextFrame() {
+            Ok(f) => Close(f, "wgc_close_frame"),
             Err(e) if e.code().is_ok() => return Ok(()),
             Err(e) => return Err(e),
         };
@@ -239,6 +246,7 @@ impl Inbox {
             state.failed = true;
             let old = state.frame.take();
             drop(state);
+            drop(guard);
             self.changed.notify_all();
             drop(old);
             return Ok(());
@@ -260,6 +268,7 @@ impl Inbox {
         if !state.failed && state.publish(ticks, at.min(began)) {
             let old = state.frame.replace(Arc::new(frame));
             drop(state);
+            drop(guard);
             self.changed.notify_all();
             drop(old);
         }
@@ -299,10 +308,69 @@ impl Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
+        let _step = capture_watch::stage("wgc_unsubscribe");
         let _ = self.pool.0.RemoveFrameArrived(self.token);
     }
 }
-static ACTIVE: Mutex<Weak<Stream>> = Mutex::new(Weak::new());
+
+pub(super) const OPEN_BUSY: &str = "等待共享 WGC 会话初始化超时";
+// None 仅表示已有一个创建者。锁只保护登记和发布，不跨系统调用或最后一个 Arc 的销毁。
+struct Shared<T> {
+    current: Mutex<Option<Weak<T>>>,
+    changed: Condvar,
+}
+enum Claim<'a, T> {
+    Existing(Arc<T>),
+    Create(Opening<'a, T>),
+}
+struct Opening<'a, T> {
+    shared: &'a Shared<T>,
+    stream: Weak<T>,
+}
+impl<T> Drop for Opening<'_, T> {
+    fn drop(&mut self) {
+        // 初始化失败也唤醒等待者，下一次允许重新建流。
+        *self
+            .shared
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(&mut self.stream));
+        self.shared.changed.notify_all();
+    }
+}
+impl<T> Shared<T> {
+    const fn new() -> Self {
+        Self {
+            current: Mutex::new(Some(Weak::new())),
+            changed: Condvar::new(),
+        }
+    }
+    fn claim(&self, wait: Duration) -> Result<Claim<'_, T>, &'static str> {
+        let slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut slot, _) = self
+            .changed
+            .wait_timeout_while(slot, wait, |v| v.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(stream) = slot.as_ref().ok_or(OPEN_BUSY)?.upgrade() {
+            return Ok(Claim::Existing(stream));
+        }
+        *slot = None;
+        Ok(Claim::Create(Opening {
+            shared: self,
+            stream: Weak::new(),
+        }))
+    }
+    fn retire(&self, stream: &Arc<T>) {
+        let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|s| s.as_ptr() == Arc::as_ptr(stream))
+        {
+            *slot = Some(Weak::new());
+        }
+    }
+}
+static ACTIVE: Shared<Stream> = Shared::new();
 // One auto-reset event per reader, signaled after the pending GPU copy. The
 // nonblocking Map remains authoritative even after a delayed or stale signal.
 struct Completion {
@@ -360,6 +428,7 @@ impl Completion {
 struct Mapping<'a>(&'a Mutex<ID3D11DeviceContext>, &'a ID3D11Texture2D);
 impl Drop for Mapping<'_> {
     fn drop(&mut self) {
+        let _step = capture_watch::stage("wgc_unmap");
         unsafe {
             self.0
                 .lock()
@@ -383,6 +452,7 @@ pub(super) struct Engine {
 impl Engine {
     pub(super) fn wait(&mut self, remaining: Duration) -> bool {
         use crate::timing::capture::{WGC_EVENT_WAIT, WGC_GPU_WAIT, WGC_POLL};
+        let _step = capture_watch::stage("wgc_wait_frame");
         let began = self.trace.as_ref().map(|_| Instant::now());
         let mut budget = remaining.min(WGC_POLL);
         let mut event = false;
@@ -427,6 +497,7 @@ impl Engine {
     // Publish any outstanding pool frames to other subscribers before setting
     // a strict action boundary. It never clears the shared frame or their cursors.
     pub(super) fn fence(&self) -> Result<Instant, &'static str> {
+        let _step = capture_watch::stage("wgc_fence");
         let s = &self.stream;
         for _ in 0..3 {
             let before = s
@@ -451,12 +522,10 @@ impl Engine {
         Ok(Instant::now())
     }
     pub(super) fn retire(&self) {
-        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if active.as_ptr() == Arc::as_ptr(&self.stream) {
-            *active = Weak::new();
-        }
+        ACTIVE.retire(&self.stream);
     }
     fn attach(hwnd: HWND, client: RECT, stream: Arc<Stream>, apartment: Apartment) -> Self {
+        let _step = capture_watch::stage("wgc_attach");
         let completion = stream
             .device
             .cast::<IDXGIDevice>()
@@ -483,6 +552,7 @@ impl Engine {
         client: RECT,
         pool_size: impl FnOnce(SizeInt32) -> SizeInt32,
     ) -> Result<Self, &'static str> {
+        let _step = capture_watch::stage("wgc_initialize");
         let apartment = match RoInitialize(RO_INIT_MULTITHREADED) {
             Ok(()) => Apartment(true),
             Err(e) if e.code() == RPC_E_CHANGED_MODE => Apartment(false),
@@ -498,19 +568,32 @@ impl Engine {
             pid,
             rect: [client.left, client.top, client.right, client.bottom],
         };
-        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(stream) = active.upgrade().filter(|s| {
-            s.identity == identity
-                && !s
+        let started = Instant::now();
+        let mut opening = loop {
+            let _step = capture_watch::stage("wgc_open_wait");
+            let remaining = crate::timing::capture::WGC_MANUAL_WAIT
+                .checked_sub(started.elapsed())
+                .ok_or(OPEN_BUSY)?;
+            let stream = match ACTIVE.claim(remaining)? {
+                Claim::Create(opening) => break opening,
+                Claim::Existing(stream) => stream,
+            };
+            if stream.identity != identity
+                || stream
                     .inbox
                     .latest
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .failed
-        }) {
+            {
+                ACTIVE.retire(&stream);
+                continue;
+            }
+            let _step = capture_watch::stage("wgc_verify_bounds");
             stream.verify_bounds(hwnd, client)?;
             return Ok(Self::attach(hwnd, client, stream, apartment));
-        }
+        };
+        let _step = capture_watch::stage("wgc_create_item");
         let mut frequency = 0;
         QueryPerformanceFrequency(&mut frequency).map_err(|_| "WGC 读取时钟频率失败")?;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
@@ -520,6 +603,7 @@ impl Engine {
             .map_err(|_| "WGC 创建窗口捕获项失败")?;
         let size = pool_size(item.Size().map_err(|_| "WGC 获取窗口尺寸失败")?);
         let bounds = bounds(hwnd, client, size)?;
+        let _step = capture_watch::stage("wgc_create_device");
         let (mut device, mut context) = (None, None);
         D3D11CreateDevice(
             None,
@@ -541,6 +625,7 @@ impl Engine {
         let direct = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)
             .and_then(|d| d.cast::<IDirect3DDevice>())
             .map_err(|_| "WGC 转换 WinRT 设备失败")?;
+        let _step = capture_watch::stage("wgc_create_pool");
         let pool = Close(
             Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &direct,
@@ -549,11 +634,14 @@ impl Engine {
                 size,
             )
             .map_err(|_| "WGC 创建帧池失败")?,
+            "wgc_close_pool",
         );
+        let _step = capture_watch::stage("wgc_create_session");
         let session = Close(
             pool.0
                 .CreateCaptureSession(&item)
                 .map_err(|_| "WGC 创建会话失败")?,
+            "wgc_close_session",
         );
         session
             .0
@@ -599,12 +687,14 @@ impl Engine {
             context: Mutex::new(context),
             device,
         });
+        let _step = capture_watch::stage("wgc_start");
         stream
             ._session
             .0
             .StartCapture()
             .map_err(|_| "WGC 启动捕获失败")?;
-        *active = Arc::downgrade(&stream);
+        opening.stream = Arc::downgrade(&stream);
+        drop(opening);
         Ok(Self::attach(hwnd, client, stream, apartment))
     }
 
@@ -615,6 +705,7 @@ impl Engine {
         bytes: &mut Vec<u8>,
         direct: &mut Option<&mut dyn FnMut(&[u8])>,
     ) -> Result<Option<Instant>, &'static str> {
+        let _step = capture_watch::stage("wgc_frame");
         if self.request.replace(not_before) != Some(not_before) {
             if let Some(stage) = &mut self.staging {
                 stage.pending = None;
@@ -701,18 +792,22 @@ impl Engine {
                 }
             })?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        match self
+        let _step = capture_watch::stage("wgc_context_lock");
+        let context = self
             .stream
             .context
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .Map(
-                &stage.texture,
-                0,
-                D3D11_MAP_READ,
-                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
-                Some(&mut mapped),
-            ) {
+            .unwrap_or_else(|e| e.into_inner());
+        let _step = capture_watch::stage("wgc_map");
+        let result = context.Map(
+            &stage.texture,
+            0,
+            D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+            Some(&mut mapped),
+        );
+        drop(context);
+        match result {
             Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
                 if let Some(t) = &mut self.trace {
                     t.gpu_busy += 1;
@@ -726,6 +821,7 @@ impl Engine {
         if let Some(t) = &mut self.trace {
             t.mapped_at_us = Some(not_before.elapsed().as_micros() as u64);
         }
+        let _step = capture_watch::stage("wgc_readback");
         let _mapping = Mapping(&self.stream.context, &stage.texture);
         let (width, height) = stage.size;
         let row = width as usize * 4;
@@ -742,6 +838,7 @@ impl Engine {
         area: RECT,
         at: Instant,
     ) -> Result<(), &'static str> {
+        let _step = capture_watch::stage("wgc_texture");
         let surface = frame.Surface().map_err(|_| "WGC 读取帧表面失败")?;
         let access: IDirect3DDxgiInterfaceAccess =
             surface.cast().map_err(|_| "WGC 获取 DXGI 接口失败")?;
@@ -788,11 +885,13 @@ impl Engine {
             });
         }
         let stage = self.staging.as_mut().ok_or("WGC 回读纹理不可用")?;
+        let _step = capture_watch::stage("wgc_context_lock");
         let context = self
             .stream
             .context
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _step = capture_watch::stage("wgc_copy");
         context.CopySubresourceRegion(&stage.texture, 0, 0, 0, 0, &texture, 0, Some(&region));
         context.Flush();
         stage.pending = Some((area, at));
@@ -838,6 +937,36 @@ unsafe fn read_rows(
 mod tests {
     use super::*;
     use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+
+    #[test]
+    fn stalled_creator_does_not_hold_the_registry_or_spawn_another_stream() {
+        let shared = Shared::<u32>::new();
+        let Claim::Create(mut opening) = shared.claim(Duration::ZERO).unwrap() else {
+            panic!("first reader should create the stream");
+        };
+        assert!(shared.current.try_lock().is_ok());
+        let timeout = Duration::from_millis(5);
+        assert!(matches!(shared.claim(timeout), Err(OPEN_BUSY)));
+        let stream = Arc::new(1);
+        opening.stream = Arc::downgrade(&stream);
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| shared.claim(Duration::from_secs(1)));
+            drop(opening);
+            let Claim::Existing(reused) = peer.join().unwrap().unwrap() else {
+                panic!("a subscriber must reuse the original stream");
+            };
+            assert!(Arc::ptr_eq(&reused, &stream));
+        });
+        shared.retire(&stream);
+        let Claim::Create(failed) = shared.claim(Duration::ZERO).unwrap() else {
+            panic!("retired stream should not be reused");
+        };
+        // 旧流的晚到退出不能撤掉新创建者，初始化失败则必须允许下次重试。
+        shared.retire(&stream);
+        assert!(matches!(shared.claim(Duration::ZERO), Err(OPEN_BUSY)));
+        drop(failed);
+        assert!(matches!(shared.claim(Duration::ZERO), Ok(Claim::Create(_))));
+    }
 
     #[test]
     fn mapped_and_copied_frames_scale_identically_and_skip_padding() {

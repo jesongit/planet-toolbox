@@ -25,7 +25,6 @@ use std::{
 use tauri::{AppHandle, Manager, WebviewWindow};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
-    Graphics::Dwm::DwmFlush,
     System::{
         DataExchange::*,
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
@@ -335,7 +334,7 @@ fn run(
         }
         thread::sleep(timing::SHORTCUT_POLL);
     }
-    if unsafe { DwmFlush() } < 0 {
+    if !win::capture_watch::flush_compositor() {
         return Err("无法确认游戏画面");
     }
     let control = app.state::<cooking::Control>();

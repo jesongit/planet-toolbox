@@ -622,7 +622,7 @@ pub(super) fn run(
         thread::sleep(timing::SHORTCUT_POLL);
     }
     input::check()?;
-    if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
+    if !win::capture_watch::flush_compositor() {
         return Err("无法确认游戏画面，请稍后重试");
     }
     let game = Game::bind(id, pid, input::check)?;

@@ -32,6 +32,9 @@ impl Run {
     pub fn log(self, event: &'static str, reason: &'static str) {
         capture_event(self.id, self.round, self.start.elapsed(), event, reason);
     }
+    pub(super) fn capture_trace(self, request: &CaptureRequest) -> win::CaptureTrace {
+        win::CaptureTrace::recording(self.id, self.round, request.start, request.focus)
+    }
     fn double_press(self, game: Game, now: Instant) -> bool {
         self.game == game
             && self
@@ -204,12 +207,22 @@ pub(crate) fn focus_changed(app: &AppHandle, hwnd: usize) {
 }
 
 fn dispatch(app: &AppHandle, token: u32, run_id: u32) {
+    let state = app.state::<CaptureState>();
+    let trace = {
+        let slot = state.request.lock().unwrap();
+        let (Some(run), Some(pending)) = (slot.run, slot.request.as_ref()) else {
+            return;
+        };
+        run.capture_trace(pending)
+    };
+    trace.log("start", "manual_request");
     crate::experience::unlock::manual_request(app);
+    trace.log("progress", "dispatch_webview");
     if app
         .emit_to("main", "codex-capture", (token, run_id))
         .is_err()
     {
-        let state = app.state::<CaptureState>();
+        trace.log("failed", "dispatch_failed");
         let mut slot = state.request.lock().unwrap();
         if slot.finish(token).is_some() {
             if slot.active().is_some() {
@@ -219,6 +232,8 @@ fn dispatch(app: &AppHandle, token: u32, run_id: u32) {
                 run.log("stop", "dispatch_failed");
             }
         }
+    } else {
+        trace.log("progress", "dispatched");
     }
 }
 

@@ -85,6 +85,10 @@ pub(crate) mod capture {
     pub(crate) const WGC_SHOP_WAIT: Duration = Duration::from_millis(150);
     pub(crate) const WGC_UNLOCK_WAIT: Duration = Duration::from_millis(160);
     pub(crate) const WGC_MANUAL_WAIT: Duration = Duration::from_millis(250);
+    // Includes the native calls outside of frame polling, including session teardown.
+    pub(crate) const MANUAL_TIMEOUT: Duration = Duration::from_secs(2);
+    pub(crate) const STALL_POLL: Duration = Duration::from_secs(1);
+    pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(1);
     pub(crate) const WGC_READBACK: Duration = Duration::from_millis(25);
     pub(crate) const WGC_EVENT_WAIT: Duration = Duration::from_millis(12);
     pub(crate) const WGC_POLL: Duration = Duration::from_millis(2);

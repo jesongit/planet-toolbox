@@ -146,8 +146,10 @@ fn toolbox_visible(window: WebviewWindow) -> tauri::Result<bool> {
 }
 
 static PANEL_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PANEL_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn report_visibility(window: &impl Emitter<tauri::Wry>, visible: bool) {
+    PANEL_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PANEL_VISIBLE.store(visible, std::sync::atomic::Ordering::Relaxed);
     let _ = window.emit("toolbox-visibility", visible);
 }
@@ -346,13 +348,21 @@ fn main() {
             // Resolve capture policy before registering shortcuts or starting any scanner.
             codex::win::reader::init(app.handle());
             diagnostics::init(app.handle());
+            codex::win::capture_watch::start(app.handle().clone());
             let shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyQ);
             let registration = app
                 .global_shortcut()
                 .on_shortcut(shortcut, |app, _, event| {
                     // MOD_NOREPEAT suppresses held keys. Ignore asynchronous releases.
-                    if event.state() == ShortcutState::Pressed && !codex::blocks(app, "alt_q") {
-                        toggle_panel(app);
+                    if event.state() == ShortcutState::Pressed {
+                        let trace = codex::win::CaptureTrace::action("alt_q");
+                        trace.log("start", "pressed");
+                        if codex::blocks(app, "alt_q") {
+                            trace.log("rejected", "continuous");
+                        } else {
+                            toggle_panel(app);
+                            trace.log("complete", "toggle_returned");
+                        }
                     }
                 });
             if let Err(error) = &registration {
@@ -435,12 +445,21 @@ fn main() {
                 .tooltip("星笺工具箱")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => activate(app),
-                    "quit" => request_exit(app.clone()),
-                    _ => {}
+                .on_menu_event(|app, event| {
+                    let (action, reason): (fn(&AppHandle), _) = match event.id.as_ref() {
+                        "show" => (activate, "show"),
+                        "quit" => (|app| request_exit(app.clone()), "quit"),
+                        _ => return,
+                    };
+                    let trace = codex::win::CaptureTrace::action("tray");
+                    trace.log("start", reason);
+                    action(app);
+                    trace.log("complete", "menu_handler_returned");
                 })
                 .on_tray_icon_event(|tray, event| {
+                    if matches!(&event, TrayIconEvent::Click { button: MouseButton::Right, .. }) {
+                        codex::win::CaptureTrace::action("tray").log("received", "right_click");
+                    }
                     if matches!(
                         event,
                         TrayIconEvent::Click {
@@ -449,7 +468,10 @@ fn main() {
                             ..
                         }
                     ) {
+                        let trace = codex::win::CaptureTrace::action("tray");
+                        trace.log("start", "left_click");
                         activate(tray.app_handle());
+                        trace.log("complete", "activate_returned");
                     }
                 })
                 .build(app)?;

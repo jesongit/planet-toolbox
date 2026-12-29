@@ -655,7 +655,7 @@ pub(super) fn dismiss_capture(id: u32) {
 pub(super) fn dismiss() {
     let _ = change(|s| s.message = None);
 }
-pub(super) struct Hidden;
+pub(super) struct Hidden(std::thread::ThreadId);
 pub(super) unsafe fn hide_for_capture() -> Hidden {
     HIDDEN.set(true);
     important::hide();
@@ -663,10 +663,15 @@ pub(super) unsafe fn hide_for_capture() -> Hidden {
     if !hwnd.is_null() && !(EXCLUDED.get() && STATE.with_borrow(|s| s.continuous)) {
         ShowWindow(hwnd, SW_HIDE);
     }
-    Hidden
+    Hidden(std::thread::current().id())
 }
 impl Drop for Hidden {
     fn drop(&mut self) {
+        // A UI dispatch can fail during shutdown. Never initialize overlay TLS
+        // or touch windows on the executor that drops the rejected callback.
+        if self.0 != std::thread::current().id() {
+            return;
+        }
         HIDDEN.set(false);
         unsafe { refresh() }
     }

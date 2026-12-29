@@ -11,6 +11,7 @@ pub(super) fn retain_incidents(sample: &mut Value) -> bool {
             events.iter().any(|e| {
                 let reason = e["reason"].as_str().unwrap_or_default();
                 match e["event"].as_str() {
+                    Some("timeout" | "stalled") if name == "capture_flow" => true,
                     Some("rejected" | "input_failed" | "failed" | "error") => true,
                     Some("stop") => !matches!(
                         reason,

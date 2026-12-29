@@ -113,12 +113,22 @@ impl Metrics {
         self.record_step(&self.visit_events, event, json!({
             "run_id":run_id,"step":step,"event":event,"frames":frames,"hits":hits,"elapsed_ms":elapsed.as_millis(),"reason":reason}));
     }
-    fn record_step(&self, queue: &Mutex<Vec<Value>>, event: &str, mut row: Value) {
+    fn record_step(&self, queue: &Mutex<Vec<Value>>, event: &str, row: Value) {
         let mut events = queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.push_step(&mut events, event, row, |label| {
+            matches!(label, "stop" | "complete" | "failed")
+        });
+    }
+    fn push_step(
+        &self,
+        events: &mut Vec<Value>,
+        event: &str,
+        mut row: Value,
+        terminal: impl Fn(&str) -> bool,
+    ) {
         if !self.active.load(Acquire) {
             return;
         }
-        let terminal = |label: &str| matches!(label, "stop" | "complete" | "failed");
         if events.len() >= 128 {
             if let Some(i) = events
                 .iter()
@@ -284,6 +294,48 @@ pub(crate) fn capture_event(
     reason: &'static str,
 ) {
     metrics().record_capture(run_id, round, elapsed, event, reason)
+}
+
+// Only internal stage and reason codes. Neither UI text nor captured content crosses here.
+pub(crate) fn capture_step(
+    source: &'static str,
+    run_id: u64,
+    round: u32,
+    event: &'static str,
+    reason: &'static str,
+    elapsed: Duration,
+) {
+    metrics().record_capture_step(source, run_id, round, event, reason, elapsed)
+}
+
+impl Metrics {
+    fn record_capture_step(
+        &self,
+        source: &'static str,
+        run_id: u64,
+        round: u32,
+        event: &'static str,
+        reason: &'static str,
+        elapsed: Duration,
+    ) {
+        let critical = |label: &str| matches!(label, "timeout" | "stalled" | "failed" | "recovered");
+        if critical(event) {
+            if let Some(log) = self.runtime.get() {
+                log.record(run_id, source, event, reason, elapsed.as_millis() as u64);
+            }
+        }
+        if !self.active.load(Acquire) {
+            return;
+        }
+        let row = json!({
+            "source":source, "run_id":run_id, "round":round,
+            "event":event, "reason":reason, "elapsed_ms":elapsed.as_millis(),
+        });
+        // UI and capture workers never wait on each other to publish a trace.
+        if let Ok(mut events) = self.capture_flow.try_lock() {
+            self.push_step(&mut events, event, row, critical);
+        }
+    }
 }
 
 // A native query can fail before the UI knows which check ran. Never log the PID or path.
@@ -817,6 +869,7 @@ impl Default for Metrics {
             visit_events: Mutex::default(),
             shop_events: Mutex::default(),
             capture_events: Mutex::default(),
+            capture_flow: Mutex::default(),
             journal_events: Mutex::default(),
             important_events: Mutex::default(),
             distribution: Mutex::default(),
@@ -840,6 +893,7 @@ struct Metrics {
     visit_events: Mutex<Vec<Value>>,
     shop_events: Mutex<Vec<Value>>,
     capture_events: Mutex<Vec<Value>>,
+    capture_flow: Mutex<Vec<Value>>,
     journal_events: Mutex<Vec<Value>>,
     important_events: Mutex<Vec<Value>>,
     distribution: Mutex<Vec<Value>>,
@@ -1052,6 +1106,10 @@ impl Metrics {
         );
         if !capture.is_empty() {
             out["alt_w"]["events"] = Value::Array(capture);
+        }
+        let flow = std::mem::take(&mut *self.capture_flow.lock().unwrap_or_else(|e| e.into_inner()));
+        if !flow.is_empty() {
+            out["capture_flow"]["events"] = Value::Array(flow);
         }
         let journal = std::mem::take(
             &mut *self
