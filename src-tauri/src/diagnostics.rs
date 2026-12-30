@@ -595,6 +595,7 @@ impl Metrics {
             | "enhanced_groups_verified" | "enhanced_groups_missing"
             | "enhanced_scope_verified" | "enhanced_scope_missing"
             | "enhanced_missing_code" | "enhanced_crops" | "enhanced_shop" | "enhanced_consignments"
+            | "enhanced_shop_filtered" | "enhanced_shop_common"
             | "enhanced_read_manual" | "enhanced_read_start" | "enhanced_read_switch"
             | "enhanced_read_timer" | "enhanced_read_retry" | "enhanced_watch_stable" | "enhanced_identity_fallback"
             | "enhanced_world_post" | "enhanced_world_relay" | "enhanced_sold" | "enhanced_received" | "enhanced_skipped" => ("enhanced", "applied"),

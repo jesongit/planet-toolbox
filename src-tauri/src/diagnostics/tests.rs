@@ -578,6 +578,18 @@ fn enhanced_trace_only_includes_known_stages() {
 }
 
 #[test]
+fn shop_filter_logs_only_fixed_outcomes() {
+    let rows = event_log("journal", |m| {
+        for action in ["enhanced_shop_filtered", "enhanced_shop_common", "enhanced_shop_肉"] {
+            m.record_journal(8, action, 20);
+        }
+    });
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["reason"], "enhanced_shop_filtered");
+    assert_eq!(rows[1]["reason"], "enhanced_shop_common");
+}
+
+#[test]
 fn upload_history_and_sync_wait_are_opt_in_and_exclude_details() {
     let replay = |m: &Metrics| {
         for action in [

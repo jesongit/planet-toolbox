@@ -13,7 +13,7 @@ const now = 1800000000000, playerUid = '001234567'
 const wood = { key:'slot-secret', itemId:30113, state:1, price:5, quantity:10, shiny:false }
 const world = {
   playerUid, visiting:true, profile:{ uid:'987654321', nick:'房主测试', starCode:'TEST0001' },
-  prices:[[120027,6],[120054,12],[120054,19]], goods:[[1515,220],[2000050,10],[2000050,10]],
+  prices:[[120027,6],[120054,12],[120054,19]], goods:[[1515,220],[2000050,10],[60796,140],[60796,140]],
   slots:[wood,{ ...wood, key:'fish', itemId:43018, quantity:1, price:96, shiny:true }],
 }
 const ok = { ids:['receipt-secret'] }
@@ -49,7 +49,7 @@ test('按实际提交记录商品和分批回执，保持本机账号隔离，�
   })
   assert.deepEqual(readUploads(playerUid),[{ at:now, visiting:true, owner, parts:[
     {channel:'crops',result:'confirmed',rows:[{name:'水稻',price:6}]},
-    {channel:'shop',result:'confirmed',rows:[{name:'肉'}]},
+    {channel:'shop',result:'confirmed',rows:[{name:'红白波点短袜'}]},
     {channel:'consignments',result:'confirmed',rows:[{name:'龙血树木',price:5,quantity:10,shiny:false}]},
     {channel:'consignments',result:'timeout',rows:[{name:'心鸟蛤',price:96,quantity:1,shiny:true}]},
   ]}])
@@ -65,7 +65,18 @@ test('按实际提交记录商品和分批回执，保持本机账号隔离，�
   assert.equal(rows.length,2)
   assert.deepEqual(rows[0].parts,[{channel:'sold', result:'confirmed', rows:[{name:'龙血树木'}]}])
   assert.deepEqual(rows[0].owner,owner)
-  assert.doesNotMatch(JSON.stringify(rows), /secret|ABC01234|TEST0001|001234567|映央大圆桌|菠萝/)
+  assert.doesNotMatch(JSON.stringify(rows), /secret|ABC01234|TEST0001|001234567|映央大圆桌|菠萝|肉/)
+})
+
+test('只有常驻商品时不调用上传、不写回执和明细，既有历史原样保留', async t => {
+  const {db,run,events} = setup(t)
+  const key = 'xingjian.toolbox.upload-history.v1.' + playerUid
+  const old = [{at:now-1,visiting:true,parts:[{channel:'shop',result:'confirmed',rows:[{name:'肉'}]}]}]
+  db.set(key,JSON.stringify(old))
+  await run(()=>assert.fail('不应发送空清单'),{...world,goods:[[2000050,10],[2000051,10]]},{shop:true})
+  assert.deepEqual(readUploads(playerUid),old)
+  assert.equal(db.has(receiptsKey),false)
+  assert.deepEqual(events,[])
 })
 
 test('拜访只展示同次确认的房主星空码，旧版、缺码、错人、冲突与失败分项不串码', async t => {

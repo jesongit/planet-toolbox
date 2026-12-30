@@ -32,6 +32,16 @@ test('首次、换岛、回家和主动检查有反馈，静默轮询去重，�
   assert.equal(messages.length,5)
 })
 
+test('只有常驻商品时说明跳过原因，不重复提示或虚报商品上传成功', () => {
+  const {finish,messages} = setup()
+  finish({onlyCommon:true})
+  finish({onlyCommon:true})
+  assert.equal(messages.length,1)
+  assert.match(messages[0].message,/无新增上传\n格连商店仅有常驻商品，已跳过/)
+  finish({onlyCommon:true,confirmed:[{channel:'crops',body:{entries:[{}]}}]})
+  assert.match(messages[1].message,/上传已确认\n菜价 1\n格连商店仅有常驻商品，已跳过/)
+})
+
 test('发布进度和确认分开，分批累计，仅统计确认项，同时展示部分失败', () => {
   const { notices, finish, log, messages } = setup()
   notices.startUpload(log,visit,false)

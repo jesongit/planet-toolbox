@@ -136,7 +136,7 @@ test('distinct gelian products in one world request, no personal stock filter, c
   const cache = empty()
   const world = {...home,goods,prices:[[120027,6],[120152,38],[120054,34]]}
   const {todo,entries} = uploads(world,items,lookup,now,cache)
-  assert.deepEqual(uploads({...world,goods:[[1515,220],[1590,407],[2000050,10]]},items,marketItem,now,empty()).goods,[2000050])
+  assert.deepEqual(uploads({...world,goods:[[1515,220],[1590,407],[2000050,10]]},items,marketItem,now,empty()).goods,[])
   assert.deepEqual(uploads({...world,goods:[[1515,220],[1515,440]]},items,marketItem,now,empty()).goods,[1515])
   assert.deepEqual(todo.filter(x=>x.request.channel==='shop').map(x=>x.request.body.items.length),[51])
   assert.deepEqual(entries.map(x=>x.price),[6,38,34])
@@ -145,6 +145,43 @@ test('distinct gelian products in one world request, no personal stock filter, c
   assert.equal(uploads(world,items,lookup,now,cache).todo.length,0)
   assert.equal(history(JSON.stringify(cache),now+86400000).sent.length,0)
 })
+test('格连仅排除指定的 17 种常驻商品，不影响菜价和寄售，不发送空商店分项', () => {
+  const fixed = [30212,30213,120006,120025,120038,120052,120066,120094,120108,120122,120136,120150,
+    2000050,2000051,2000052,75000,87000]
+  const goods = fixed.map(id=>[id,marketItem('shop',String(id)).price])
+  for (const visiting of [true,false]) {
+    const world = {...home,visiting,goods,slots:[{...slot,itemId:30113}]}
+    const plan = uploads(world,items,marketItem,now,empty())
+    assert.equal(plan.skippedCommon,17)
+    assert.deepEqual(plan.goods,[])
+    assert.deepEqual(plan.body.parts.map(p=>p.channel),['crops','consignments'])
+    assert.equal(plan.body.parts[0].entries[0].cropId,120025)
+    assert.equal(plan.body.parts[1].entries[0].itemId,30113)
+    assert.deepEqual(uploads(world,items,marketItem,now,empty(),{shop:true}).todo,[])
+    const mixed = uploads({...world,goods:[...goods,...goods,[1515,440],[30227,2],[1515,440]]},
+      items,marketItem,now,empty())
+    assert.equal(mixed.skippedCommon,17)
+    assert.deepEqual(mixed.goods,[1515,30227])
+    assert.deepEqual(mixed.body.parts[1].items,[{itemId:1515,inside:true},{itemId:30227,inside:true}])
+  }
+})
+
+test('升级兼容旧版已确认和待核对的格连清单，常驻项变化不重传，新增商品仍上传', () => {
+  const cache = empty(), world = {...home,goods:[[2,10],[2000050,10],[1,10]]}
+  const key = JSON.stringify([profile.uid,cache.day,[1,2,30212,75000,2000050]])
+  const plan = (source,history=cache)=>uploads(source,items,lookup,now,history,{shop:true})
+  for (const id of ['', 'confirmed']) {
+    cache.sent = [{key,id}]
+    assert.deepEqual(plan(world).todo,[])
+    assert.deepEqual(cache.sent,[{key,id}])
+    assert.deepEqual(plan({...world,profile:{...profile,uid:'123456789'}}).goods,[1,2])
+    assert.equal(plan({...world,profile:{...profile,uid:'123456789'}}).todo.length,1)
+    const [updated] = plan({...world,goods:[...world.goods,[3,10]]}).todo
+    assert.deepEqual(JSON.parse(updated.keys[0]),[profile.uid,cache.day,[1,2,3]])
+    assert.equal(plan(world,history(JSON.stringify(cache),now+86400000)).todo.length,1)
+  }
+})
+
 test('sold 102 fish and stale zero-count slots never appear, only close an exact issued listing', () => {
   const cache = empty()
   const rack = slots => uploads({...home,goods:[],prices:null,slots},[],()=>true,now,cache).todo

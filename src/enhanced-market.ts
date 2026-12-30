@@ -1,6 +1,7 @@
 import type { Profile } from './shop-publish.ts'
 import type { Item } from './catalog-core.ts'
 import { cropPeriod, shopPeriod } from '../offline/functions/period.ts'
+import { isCommonShopItem } from './shop-filter.ts'
 
 export const channels = { crops: '菜价', shop: '格连商店商品', consignments: '寄售架物品' }
 export type Channel = keyof typeof channels
@@ -91,12 +92,26 @@ export function history(raw: string | null, now: number): History {
   if (!Array.isArray(prev?.sent) || !prev.sent.every((x: Receipt) => typeof x?.key === 'string' && typeof x.id === 'string')) throw Error('回执记录损坏')
   return prev.day === day ? prev : { day, sent: [] }
 }
+
+// 旧版商店键含常驻商品。只在比较时排除它们，原有已确认和待核对记录继续防重。
+function receiptKey(key:string) {
+  if (!key.startsWith('[')) return key
+  try {
+    const parts = JSON.parse(key)
+    if (Array.isArray(parts) && parts.length === 3 && Array.isArray(parts[2])
+      && parts[2].every(Number.isSafeInteger) && parts[2].some(isCommonShopItem)) {
+      return JSON.stringify([parts[0], parts[1], parts[2].filter((id:number) => !isCommonShopItem(id))])
+    }
+  } catch { /* 无法辨认的键保持原样 */ }
+  return key
+}
+
 export function uploads(world: World, items: Item[], lookup: Lookup, now: number, cache: History, enabled = readSettings(null), boundUid = world.profile.uid) {
   const profile = publicationProfile(world, boundUid)
   const { uid } = profile
   const period = shopPeriod(now).period, crop = cropPeriod(now).period
   const todo: { request: Request; keys: string[] }[] = []
-  const seen = new Map(cache.sent.map(x => [x.key, x.id]))
+  const seen = new Map(cache.sent.map(x => [receiptKey(x.key), x.id]))
   const seeds = new Map(items.filter(i => i.kind === 'crops' && i.fruitId && i.seedId).map(i => [i.fruitId!, i.seedId!]))
   const quotes = new Map<number, number>()
   const ambiguous = new Set<number>()
@@ -108,8 +123,10 @@ export function uploads(world: World, items: Item[], lookup: Lookup, now: number
   }
   const entries = [...quotes].filter(([id]) => !ambiguous.has(id)).map(([cropId, price]) => ({ cropId, price }))
   // 个人备忘折扣与店内正常货位可能同编号。先核对正常价格，再按编号去重，不看剩余数量。
-  const goods = [...new Set(world.goods.filter(([id,price]) =>
-    price > 0 && lookup('shop', String(id))?.price === price).map(([id]) => id))].sort((a,b) => a-b)
+  const stock = new Set(world.goods.filter(([id,price]) =>
+    price > 0 && lookup('shop', String(id))?.price === price).map(([id]) => id))
+  const goods = [...stock].filter(id => !isCommonShopItem(id)).sort((a,b) => a-b)
+  const skippedCommon = enabled.shop ? stock.size - goods.length : 0
   function add(request: Request, keys: string[]) {
     const { channel } = request
     if (!enabled[channel === 'sold' ? 'consignments' : channel]) return
@@ -147,5 +164,5 @@ export function uploads(world: World, items: Item[], lookup: Lookup, now: number
   // 售罄物品编号仅用于本机回看，发给 Bot 的仍只有原回执和时段。
   const parts = todo.map(({request}) => ({ channel:request.channel, ...request.body,
     ...(request.channel === 'sold' ? {id:request.id} : {}) }))
-  return { body: { profile, parts }, todo, entries, goods, available: world.slots?.filter(s => s.state === 1 && s.quantity > 0).length }
+  return { body: { profile, parts }, todo, entries, goods, skippedCommon, available: world.slots?.filter(s => s.state === 1 && s.quantity > 0).length }
 }

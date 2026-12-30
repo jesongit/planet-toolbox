@@ -560,7 +560,8 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
     if (!samePlayer() || !labels.value.length) throw 'disabled'
     const now = Date.now()
     const cache = history(localStorage.getItem(receiptsKey),now)
-    const { body, todo, goods, entries, available } = uploads(world,items,marketItem,now,cache,prefs.value,qq.verified())
+    const { body, todo, goods, skippedCommon, entries, available } = uploads(world,items,marketItem,now,cache,prefs.value,qq.verified())
+    if (skippedCommon) log(goods.length ? 'enhanced_shop_filtered' : 'enhanced_shop_common')
     host.value = [visiting ? '拜访' : '本岛', profile.nick, profile.uid, !visiting && profile.starCode,
       visiting && gather !== null ? (gather ? '采集已开' : '采集未开') : ''].filter(Boolean).join(' · ')
     const info = [prefs.value.crops && (world.prices ? '菜价 ' + entries.length : '菜价未读到'),
@@ -596,7 +597,8 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
       prefs.value.crops && !world.prices && '菜价未读到',
       prefs.value.consignments && !world.slots && '寄售架未读到',
     ].filter((x): x is string => !!x)
-    notices.finish(log, { world, manual:checking.value, confirmed, failures, missing, historyIssue })
+    notices.finish(log, { world, manual:checking.value, confirmed, failures, missing, historyIssue,
+      onlyCommon:skippedCommon > 0 && !goods.length })
     report.value = [...info, sent ? (failures.length ? '部分已确认' : '上传已确认') : failures.length ? '' : '无新增上传', ...failures, historyIssue].filter(Boolean).join(' · ')
     log(failures.length ? 'enhanced_failed' : sent ? 'enhanced_done' : 'enhanced_unchanged')
   } catch (e) {

@@ -11,6 +11,7 @@ type MarketResult = {
   failures: string[]
   missing: string[]
   historyIssue?: string
+  onlyCommon?: boolean
 }
 
 // The page retains the full preview and account details. Only send short status text to the island.
@@ -59,7 +60,7 @@ export function enhancedNotices(send: (notice: Notice) => Promise<'accepted' | '
     ].filter(Boolean).join(' · ')
     const summary = confirmed.length ? (issue ? '部分已确认' : '上传已确认')
       : issue ? '行情未完整确认' : recovered ? '已恢复检查' : '无新增上传'
-    const detail = [receipt, issue, result.historyIssue].filter(Boolean).join('\n')
+    const detail = [receipt, result.onlyCommon && '格连商店仅有常驻商品，已跳过', issue, result.historyIssue].filter(Boolean).join('\n')
     show(log, 'market', [location(world) + ' · ' + summary, detail].filter(Boolean).join('\n'))
   }
   return { show, reset, failed, startUpload, finish }
