@@ -67,6 +67,7 @@ pub(crate) enum Notice {
     Enhanced,
     Sync,
     Needs,
+    Help,
     Qq,
     Tracking,
     Panel,
@@ -88,6 +89,7 @@ impl Notice {
             Self::Enhanced => "增强辅助",
             Self::Sync => "数据同步",
             Self::Needs => "图鉴登记",
+            Self::Help => "图鉴帮助",
             Self::Qq => "QQ 群",
             Self::Tracking => "生物追踪",
             Self::Panel => "插件窗口",
@@ -116,7 +118,8 @@ impl Notice {
     fn panel(self, body: &str) -> status::Status {
         let (summary, detail) = body.trim().split_once('\n').unwrap_or((body.trim(), ""));
         let source = match self {
-            Self::General | Self::Enhanced | Self::Sync | Self::Needs | Self::Qq | Self::Tracking | Self::Panel | Self::Market => None,
+            Self::General | Self::Enhanced | Self::Sync | Self::Needs | Self::Help
+            | Self::Qq | Self::Tracking | Self::Panel | Self::Market => None,
             Self::Recognition | Self::Continuous | Self::Screenshot => Some(0),
             Self::Cooking => Some(1),
             Self::Shop => Some(2),
@@ -520,6 +523,7 @@ fn report_enhanced(feature: &str, message: &str, progress: bool) -> &'static str
         "enhanced" => Notice::Enhanced,
         "sync" => Notice::Sync,
         "needs" => Notice::Needs,
+        "help" => Notice::Help,
         "qq" => Notice::Qq,
         "tracking" => Notice::Tracking,
         "panel" => Notice::Panel,
@@ -1428,6 +1432,30 @@ mod tests {
         assert!(view().tracking.is_empty());
         assert!(STATE.with_borrow(|s| s.enabled));
         shutdown();
+    }
+    #[test]
+    fn help_reports_do_not_open_tracking_or_interrupt_continuous_recording() {
+        TEST_SCREEN.set(Some(unsafe {
+            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+        }));
+        let view = || VIEW.with_borrow(|v| v.clone().unwrap());
+        assert_eq!(report_enhanced("help", "已开启", false), "accepted");
+        assert_eq!(view().panel.name, "图鉴帮助");
+        assert!(view().tracking.is_empty());
+        assert!(continuous(true));
+        for _ in 0..2 {
+            assert_eq!(report_enhanced("help", "未确认房主，已跳过", false), "deferred");
+        }
+        assert_eq!(view().panel.name, "持续录入");
+        assert!(continuous(false));
+        assert_eq!(view().panel.name, "图鉴帮助");
+        assert_eq!(view().panel.summary, "未确认房主，已跳过");
+        assert_eq!(report_enhanced("help", "已提醒 1 位群友", false), "accepted");
+        assert_eq!(view().panel.summary, "已提醒 1 位群友");
+        assert!(view().tracking.is_empty());
+        STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
+        unsafe { refresh() }
+        assert!(WINDOW.get().is_null());
     }
     #[test]
     fn enhanced_reports_leave_capture_continuous_and_tasks_in_control() {

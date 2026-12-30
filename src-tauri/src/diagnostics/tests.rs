@@ -507,6 +507,45 @@ fn journal_site_needs_and_help_record_outcomes_without_payloads() {
 }
 
 #[test]
+fn creature_help_scan_and_rejections_are_separate_from_tracking() {
+    let cases = [
+        ("enhanced_help_scan", "start"),
+        ("enhanced_help_prepare", "start"),
+        ("enhanced_help_post", "applied"),
+        ("enhanced_help_skip_self_on", "complete"),
+        ("enhanced_help_skip_self_off", "complete"),
+        ("enhanced_help_self_skipped", "complete"),
+        ("enhanced_help_disabled", "stop"),
+        ("enhanced_help_owner_missing", "stop"),
+        ("enhanced_help_scan_failed", "failed"),
+        ("enhanced_help_cancelled", "stop"),
+        ("enhanced_help_storage", "failed"),
+        ("enhanced_help_server_denied", "failed"),
+    ];
+    let replay = |m: &Metrics| {
+        for (action, _) in cases {
+            m.record_journal(45, action, 35);
+        }
+        m.record_journal(45, "enhanced_help_scan_001234567", 36);
+        m.record_journal(45, "enhanced_help_owner_房主昵称", 37);
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), cases.len());
+    for (row, (action, event)) in rows.iter().zip(cases) {
+        assert_eq!(row["stage"], "creature_help");
+        assert_eq!(row["reason"], action);
+        assert_eq!(row["event"], event);
+        assert_eq!(row["run_id"], 45);
+        assert_eq!(row["elapsed_ms"], 35);
+        assert!(row["unix_ms"].as_u64().unwrap() > 0);
+        assert_eq!(row.as_object().unwrap().len(), 6);
+    }
+}
+
+#[test]
 fn enhanced_trace_only_includes_known_stages() {
     let replay = |m: &Metrics| {
         for stage in ["prompt","cancelled","sync","preview","confirm","saved","poll","shop","timeout","private",

@@ -531,11 +531,15 @@ impl Metrics {
             | "enhanced_need_internal_error" | "enhanced_need_not_found" | "enhanced_need_method_not_allowed"
             | "enhanced_need_invalid_request" | "enhanced_need_network" | "enhanced_need_unknown"
             | "enhanced_need_storage" | "enhanced_need_busy" => ("creature_need", "failed"),
-            "enhanced_help_post" => ("creature_help", "start"),
+            "enhanced_help_scan" | "enhanced_help_prepare" => ("creature_help", "start"),
+            "enhanced_help_post" => ("creature_help", "applied"),
             "enhanced_help_unmatched" | "enhanced_help_suppressed" | "enhanced_help_sent"
+            | "enhanced_help_self_skipped" | "enhanced_help_skip_self_on" | "enhanced_help_skip_self_off"
             | "enhanced_help_unchanged" | "enhanced_help_on" | "enhanced_help_off" => ("creature_help", "complete"),
-            "enhanced_help_stale" | "enhanced_help_deferred" => ("creature_help", "stop"),
-            "enhanced_help_failed" => ("creature_help", "failed"),
+            "enhanced_help_stale" | "enhanced_help_deferred" | "enhanced_help_disabled"
+            | "enhanced_help_owner_missing" | "enhanced_help_cancelled" => ("creature_help", "stop"),
+            "enhanced_help_failed" | "enhanced_help_scan_failed"
+            | "enhanced_help_storage" | "enhanced_help_server_denied" => ("creature_help", "failed"),
             "enhanced_track_scan" | "enhanced_track_on" => ("tracking", "start"),
             "enhanced_track_preferences" | "enhanced_track_alert" | "enhanced_track_map_changed"
             | "enhanced_track_skip_self_on" | "enhanced_track_skip_self_off"

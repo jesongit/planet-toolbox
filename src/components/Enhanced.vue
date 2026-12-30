@@ -12,7 +12,7 @@ import { panelHotkey, panelKeyIssue, useLocalPanel } from '../enhanced-panel'
 import { confirmMasterPlayer, masterEnabled, switchMaster, type MasterAction } from '../enhanced-master'
 import { useQqGroup } from '../qq-group'
 import { useTracking } from './useTracking'
-import type { Sighting } from '../enhanced-track'
+import type { ScanFrame } from '../enhanced-track'
 import { useTrackingAccess } from './useTrackingAccess'
 import { update } from '../updates'
 import { syncPreview, type GameJournal, type SyncPreview } from '../enhanced-sync'
@@ -110,11 +110,12 @@ const track = proxyRefs(useTracking({
   player: () => playerUid.value,
   authorized: () => access.allowed, currentAccess: access.current, rejected: access.rejected,
   session: () => valid(session.value) ? session.value : 0,
-  schedule: () => panel.open ? watch.retime(true) : schedule(0),
+  schedule: refreshWorld => panel.open && !refreshWorld ? watch.retime(true) : schedule(0),
   banner: (session, message) => invoke('tracking_banner', { session, message }),
-  read: (session, draw) => draw
-    ? panel.deliver(invoke<Sighting[]>('enhanced_track', { session, panel:true }))
-    : invoke('enhanced_track', { session }),
+  read: (session, draw, helpOnly, collectHelp) => {
+    const frame = invoke<ScanFrame>('enhanced_track', { session, panel:draw, helpOnly, collectHelp })
+    return draw ? panel.deliver(frame) : frame
+  },
 }))
 observe(() => qq.comparison, draft => {
   if (draft) botDialog.value?.showModal()
@@ -528,8 +529,9 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
       await track.leaveWorld(log)
       if (!current()) throw 'disabled'
     }
-    const tracking = track.active && access.current()
-    if (!tracking && !labels.value.length) {
+    const tracking = track.usesTracking && access.current()
+    const help = track.assisting
+    if (!tracking && !help && !labels.value.length) {
       // 没有常驻任务时只核实玩家。
       const { playerUid } = await invoke<Pick<World,'playerUid'>>('enhanced_read',
         {session:id,sync:false,tracking:false,market:false,identityOnly:true})
@@ -538,7 +540,7 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
       log('enhanced_done')
       return true
     }
-    const world = await invoke<World>('enhanced_read',{session:id,sync:false,tracking,market:!!labels.value.length})
+    const world = await invoke<World>('enhanced_read',{session:id,sync:false,tracking,help,market:!!labels.value.length})
     if (!valid(id)) throw 'disabled'
     if (world.visiting !== (world.profile.uid !== world.playerUid)) throw 'profile'
     await acceptPlayer(id, world.playerUid)
@@ -547,7 +549,8 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
     const { profile, visiting, gather } = world
     const samePlayer = () => current() && world.playerUid === playerUid.value
     log(visiting ? 'enhanced_visit' : 'enhanced_home')
-    if (tracking && track.active) await track.scan(visiting ? { uid:profile.uid } : profile, switched)
+    if ((tracking || help) && tracking === track.usesTracking && help === track.assisting)
+      await track.scan(visiting ? { uid:profile.uid } : profile, switched)
     if (!current()) throw 'disabled'
     if (!labels.value.length) {
       log('enhanced_done')
@@ -667,22 +670,23 @@ onUnmounted(() => {
           <p v-if="host">{{ host }}</p>
           <p v-if="report" role="status">{{ report }}</p>
         </template>
+        <button class="toggle" role="switch" :disabled="!session || switching" :aria-checked="!!session && track.settings.help"
+          title="Bot 匹配本群登记后，会 @ 需要的人，附房主昵称、UID、可用的星空码和生物方位"
+          @click="track.set({ help: !track.settings.help })">图鉴帮助<span /></button>
+        <p v-if="session && track.helpStatus" role="status">{{ track.helpStatus }}</p>
         <button v-if="access.allowed" class="toggle" role="switch" :disabled="!session || switching" :aria-checked="!!session && track.settings.enabled"
           @click="track.set({ enabled: !track.settings.enabled })">生物追踪<span /></button>
-        <template v-if="access.allowed && session && track.settings.enabled">
-          <label class="interval">扫描间隔<span><input type="number" min="1" max="3600" step="1" :value="track.settings.interval"
-            :disabled="switching" @change="track.editInterval" /> 秒</span></label>
-          <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.skipSelf"
-            title="自己的星球只在本机提醒，不向群里播报" @click="track.set({ skipSelf: !track.settings.skipSelf })">不播报自己<span /></button>
+        <label v-if="session && track.monitoring" class="interval">扫描间隔<span><input type="number" min="1" max="3600" step="1" :value="track.settings.interval"
+          :disabled="switching" @change="track.editInterval" /> 秒</span></label>
+        <button v-if="session && (track.assisting || track.monitoring)" class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.skipSelf"
+          title="自己的星球不向群里播报或发送图鉴帮助" @click="track.set({ skipSelf: !track.settings.skipSelf })">不播报自己<span /></button>
+        <template v-if="session && track.monitoring">
           <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.rainbow"
             @click="track.set({ rainbow: !track.settings.rainbow })">焕彩提醒（群）<span /></button>
           <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.gold"
             @click="track.set({ gold: !track.settings.gold })">金色提醒（群）<span /></button>
-          <button class="toggle" role="switch" :disabled="switching" :aria-checked="track.settings.help"
-            title="Bot 匹配本群登记后，会 @ 需要的人，附房主昵称、UID、可用的星空码和生物方位"
-            @click="track.set({ help: !track.settings.help })">图鉴帮助<span /></button>
         </template>
-        <p v-if="access.allowed && track.status" role="status">{{ track.status }}</p>
+        <p v-if="(access.allowed || track.assisting) && track.status" role="status">{{ track.status }}</p>
         <template v-if="access.allowed && panel.available">
           <button class="toggle" role="switch" aria-label="插件窗口" :disabled="!session || switching || panel.busy"
             :aria-keyshortcuts="panelHotkey === 'ready' ? 'Alt+M' : undefined"
@@ -745,7 +749,7 @@ onUnmounted(() => {
       <p>选择经 Bot 自动上传的内容。本机按游戏账号保留最近最多 100 次上传明细，不保存房主名片。</p>
       <p v-if="qq.binding?.fertilizer && qq.listening">肥料发酵到期时会通知绑定的 QQ 群，群友可见。</p>
       <p v-if="access.allowed">焕彩和金色群提醒会公开房主 UID、可用的星空码、生物名称和大致方位。新图鉴和升星仅在本机显示。{{ track.settings.skipSelf ? '自己的星球仅在本机提醒。' : '' }}{{ track.monitoring ? '本次将恢复追踪。' : '' }}</p>
-      <p v-if="access.allowed && track.settings.help">图鉴帮助会将生物名称、方位和房主信息发给 Bot。匹配本群登记后，群内会显示房主昵称、UID 和可用的星空码，并 @ 需要的人。</p>
+      <p v-if="track.settings.help">图鉴帮助会将生物名称、方位和房主信息发给 Bot。匹配本群登记后，群内会显示房主昵称、UID 和可用的星空码，并 @ 需要的人。{{ track.settings.skipSelf ? '自己的星球不发送图鉴帮助。' : '' }}</p>
       <div class="choices">
         <label v-for="(label,key) in channels" :key="key"><input type="checkbox" v-model="choices[key]" />{{ label }}</label>
       </div>

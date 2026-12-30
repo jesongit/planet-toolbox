@@ -17,11 +17,17 @@ export function readTracking(raw: string | null): Tracking {
   return { enabled: saved.enabled === true, interval: validInterval(saved.interval) ? saved.interval : 5,
     rainbow: legacy ? saved.rainbow !== false : saved.rainbow === true,
     gold: saved.gold === undefined ? !legacy : saved.gold === true,
-    skipSelf: saved.skipSelf === true, help: saved.help === true }
+    // 旧版关闭追踪后会留下休眠的互助偏好。升级时不能因此开始向群里分享。
+    skipSelf: saved.skipSelf === true, help: saved.help === true && (saved.enabled === true || saved.independentHelp === true) }
+}
+
+export function saveTracking(settings: Tracking) {
+  return JSON.stringify({ ...settings, independentHelp: true })
 }
 
 export type TrackingOwner = Pick<Profile, 'uid'> & { starCode?: string }
-export type HelpOffer = { session:number; uid:string; ownerUid:string; starCode?:string; sightings:{name:string;zone:string}[] }
+export type ScanFrame = { rows: Sighting[]; helpId?: number }
+export type HelpOffer = { session:number; uid:string; ownerUid:string; starCode?:string; helpId:number; names:Record<string,string> }
 export type HelpReceipt = { ok:true; matched:number; notified:number }
 
 // 只使用当前快照明确提供的房主信息，换图或缺少星空码都不补用上次的值。
@@ -65,22 +71,8 @@ export function targetBanner(targets: Target[]) {
 export function creatureAlerts(items: Item[]) {
   const catalog = new Map(items.filter(x => x.kind === 'creatures').map(x => [Number(x.id), x]))
   const seen = new Set<string>()
-  // 图鉴帮助和品质提醒分别去重。个人进度、实例标识和精确位置都留在本机。
-  const offered = new Set<string>()
-  function offer(rows:Sighting[], owner:TrackingOwner, player:string) {
-    const batch = new Map<string, HelpOffer['sightings'][number]>()
-    for (const row of rows) {
-      const name = catalog.get(row.id)?.name
-      if (!name || !row.key || !zones.includes(row.zone)) continue
-      const key = player + ':' + owner.uid + ':' + individualKey(row)
-      if (offered.has(key)) continue
-      const pair = name + ':' + row.zone
-      if (!batch.has(pair) && batch.size >= 256) continue
-      offered.add(key)
-      batch.set(pair, {name,zone:row.zone})
-    }
-    return [...batch.values()]
-  }
+  // 互助在本机按本轮编号匹配名称和去重。仅开互助时页面不接收生物列表。
+  const names = Object.fromEntries([...catalog].map(([id, item]) => [id, item.name]))
   function match(rows: Sighting[], settings: Tracking) {
     if (!settings.enabled) return []
     const matches = new Map<string, Target>()
@@ -145,5 +137,5 @@ export function creatureAlerts(items: Item[]) {
     const message = { title: '生物追踪 · ' + count + ' 个目标', lines, ...(!owner.starCode && { ownerUid:owner.uid }) }
     return { message, count, gold }
   }
-  return { match, collect, offer, reset: () => { seen.clear(); offered.clear() } }
+  return { match, collect, names, reset: () => seen.clear() }
 }

@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { effectScope, proxyRefs, shallowReactive } from 'vue'
+import { readFileSync } from 'node:fs'
+import { compile, effectScope, h, proxyRefs, shallowReactive } from 'vue'
+import { parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 import { creatureAlerts, readTracking, targetBanner, trackingOwner, validInterval } from '../src/enhanced-track.ts'
 import { useTracking } from '../src/components/useTracking.ts'
 import { marketSchedule } from '../src/enhanced-schedule.ts'
@@ -161,17 +164,163 @@ function setup(t,panel,initial={...settings,enabled:false}) {
     notify:async(session,message)=>sends.push({session,message}),
     notifyError:(_log,e)=>e, failure:()=> '资料未就绪',
   }
-  const track=scope.run(()=>proxyRefs(useTracking(opts)))
+  const api=Object.create(opts)
+  const frames=[]
+  api.read=async(session,panel,helpOnly,collectHelp)=>{
+    const helpId=frames.push({session,panel,helpOnly,collectHelp})
+    const rows=await opts.read(session,panel)
+    return {rows:helpOnly ? [] : rows, ...(collectHelp && {helpId})}
+  }
+  const track=scope.run(()=>proxyRefs(useTracking(api)))
   t.after(()=>{scope.stop();delete globalThis.localStorage})
-  return {track,opts,state,messages,sends,db,banners,scope}
+  return {track,opts,state,messages,sends,db,banners,scope,frames}
 }
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
-test('图鉴帮助独立于品质播报，全部生物按个体去重，只发房主和名称、方位',async t=>{
-  const {track,opts,sends,messages,db}=setup(t)
+test('增强页图鉴帮助在生物追踪上方，普通绑定可见，未获追踪权限不露出追踪或插件',async t=>{
+  const {track,state}=setup(t)
+  const source=readFileSync('src/components/Enhanced.vue','utf8')
+  const render=compile(parse(source).descriptor.template.content)
+  const stub={render:()=>null}
+  const ui=(session,bound=true)=>renderToString(h({
+    render, components:{UploadHistory:stub,CollectionChanges:stub},
+    setup:()=>({
+      track, session, access:{allowed:state.allowed}, qq:{binding:bound ? home : null,listening:true,cancel(){},cancelComparison(){}},
+      panel:{available:true,settings:{}},labels:[],channels:{},isTauri:()=>true,choices:{},notices:{show(){}},
+      switching:false, saving:false, resetting:false, reading:false, exporting:false, checking:false,
+      canSend:false, playerReady:false, status:'', warning:'', historyUid:'',historyRevision:0,
+      preview:null, panelHotkey:'',panelKeyIssue:false,cancelPrompt(){},cancel(){},toggle(){},sync(){},syncWebsite(){},
+    }),
+  }))
+  state.allowed=false
+  assert.doesNotMatch(await ui(0,false),/图鉴帮助|生物追踪|插件窗口/)
+  assert.match(await ui(0),/<button[^>]*disabled[^>]*aria-checked="false"[^>]*>图鉴帮助/)
+  assert.match(await ui(3),/<button class="toggle" role="switch" aria-checked="false"[^>]*>图鉴帮助/)
+  track.set({help:true})
+  const ordinary=await ui(3)
+  assert.match(ordinary,/aria-checked="true"[^>]*>图鉴帮助/)
+  assert.match(ordinary,/匹配本群登记后/)
+  assert.match(ordinary,/不播报自己/)
+  assert.doesNotMatch(ordinary,/生物追踪|焕彩提醒|金色提醒|插件窗口|扫描间隔|恢复追踪/)
+  state.allowed=true
+  assert.match(await ui(3),/>图鉴帮助[\s\S]+>生物追踪/)
+})
+
+test('图鉴帮助单独开关、存储与去重交给互助通道，旧的休眠偏好不自动发群',async t=>{
+  const {track,opts,state,frames,banners,sends,messages,db}=setup(t,undefined,{...settings,enabled:false,help:true})
   const offers=[]
-  opts.offer=async args=>{ offers.push(args);return {ok:true,matched:1,notified:2} }
+  opts.offer=async args=>{offers.push(args);return {ok:true,matched:1,notified:1}}
+  state.allowed=false
+  assert.equal(track.settings.help,false)
+  state.session=0
+  track.set({help:true})
+  assert.equal(track.active,false)
+  state.session=3
+  track.set({help:true,enabled:true})
+  assert.equal(track.active,false)
+  track.set({help:true})
+  assert.equal(track.assisting,true)
+  assert.equal(track.monitoring,false)
+  assert.equal(track.usesTracking,false)
+  assert.equal(track.period,5000)
+  assert.equal(readTracking([...db.values()][0]).help,true)
+  track.set({skipSelf:true})
+  await track.scan(home)
+  assert.equal(frames.length,0)
+  await track.scan({uid:visit.uid},true)
+  await flush()
+  assert.deepEqual(frames,[{session:3,panel:false,helpOnly:true,collectHelp:true}])
+  assert.equal(offers[0].uid,home.uid)
+  assert.equal(offers[0].ownerUid,visit.uid)
+  assert.ok(!Object.hasOwn(offers[0],'starCode'))
+  assert.ok(messages.every(m=>m.feature==='help'))
+  assert.equal(sends.length+banners.length,0)
+  state.account=visit.uid
+  assert.equal(track.active,false)
+  state.account=home.uid
+  assert.equal(track.assisting,true)
+  track.set({help:false})
+  await track.scan(visit,true)
+  assert.equal(frames.length,1)
+  assert.equal(track.active,false)
+  assert.equal(state.schedules,2)
+})
+
+test('追踪授权到期后继续图鉴帮助，撤权前的追踪帧失效，旧 Bot 拒绝互助不撤销追踪',async t=>{
+  const {track,opts,state,frames,sends,banners,messages}=setup(t,undefined,{...settings,help:true})
+  const late=Promise.withResolvers()
+  opts.read=()=>late.promise
+  const pending=track.scan(home)
+  state.allowed=false
+  late.resolve([fish])
+  await pending
+  assert.equal(track.active,true)
+  assert.equal(track.monitoring,false)
+  const offers=[]
+  opts.offer=async args=>{ offers.push(args); throw 'tracking_denied' }
+  await track.scan(home)
+  await flush()
+  assert.ok(frames.at(-1).helpOnly)
+  assert.equal(banners.length+sends.length,0)
+  assert.equal(offers.length,1)
+  assert.ok(messages.some(m=>m.feature==='help' && /Bot/.test(m.message)))
+  track.turnOff(true)
+  assert.equal(track.active,true)
+  assert.equal(track.settings.enabled,false)
+  state.allowed=true
+  state.account=visit.uid
+  track.set({enabled:true,help:true,rainbow:true})
+  await track.scan(home)
+  await flush()
+  assert.equal(state.allowed,true)
+  assert.equal(track.monitoring,true)
+  assert.equal(sends.length,1)
+  assert.equal(offers.length,2)
+})
+
+test('单开图鉴帮助时关闭、切换账号和失效会话都丢弃在途结果，诊断不含隐私',async t=>{
+  const events=[]
+  globalThis.isTauri=true
+  globalThis.window={__TAURI_INTERNALS__:{async invoke(name,args){
+    assert.equal(name,'journal_event')
+    events.push(args)
+  }}}
+  t.after(()=>{delete globalThis.window;delete globalThis.isTauri})
+  const {track,opts,state,messages}=setup(t)
+  state.allowed=false
+  track.set({help:true})
+  let calls=0
+  const reply=Promise.withResolvers()
+  opts.offer=()=>{calls++;return reply.promise}
+  const frame=Promise.withResolvers()
+  opts.read=()=>frame.promise
+  const pending=track.scan(home)
+  track.set({help:false})
+  frame.resolve([])
+  await pending
+  assert.equal(calls,0)
+  track.set({help:true})
+  await track.scan(undefined,true)
+  await track.scan(home)
+  state.account=visit.uid
+  reply.resolve({ok:true,matched:1,notified:1})
+  await flush()
+  assert.equal(calls,1)
+  assert.ok(!messages.some(x=>x.message.includes('位群友')))
+  track.set({help:true})
+  state.session=0
+  await track.scan(home)
+  assert.equal(calls,1)
+  for(const code of ['on','off','scan','prepare','owner_missing','cancelled'])
+    assert.ok(events.some(e=>e.action==='enhanced_help_'+code),code)
+  assert.doesNotMatch(JSON.stringify(events),/美丽月蝶鱼|HOME1234|001234567|测试星/)
+})
+
+test('图鉴帮助独立于品质播报，按帧提交本机核实，不将识别行交给前端转发',async t=>{
+  const {track,opts,sends,messages,db,frames}=setup(t)
+  const offers=[]
+  opts.offer=async args=>{ offers.push(args);return args.helpId===3 ? null : {ok:true,matched:1,notified:2} }
   const ordinary={...blue,key:'3/9123456789012345678/0',star:1,codex:4}
   opts.read=async()=>[ordinary,{...ordinary,key:'3/111/0'},{...ordinary,key:'3/222/0',zone:'左上'}]
   track.set({enabled:true,rainbow:false,gold:false})
@@ -181,20 +330,22 @@ test('图鉴帮助独立于品质播报，全部生物按个体去重，只发�
   assert.equal(readTracking([...db.values()][0]).help,true)
   await track.scan(home)
   await flush()
-  assert.deepEqual(offers,[{session:3,uid:home.uid,ownerUid:home.uid,starCode:home.starCode,
-    sightings:[{name:'青鳉',zone:'中间'},{name:'青鳉',zone:'左上'}]}])
-  assert.ok(messages.some(x=>x.message.includes('已提醒 2 位群友')))
+  assert.deepEqual(offers,[{session:3,uid:home.uid,ownerUid:home.uid,starCode:home.starCode,helpId:2,
+    names:{1:names[0],2:names[1],3:names[2]}}])
+  assert.deepEqual(frames.map(x=>[x.helpOnly,x.collectHelp]),[[false,false],[false,true]])
+  assert.ok(messages.some(x=>x.feature==='help' && x.message.includes('已提醒 2 位群友')))
   opts.read=async()=>[{...ordinary,key:'3/9123456789012345678/3',zone:'右下'}]
   await track.scan()
-  assert.equal(offers.length,1)
+  assert.equal(offers.length,2)
+  assert.equal(messages.filter(x=>x.message.includes('位群友')).length,1)
   await track.scan({uid:visit.uid},true)
-  assert.equal(offers[1].ownerUid,visit.uid)
-  assert.ok(!Object.hasOwn(offers[1],'starCode'))
+  assert.equal(offers[2].ownerUid,visit.uid)
+  assert.ok(!Object.hasOwn(offers[2],'starCode'))
   assert.equal(sends.length,0)
   track.set({help:false})
   opts.read=async()=>[koi]
   await track.scan()
-  assert.equal(offers.length,2)
+  assert.equal(offers.length,3)
 })
 
 test('不播报自己也约束图鉴帮助，首次提醒与品质提醒互不消费，空匹配不发群消息',async t=>{
@@ -217,14 +368,15 @@ test('不播报自己也约束图鉴帮助，首次提醒与品质提醒互不�
   assert.ok(!messages.some(x=>x.message.includes('位群友')))
   state.allowed=false
   await track.scan(visit,true)
-  assert.equal(offers.length,1)
+  assert.equal(offers.length,2)
+  assert.equal(sends.length,1)
 })
 
 test('互助不阻塞扫描，旧图迟到回执不覆盖新图，相同个体超时不自动重发',async t=>{
   const {track,opts,messages}=setup(t)
   const late=Promise.withResolvers()
   let calls=0
-  opts.offer=async()=>{if(++calls===1)return late.promise;throw 'timeout'}
+  opts.offer=async()=>{if(++calls===1)return late.promise;if(calls===2)throw 'timeout';return null}
   track.set({enabled:true,help:true,gold:false,rainbow:false})
   await track.scan(home)
   await track.scan(visit,true)
@@ -235,7 +387,7 @@ test('互助不阻塞扫描，旧图迟到回执不覆盖新图，相同个体�
   await track.scan()
   await track.scan()
   await flush()
-  assert.equal(calls,2)
+  assert.equal(calls,3)
   assert.ok(messages.some(x=>x.message.includes('图鉴帮助未确认')))
 })
 
