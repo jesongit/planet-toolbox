@@ -2,14 +2,12 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { journalTrace } from '../journal-actions'
 import type { enhancedNotices } from '../enhanced-notice'
-import { readUploads, uploadLabels, uploadReason, uploadStatus, type UploadRecord } from '../upload-history'
+import { readUploads, uploadLabels, uploadReason, uploadStatus, uploadTime, type UploadRecord } from '../upload-history'
 
 const props = defineProps<{ uid:string; revision:number; show:ReturnType<typeof enhancedNotices>['show'] }>()
 const dialog = ref<HTMLDialogElement>()
 const records = shallowRef<UploadRecord[]>([])
 const error = ref(false), query = ref(''), channel = ref('')
-const clock = new Intl.DateTimeFormat('zh-CN', { timeZone:'Asia/Shanghai', hourCycle:'h23',
-  year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit' })
 const matches = computed(() => {
   const term = query.value.trim().toLowerCase()
   return records.value.map(record => {
@@ -59,11 +57,16 @@ watch(() => props.revision, () => { if (dialog.value?.open) load() })
       <small>当前账号 · 本机最近 {{ records.length }} 次 · 北京时间</small>
       <div class="list" tabindex="0">
         <p v-if="!matches.length" role="status">没有匹配的记录</p>
-        <details v-for="(record,index) in matches" :key="record.at" :open="index === 0">
+        <details v-for="record in matches" :key="record.at">
           <summary>
             <span class="result" :class="{ ok:record.summary === '已确认' }">{{ record.summary }}</span>
-            {{ clock.format(record.at) }} · {{ record.visiting ? '拜访' : '本岛' }}
+            <time>{{ uploadTime(record.at) }}</time> · {{ record.visiting ? '拜访' : '本岛' }}
+            <bdi v-if="record.owner">{{ record.owner.nick }}</bdi>
           </summary>
+          <div v-if="record.owner" class="owner">
+            <span>UID <b>{{ record.owner.uid }}</b></span>
+            <span v-if="record.owner.starCode">星空码 <b>{{ record.owner.starCode }}</b></span>
+          </div>
           <div v-for="(part,i) in record.parts" :key="i" class="part">
             <div class="item">
               <b>{{ uploadLabels[part.channel] }} · {{ part.rows.length }} 项</b>
@@ -93,11 +96,15 @@ dialog::backdrop { background:#17203370 }
 .item + .item { border-top:1px solid var(--line-soft) }
 strong { font-size:16px }
 input,select { min-height:32px; padding:4px 9px; border-radius:9px; border:1px solid var(--line-strong); background:var(--paper-card) }
-input { flex:1 }
+input { flex:1; min-width:0 }
 .list { overflow:auto; font-variant-numeric:tabular-nums; border-top:1px solid var(--line-strong) }
 details { border-bottom:1px solid var(--line-soft) }
-summary { padding:9px 0; color:var(--ink-2); font-size:12px; font-weight:700 }
-summary .result { float:right }
+summary { padding:9px 0; color:var(--ink-2); font-size:12px; font-weight:700; cursor:pointer; line-height:1.6 }
+summary .result { float:right; margin-left:6px }
+time,.owner span { white-space:nowrap }
+bdi { color:var(--ink); font-size:13px }
+.owner { display:flex; flex-wrap:wrap; gap:4px 14px; margin:0 0 8px 9px; color:var(--ink-2); font-size:12px; user-select:text }
+.owner b { color:var(--ink) }
 .part { background:var(--paper-warm); padding:6px 9px; margin-bottom:7px; border-radius:10px; line-height:1.8 }
 .result,[role=alert] { color:var(--coral-ink) }
 .result { font-size:12px }

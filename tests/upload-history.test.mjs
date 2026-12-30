@@ -1,9 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { compile, h } from 'vue'
+import { parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 import { items } from '../src/model.ts'
 import { marketItem } from '../src/market-directory.ts'
 import { uploads, relayMarket, receiptsKey, history } from '../src/enhanced-market.ts'
-import { recordUpload, readUploads, uploadStatus, uploadReason } from '../src/upload-history.ts'
+import { recordUpload, readUploads, uploadStatus, uploadReason, uploadLabels, uploadTime } from '../src/upload-history.ts'
 
 const now = 1800000000000, playerUid = '001234567'
 const wood = { key:'slot-secret', itemId:30113, state:1, price:5, quantity:10, shiny:false }
@@ -13,6 +17,8 @@ const world = {
   slots:[wood,{ ...wood, key:'fish', itemId:43018, quantity:1, price:96, shiny:true }],
 }
 const ok = { ids:['receipt-secret'] }
+const owner = { uid:world.profile.uid, nick:world.profile.nick }
+const confirmed = { ids:[], ownerUid:owner.uid, starCode:'ABC01234' }
 function setup(t) {
   const db = new Map(), events = []
   const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
@@ -41,7 +47,7 @@ test('按实际提交记录商品和分批回执，保持本机账号隔离，�
     assert.deepEqual(readUploads(playerUid),[])
     return replies
   })
-  assert.deepEqual(readUploads(playerUid),[{ at:now, visiting:true, parts:[
+  assert.deepEqual(readUploads(playerUid),[{ at:now, visiting:true, owner, parts:[
     {channel:'crops',result:'confirmed',rows:[{name:'水稻',price:6}]},
     {channel:'shop',result:'confirmed',rows:[{name:'肉'}]},
     {channel:'consignments',result:'confirmed',rows:[{name:'龙血树木',price:5,quantity:10,shiny:false}]},
@@ -50,15 +56,84 @@ test('按实际提交记录商品和分批回执，保持本机账号隔离，�
   assert.deepEqual(readUploads(world.profile.uid),[])
   assert.throws(() => readUploads(''))
   await run(() => assert.fail('不应重复上传'))
-  assert.deepEqual(events,['enhanced_history_saved'])
+  assert.deepEqual(events,['enhanced_history_owner_uid','enhanced_history_saved'])
   const sold = { ...world, slots:[{...wood,state:2,quantity:0}] }
   const {body} = plan(sold)
   assert.deepEqual(body.parts,[{ channel:'sold',period:cache().day,id:ok.ids[0] }])
-  await run(async () => [ok], sold)
+  await run(async () => [confirmed], sold)
   const rows = readUploads(playerUid)
   assert.equal(rows.length,2)
   assert.deepEqual(rows[0].parts,[{channel:'sold', result:'confirmed', rows:[{name:'龙血树木'}]}])
-  assert.doesNotMatch(JSON.stringify(rows), /secret|房主测试|TEST0001|987654321|001234567|映央大圆桌|菠萝/)
+  assert.deepEqual(rows[0].owner,owner)
+  assert.doesNotMatch(JSON.stringify(rows), /secret|ABC01234|TEST0001|001234567|映央大圆桌|菠萝/)
+})
+
+test('拜访只展示同次确认的房主星空码，旧版、缺码、错人、冲突与失败分项不串码', async t => {
+  const {run, db, events, plan} = setup(t)
+  const named = {...owner, starCode:confirmed.starCode}
+  for (const [replies,expected] of [
+    [[ok,{...confirmed,extra:'private-info'}], named],
+    [[confirmed,confirmed], named],
+    [[{error:'timeout'},confirmed], named],
+    [[ok,ok],owner],
+    [[ok,{...confirmed,ownerUid:playerUid}],owner],
+    [[ok,{...confirmed,ownerUid:undefined}],owner],
+    [[ok,{...confirmed,starCode:'lower123'}],owner],
+    [[ok,{...confirmed,starCode:12345678}],owner],
+    [[confirmed,{...confirmed,starCode:'DIFF0001'}],owner],
+    [[ok,{...confirmed,error:'invalid'}],owner],
+  ]) {
+    db.clear()
+    await run(async () => replies)
+    const [row] = readUploads(playerUid)
+    assert.deepEqual(row.owner, expected)
+    assert.doesNotMatch(JSON.stringify(row), /TEST0001|private-info|secret/)
+    assert.doesNotMatch(db.get(receiptsKey), /ABC01234|房主测试|TEST0001|private-info/)
+    if (!replies[1].error) {
+      assert.equal(row.parts[1].result,'confirmed')
+      assert.equal(plan().todo.some(t=>t.request.channel==='shop'),false)
+    }
+  }
+  assert.ok(events.includes('enhanced_history_owner_code'))
+  assert.doesNotMatch(JSON.stringify(events), /ABC01234|房主测试|987654321|001234567|private-info/)
+})
+
+test('保留没有名片的旧记录，不从下一次上传回填，异常资料不阻止记录上传结果', async t => {
+  const {run, db, events} = setup(t)
+  const key = 'xingjian.toolbox.upload-history.v1.' + playerUid
+  const old = {at:now-1,visiting:true,parts:[{channel:'shop',result:'confirmed',rows:[{name:'旧商品'}]}]}
+  db.set(key,JSON.stringify([old]))
+  await run(async () => [confirmed],world,{shop:true})
+  await run(async () => [confirmed],{...world,profile:{...owner,nick:'异常\n昵称'}},{crops:true})
+  const rows = readUploads(playerUid)
+  assert.equal(rows[0].owner,undefined)
+  assert.equal(rows[0].parts[0].result,'confirmed')
+  assert.equal(rows[1].owner.starCode,confirmed.starCode)
+  assert.deepEqual(rows[2],old)
+  assert.ok(events.includes('enhanced_history_owner_missing'))
+  db.set(key,JSON.stringify([{...old,owner:{...owner,uid:playerUid}}]))
+  assert.throws(()=>readUploads(playerUid))
+})
+
+test('按北京时间显示月日时分秒和房主昵称，UID 与星空码仅在展开区展示，缺失的字段隐藏', async () => {
+  const render = compile(parse(readFileSync('src/components/UploadHistory.vue','utf8')).descriptor.template.content)
+  const at = Date.parse('2026-02-02T16:01:09Z')
+  const ui = (owner,visiting=true) => {
+    const rows = [{at,owner,visiting,summary:'已确认',parts:[{channel:'shop',result:'confirmed',rows:[{name:'肉'}]}]}]
+    return renderToString(h({render,setup:()=>({
+      uid:playerUid,dialog:null,error:false,query:'',channel:'',records:rows,matches:rows,open(){},
+      uploadTime,uploadStatus,uploadReason,uploadLabels,
+    })}))
+  }
+  const visit = await ui({...owner,starCode:confirmed.starCode})
+  const summary = visit.match(/<summary>.*?<\/summary>/s)[0]
+  assert.match(summary,/2月3日 00:01:09.*拜访.*房主测试/s)
+  assert.doesNotMatch(summary,/2026|UID|987654321|星空码|ABC01234/)
+  assert.doesNotMatch(visit,/<details[^>]* open/)
+  assert.match(visit,/<\/summary>.*UID.*987654321.*星空码.*ABC01234.*肉/s)
+  assert.doesNotMatch(await ui(owner),/星空码/)
+  assert.match(await ui({...owner,uid:playerUid},false),/本岛.*房主测试.*001234567/s)
+  assert.doesNotMatch(await ui(undefined),/UID|星空码|房主测试|未记录|未获取/)
 })
 
 test('缺失或畸形回执待核对，明确拒绝按原规则处理，错误原文不落盘', async t => {
@@ -98,7 +173,8 @@ test('同名寄售分批核对，按实际货位数量和单价还原，切换�
   const other = {...world,playerUid:'001234568',visiting:false,profile:{...world.profile,uid:'001234568'}}
   await run(async () => [ok],other,{shop:true})
   assert.equal(readUploads(other.playerUid)[0].visiting,false)
-  assert.deepEqual(readUploads(playerUid),[{ at:now, visiting:true, parts }])
+  assert.deepEqual(readUploads(other.playerUid)[0].owner,other.profile)
+  assert.deepEqual(readUploads(playerUid),[{ at:now, visiting:true, owner, parts }])
 })
 
 test('记录写入失败或损坏时保留原始数据，不影响已确认结果和防重回执', async t => {

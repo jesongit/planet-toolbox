@@ -584,6 +584,8 @@ fn upload_history_and_sync_wait_are_opt_in_and_exclude_details() {
             "history_read_failed", "history_write_failed", "history_001234567", "history_水稻",
             "sync_wait", "sync_resumed", "sync_wait_timeout", "sync_wait_private",
             "market_wait", "market_resumed", "market_wait_timeout",
+            "history_owner_uid", "history_owner_code", "history_owner_missing",
+            "history_owner_123456789", "history_owner_ABCD1234", "history_owner_昵称",
         ] {
             m.record_journal(35, &format!("enhanced_{action}"), 60);
         }
@@ -592,8 +594,12 @@ fn upload_history_and_sync_wait_are_opt_in_and_exclude_details() {
     replay(&off);
     assert_eq!(off.drain(), json!({}));
     let rows = event_log("journal", replay);
-    assert_eq!(rows.len(), 12);
+    assert_eq!(rows.len(), 15);
     assert!(rows.iter().all(|r| r["run_id"] == 35 && r["elapsed_ms"] == 60));
+    assert!(rows[12..].iter().all(|r| r["stage"] == "upload_history" && r["event"] == "applied"));
+    assert_eq!(rows[12]["reason"], "enhanced_history_owner_uid");
+    assert_eq!(rows[13]["reason"], "enhanced_history_owner_code");
+    assert_eq!(rows[14]["reason"], "enhanced_history_owner_missing");
     assert!(rows[..6].iter().all(|r| r["stage"] == "upload_history"));
     assert_eq!(rows[0]["event"], "start");
     assert_eq!(rows[1]["event"], "complete");
@@ -608,7 +614,7 @@ fn upload_history_and_sync_wait_are_opt_in_and_exclude_details() {
     assert_eq!(rows[10]["reason"], "enhanced_market_resumed");
     assert_eq!(rows[11]["event"], "stop");
     let data = json!(rows).to_string();
-    for detail in ["001234567", "水稻", "private"] {
+    for detail in ["001234567", "水稻", "private", "123456789", "ABCD1234", "昵称"] {
         assert!(!data.contains(detail));
     }
 }

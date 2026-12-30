@@ -556,6 +556,8 @@ impl Metrics {
             | "enhanced_market_wait" | "enhanced_market_resumed" => ("enhanced", "applied"),
             "enhanced_sync_wait_timeout" | "enhanced_market_wait_timeout" => ("enhanced", "stop"),
             "enhanced_history_open" => ("upload_history", "start"),
+            "enhanced_history_owner_uid" | "enhanced_history_owner_code"
+            | "enhanced_history_owner_missing" => ("upload_history", "applied"),
             "enhanced_history_saved" | "enhanced_history_loaded" | "enhanced_history_empty" => ("upload_history", "complete"),
             "enhanced_history_read_failed" | "enhanced_history_write_failed" => ("upload_history", "failed"),
             "enhanced_qq_verify" | "enhanced_qq_preview" => ("qq", "start"),

@@ -11,7 +11,7 @@ export type World = {
   profile: Omit<Profile, 'starCode'> & { starCode?: string }; visiting: boolean; gather: boolean | null; goods: [number, number][]
   prices: [number, number][] | null; slots: Slot[] | null
 }
-export type WorldReceipt = { ids: string[] } | { error: string }
+export type WorldReceipt = { ids: string[]; ownerUid?: string; starCode?: string } | { error: string }
 type Crop = { cropId: number; price: number }
 type Listing = { itemId: number; quantityMin: number; quantityMax: number; priceMin: number; priceMax: number; shiny: boolean }
 export type Request = { body: { period: string } } & (
@@ -40,12 +40,15 @@ export async function relayMarket(cache: History, todo: ReturnType<typeof upload
   let results: WorldReceipt[]
   try {
     const replies = await send()
-    results = todo.map((_, i) => {
+    results = todo.map(({request}, i) => {
       const reply = replies?.[i]
       if (reply && typeof reply === 'object') {
         if ('error' in reply && typeof reply.error === 'string') return { error:reply.error }
-        if (!('error' in reply) && Array.isArray(reply.ids) && reply.ids.every(id => typeof id === 'string'))
-          return { ids:reply.ids }
+        if (!('error' in reply) && Array.isArray(reply.ids) && reply.ids.every(id => typeof id === 'string')) {
+          const { ids, ownerUid, starCode } = reply
+          return request.channel !== 'sold' && typeof ownerUid === 'string' && typeof starCode === 'string'
+            ? { ids, ownerUid, starCode } : { ids }
+        }
       }
       return { error:'unknown' }
     })
