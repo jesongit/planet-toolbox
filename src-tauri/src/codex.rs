@@ -360,6 +360,7 @@ pub(crate) fn outcome_code(value: &str) -> &'static str {
         "profile_failed",
         "uncertain",
         "shop_skipped",
+        "shop_common",
         "duplicate",
         "published",
         "publish_failed",

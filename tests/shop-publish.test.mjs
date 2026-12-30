@@ -4,8 +4,19 @@ import { editProfileField, publishListing, readLocalProfile, readProfile, record
 import { scanProfile } from '../src/profile-scan.ts'
 
 const profile = { nick: '测试', uid: '123456789', starCode: 'ABCD9876' }
-const meat = { itemId: 2000050, price: 10, name: '肉' }
-const shop = { tab: '杂货小物', items: [meat, meat] }
+const socks = { itemId: 60796, price: 140, name: '红白波点短袜' }
+const shop = { tab: '杂货小物', items: [socks, socks] }
+test('常驻商品按编号过滤，全部过滤时不发请求，混合页进度、格数与回执只包含上架商品', async () => {
+  const common = [30212,30213,75000,87000,120006,120025,120038,120052,120066,120094,120108,
+    120122,120136,120150,2000050,2000051,2000052].map(itemId => ({itemId, name:'常驻', slots:2}))
+  const calls = []
+  const submit = (...args) => calls.push(args)
+  assert.match(await publishListing({...shop,items:common},profile,submit), /常驻商品.*跳过/)
+  assert.equal(calls.length,0)
+  const message = await publishListing({...shop,items:[socks,...common,socks]},profile,submit)
+  assert.deepEqual(calls, [[profile,[socks.itemId],'红白波点短袜（2格）']])
+  assert.equal(message,'已上架 1 种商品（2 格去重后）\n红白波点短袜（2格）')
+})
 test('备忘所需、无商品和个人信息不全均不向网站提交', async () => {
   let calls = 0
   const post = () => { calls++ }
@@ -23,14 +34,14 @@ test('上架前提供去重后的本地提示，未收到确认时不报成功',
     calls.push(args)
     return receipt.promise
   })
-  assert.deepEqual(calls, [[profile, [meat.itemId], '肉（2格）']])
+  assert.deepEqual(calls, [[profile, [socks.itemId], '红白波点短袜（2格）']])
   assert.equal(await Promise.race([pending, Promise.resolve('等待回执')]), '等待回执')
   receipt.resolve()
   assert.match(await pending, /已上架 1 种/)
   assert.match(await publishListing(shop, profile, async () => { throw Error() }), /未确认/)
 })
 test('上架清单逐一列出所有名称和重复格数，每种只提交一次', async () => {
-  const names = ['小麦种子', '番茄种子', '胡萝卜种子', '土豆种子', '菠萝种子', '玉米种子', '甜瓜种子', '卷心菜种子', '茄子种子']
+  const names = ['杉树种子', '白雏菊种子', '黄雏菊种子', '蓝月季种子', '粉月季种子', '白百合种子', '黄百合种子', '李树种子', '青百合种子']
   const items = names.map((name, i) => ({ name, itemId: i + 1, slots: i < 3 ? 2 : 1 }))
   let sent, progress
   const message = await publishListing({ tab: '缤纷园艺', items }, profile, (_, ids, names) => { sent = ids; progress = names })

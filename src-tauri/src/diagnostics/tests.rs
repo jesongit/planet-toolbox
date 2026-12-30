@@ -363,11 +363,11 @@ fn alt_w_log_keeps_outcomes_and_stop_reasons_without_recognized_text() {
         record(2, "rejected", "automation_busy");
         record(3, "stop", "focus_lost");
         record(4, "stop", "result_timeout");
-        for outcome in ["mixed", "cleared", "proficiency_mixed"] {
+        for outcome in ["mixed", "cleared", "proficiency_mixed", "shop_common"] {
             record(5, "result", crate::codex::outcome_code(outcome));
         }
     });
-    assert_eq!(events.len(), 12);
+    assert_eq!(events.len(), 13);
     assert_eq!(events[2]["reason"], "saved");
     assert_eq!(events[4]["reason"], "unknown");
     assert_eq!(events[5]["run_id"], events[0]["run_id"]);
@@ -379,6 +379,7 @@ fn alt_w_log_keeps_outcomes_and_stop_reasons_without_recognized_text() {
     assert_eq!(events[9]["reason"], "mixed");
     assert_eq!(events[10]["reason"], "cleared");
     assert_eq!(events[11]["reason"], "proficiency_mixed");
+    assert_eq!(events[12]["reason"], "shop_common");
     assert!(!json!(events).to_string().contains("private-field"));
 }
 

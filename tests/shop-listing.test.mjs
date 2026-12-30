@@ -66,7 +66,7 @@ for (const [file,tab,ids] of fixtures) test(file, { skip: !process.env.SHOP_SHOT
 })
 
 test('持续录入园艺两页，缩放、压缩、滚动重叠和翻回时只上架新商品', { skip: !process.env.SHOP_SHOTS }, async () => {
-  const submitted = []
+  const submitted = [], reports = []
   const profile = { nick: '测试', starCode: 'ABCD1234', uid: '0001' }
   const pages = [[2, 0, 0], [2, 1280, 85], [3, 1024, 80], [2, 1600, 0], [3, 0, 0]]
   const capture = createManualCapture({
@@ -77,11 +77,14 @@ test('持续录入园艺两页，缩放、压缩、滚动重叠和翻回时只�
       assert.ok(current() && scan)
       return publishOnce(task, scan, profile, async (_, ids) => submitted.push(ids))
     },
-    report: text => assert.match(text, /^已上架/),
+    report: text => reports.push(text),
     finish: async () => {},
   })
   for (let i = 1; i <= pages.length; i++) await capture.receive(i, 1)
-  assert.deepEqual(submitted, [fixtures[2][2], fixtures[3][2].filter(id => !fixtures[2][2].includes(id))])
+  assert.deepEqual(submitted, [[50354,120080,50358,50356]])
+  assert.equal(reports.length,2)
+  assert.match(reports[0], /常驻商品/)
+  assert.match(reports[1], /^已上架 4 种商品/)
 })
 
 test('同宽同价的肉和蛋按各自卡片取样，下一帧重新识别', { skip: !process.env.SHOP_SHOTS }, () => {

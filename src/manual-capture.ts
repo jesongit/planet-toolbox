@@ -1,7 +1,7 @@
 import { publishListing, type Profile } from './shop-publish.ts'
 import type { ShopListingScan } from './shop-listing.ts'
 
-type Session = { id: number; submitted: Set<string>; lastScan?: string }
+type Session = { id: number; submitted: Set<string>; commonTabs: Set<string>; lastScan?: string }
 type SavedScan = Pick<ReturnType<typeof import('./capture.ts').mergeScan>, 'entries' | 'removed'>
 type CaptureTask = { token: number; session: Session; outcome: string; saved?: SavedScan }
 
@@ -10,17 +10,22 @@ type CaptureTask = { token: number; session: Session; outcome: string; saved?: S
 export function publishOnce(task: CaptureTask, scan: ShopListingScan, profile: Profile | undefined,
   submit: Parameters<typeof publishListing>[2]) {
   const key = (id: number) => JSON.stringify([profile?.uid, scan.tab, id])
-  const items = scan.items.filter(item => !task.session.submitted.has(key(item.itemId)))
-  if (scan.items.length && !items.length) {
-    task.outcome = 'duplicate'
-    return ''
-  }
   task.outcome = 'shop_skipped'
-  return publishListing({ ...scan, items }, profile, async (data, ids, names) => {
+  return publishListing(scan, profile, async (data, ids, names) => {
     for (const id of ids) task.session.submitted.add(key(id))
     task.outcome = 'publish_failed'
     await submit(data, ids, names)
     task.outcome = 'published'
+  }, items => {
+    // 先排除常驻商品，再按本轮实际发送的编号去重。纯常驻页每个页签只提示一次。
+    if (!items.length && !task.session.commonTabs.has(scan.tab)) {
+      task.session.commonTabs.add(scan.tab)
+      task.outcome = 'shop_common'
+      return items
+    }
+    const fresh = items.filter(item => !task.session.submitted.has(key(item.itemId)))
+    if (fresh.length) return fresh
+    task.outcome = 'duplicate'
   })
 }
 
@@ -50,7 +55,7 @@ export function createManualCapture(io: CaptureIO) {
     if (!Number.isInteger(token) || token <= 0 || token > 0xffffffff || active?.token === token) return
     if (!io.available()) return finish(token)
     cancel()
-    if (session?.id !== runId) session = { id: runId, submitted: new Set() }
+    if (session?.id !== runId) session = { id: runId, submitted: new Set(), commonTabs: new Set() }
     const task: CaptureTask = active = { token, session, outcome: 'frame_failed' }
     const current = () => active === task && io.available()
     let message = ''
