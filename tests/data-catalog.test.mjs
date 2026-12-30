@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildCatalog } from '../src/data/catalog.mjs'
+import { hybridRoutes } from '../src/hybrid-routes.ts'
 import { qualityName, validQualityRank } from '../src/data/quality.ts'
 
 function fixture() {
@@ -70,6 +71,26 @@ test('植物展示果实和花材名，本机使用植株 ID，分享用正式�
   assert.deepEqual(journal.codexAliases, { 70: 'crops:7', 80: 'flowers:8', 9: 'other:9', 10: 'other:10' })
   assert.deepEqual(journal.limits.other, { 9: 1, 10: 1 })
   assert.equal(items.rows.find(x => x.key === 'flowers:8').icon, `http://planetimg.localhost/${'f'.repeat(64)}`)
+})
+
+test('已缓存的六色矮牵牛仅凭花株和图鉴记录即可恢复路线和配对提示，沿用原花材编号', () => {
+  const files = fixture()
+  for (const [id, materialId, color] of [
+    [52072, 52073, '白'], [52075, 52076, '红'], [52078, 52079, '紫'],
+    [56048, 56248, '浅紫'], [56049, 56249, '朝颜'], [56050, 56250, '浅蓝'],
+  ]) {
+    const materialName = color + '矮牵牛'
+    files['plants/flowers.json'].push({ id, materialId, materialName, name: materialName + '株' })
+    files['collection/official.json'].push({ category: 'flowers', entityId: id, entryId: materialId })
+    files['collection/entries.json'].push({ category: 'flowers', id: materialId })
+  }
+  const { items, journal } = buildCatalog(files)
+  const routes = hybridRoutes(items.rows)
+  assert.deepEqual(routes.map(r => r.goal), [56050])
+  assert.equal(journal.codexAliases[56250], 'flowers:56050')
+  const blue = items.rows.find(x => x.key === 'flowers:56050')
+  assert.match(blue.extra, /朝颜矮牵牛 × 浅紫矮牵牛/)
+  assert.ok(blue.info.some(line => line.includes('待国服实测')))
 })
 
 test('基础品质按物种、果实和花材编号取值，不改变手账、搜索及识别顺序', () => {

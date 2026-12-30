@@ -145,6 +145,14 @@ test('distinct gelian products in one world request, no personal stock filter, c
   assert.equal(uploads(world,items,lookup,now,cache).todo.length,0)
   assert.equal(history(JSON.stringify(cache),now+86400000).sent.length,0)
 })
+test('格连正常价的三色矮牵牛种子按原编号上传，去重并排除折扣', () => {
+  const ids = [52074, 52077, 52080]
+  const plan = goods => uploads({ ...home, goods }, items, marketItem, now, empty(), { shop: true })
+  assert.deepEqual(plan(ids.map(id => [id, 1])).todo, [])
+  const { body } = plan([...ids.map(id => [id, 2]), [52074, 2]])
+  assert.deepEqual(body.parts[0].items, ids.map(itemId => ({ itemId, inside: true })))
+})
+
 test('格连仅排除指定的 17 种常驻商品，不影响菜价和寄售，不发送空商店分项', () => {
   const fixed = [30212,30213,120006,120025,120038,120052,120066,120094,120108,120122,120136,120150,
     2000050,2000051,2000052,75000,87000]

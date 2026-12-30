@@ -1,5 +1,5 @@
 import pinyin from 'tiny-pinyin'
-import { flowerRecipeGroups } from '../../offline/lib/flower-recipes.ts'
+import { flowerRecipeGroups, flowerRecipeNote } from '../../offline/lib/flower-recipes.ts'
 import { buildSpecial } from './special.mjs'
 import { furnitureAliases, orderCatalog } from './catalog-order.mjs'
 import { creatureDetails } from './creature.ts'
@@ -101,7 +101,7 @@ function flowers(items, materials, official, ranks) {
       marketRank: ranks.get(x.materialId), image: materials.get(x.materialId)?.image || x.image,
       aliases: [x.materialId, x.budId, x.name, x.obtain, line('品质', qualityName(x.qualityRank))],
       info: [source || (x.harvestText && '靠近花朵按 F 采集'),
-        route, offspring, (route || offspring) && '杂交路线来自玩家资料，待同版实测', x.budName] })
+        route, offspring, (route || offspring) && flowerRecipeNote(x.materialName), x.budName] })
   })
 }
 

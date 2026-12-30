@@ -38,7 +38,14 @@ export const flowerRecipeGroups = [
   { species: "大花马齿苋", recipes: [
     [52036, 52039, 56039], [52042, 52039, 56040], [52036, 56039, 56041], [52042, 56041, 56043], [56041, 56041, 56042],
   ] },
+  { species: "矮牵牛", recipes: [
+    [52072, 52075, 56049], [52078, 52078, 56048], [56049, 56048, 56050],
+  ] },
   { species: "百子莲", recipes: [
     [52051, 52048, 56032], [52051, 52045, 56031], [52051, 56031, 56033], [52048, 56032, 56034],
   ] },
 ] satisfies { species: string; recipes: FlowerRecipe[] }[];
+
+export function flowerRecipeNote(name: string) {
+  return name.endsWith("矮牵牛") ? "玩家提供的配方，亲本搭配待国服实测" : "杂交路线来自玩家资料，待同版实测";
+}

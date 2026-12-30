@@ -1,4 +1,4 @@
-import { flowerRecipeGroups } from '../offline/lib/flower-recipes.ts'
+import { flowerRecipeGroups, flowerRecipeNote } from '../offline/lib/flower-recipes.ts'
 import { qualityName } from '../src/data/quality.ts'
 
 const joined = (...parts) => [...new Set(parts.filter(Boolean))].join(' · ')
@@ -50,7 +50,7 @@ function flowerEntries(flowers, materials) {
       id: f.plantId, codexId: f.materialId, name: f.materialName, icon: materials[f.materialId]?.icon || f.icon,
       aliases: [f.materialId, f.budId, f.plantName, f.source, line('品质', qualityName(f.flowerQualityRank))], extra, qualityRank: f.flowerQualityRank,
       info: [source || (f.harvestNote && '靠近花朵按 F 采集'),
-        route, offspring, (route || offspring) && '杂交路线来自玩家资料，待同版实测', f.budName],
+        route, offspring, (route || offspring) && flowerRecipeNote(f.materialName), f.budName],
     }
   })
 }

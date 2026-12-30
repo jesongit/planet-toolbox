@@ -6,8 +6,8 @@ import { flowerRecipeGroups } from '../offline/lib/flower-recipes.ts'
 
 test('路线树按网站顺序展示所有目标花色和完整配对，同色保留两株', () => {
   const routes = hybridRoutes(items)
-  assert.equal(routes.length, 23)
-  assert.equal(new Set(routes.map(r => r.species)).size, 13)
+  assert.equal(routes.length, 24)
+  assert.equal(new Set(routes.map(r => r.species)).size, 14)
   assert.deepEqual(routes.slice(0, 2).map(r => r.result.name), ['摇蓝百子莲', '黑绒百子莲'])
   const flowers = new Map(items.filter(i => i.kind === 'flowers').map(i => [i.name, Number(i.id)]))
   const seen = new Set()
@@ -30,10 +30,25 @@ test('路线树按网站顺序展示所有目标花色和完整配对，同色�
 
 test('缺少亲本或资料归属错误时跳过整条路线，不把中间产物当作基础花色', () => {
   const routes = hybridRoutes(items.filter(i => i.name !== '青百合'))
-  assert.equal(routes.length, 22)
+  assert.equal(routes.length, 23)
   assert.equal(routes.some(r => r.result.name === '黑绒百合'), false)
   assert.equal(hybridRoutes([]).length, 0)
-  assert.equal(hybridRoutes(items.map(i => i.name === '青百合' ? { ...i, name: '青雏菊' } : i)).length, 22)
+  assert.equal(hybridRoutes(items.map(i => i.name === '青百合' ? { ...i, name: '青雏菊' } : i)).length, 23)
+})
+
+test('矮牵牛三组配方合为一条浅蓝路线，六色图鉴保留花苞检索和来源说明', () => {
+  const routes = hybridRoutes(items).filter(r => r.species === '矮牵牛')
+  assert.equal(routes.length, 1)
+  assert.equal(routes[0].goal, 56050)
+  assert.equal(routes[0].label, '白与红可培育出朝颜。紫与紫可培育出浅紫。朝颜与浅紫可培育出浅蓝')
+  for (const q of ['矮牵牛', '杂交 矮牵牛', '矮牵牛杂交路线']) {
+    assert.equal(search(q)[0].key, 'hybrids:矮牵牛')
+  }
+  const flowers = search('矮牵牛').filter(i => i.kind === 'flowers')
+  assert.deepEqual(flowers.map(i => Number(i.id)).sort(), [52072, 52075, 52078, 56048, 56049, 56050])
+  assert.ok(flowers.every(i => i.info.some(line => line.includes('待国服实测'))))
+  assert.equal(search('浅蓝矮牵牛')[0].key, 'flowers:56050')
+  assert.equal(search('红矮牵牛花苞')[0].key, 'flowers:52075')
 })
 
 test('基础花名准确命中每种花的一张路线卡，包含完整目标花色且不占用图鉴记录', () => {

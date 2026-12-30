@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { routes, hybridSpecies as species } from '../model'
 import { journalTrace } from '../journal-actions'
+import { flowerRecipeNote } from '../../offline/lib/flower-recipes.ts'
 
 const props = defineProps<{ initialSpecies: string }>()
 const emit = defineEmits<{ notify: [text: string] }>()
@@ -32,6 +33,7 @@ watch(selected, () => {
     <p v-if="!visible.length" role="status">当前资料没有完整的杂交路线。</p>
     <article v-for="route in visible" :key="route.goal">
       <h2><img v-if="route.result.icon" :src="route.result.icon" alt="" loading="lazy" />{{ route.result.name }}</h2>
+      <small v-if="route.species === '矮牵牛'">{{ flowerRecipeNote(route.species) }}</small>
       <div class="viewport">
         <div class="tree" :style="{ '--columns': route.columns, '--levels': route.levels }" role="img" :aria-label="route.label">
           <span class="join" v-for="(join, i) in route.joins" :key="'j'+i"

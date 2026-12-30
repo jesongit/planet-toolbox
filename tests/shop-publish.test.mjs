@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { editProfileField, publishListing, readLocalProfile, readProfile, recordIdentity, saveProfile } from '../src/shop-publish.ts'
 import { scanProfile } from '../src/profile-scan.ts'
+import templates from '../src/shop-listing-templates.json' with { type: 'json' }
 
 const profile = { nick: '测试', uid: '123456789', starCode: 'ABCD9876' }
 const socks = { itemId: 60796, price: 140, name: '红白波点短袜' }
@@ -17,6 +18,14 @@ test('常驻商品按编号过滤，全部过滤时不发请求，混合页进�
   assert.deepEqual(calls, [[profile,[socks.itemId],'红白波点短袜（2格）']])
   assert.equal(message,'已上架 1 种商品（2 格去重后）\n红白波点短袜（2格）')
 })
+test('缤纷园艺识别表的三色矮牵牛种子保留原名并按原编号提交', async () => {
+  const ids = [52074, 52077, 52080]
+  const items = templates.items.filter(([id]) => ids.includes(id)).map(([itemId, name, price]) => ({ itemId, name, price }))
+  const calls = []
+  await publishListing({ tab: '缤纷园艺', items }, profile, (...args) => calls.push(args))
+  assert.deepEqual(calls, [[profile, ids, '白矮牵牛种子、红矮牵牛种子、紫矮牵牛种子']])
+})
+
 test('备忘所需、无商品和个人信息不全均不向网站提交', async () => {
   let calls = 0
   const post = () => { calls++ }
