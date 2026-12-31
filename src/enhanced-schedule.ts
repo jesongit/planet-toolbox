@@ -35,6 +35,7 @@ export function marketSchedule(
   alignScan: (delay: number) => number = delay => delay,
   retryDelay: (delay: number) => number = delay => delay,
   identityOnly: () => boolean = () => false,
+  gardenVisible: () => boolean = () => false,
 ) {
   const refresh = 5 * 60_000
   const retry = [5000, 15000, 30000, 60000, 90000]
@@ -75,7 +76,8 @@ export function marketSchedule(
     lastStart = start
     let reason: Parameters<typeof read>[0] = failures ? 'retry' : deadline ? 'timer' : 'start'
     const idle = identityOnly()
-    if (idle || (deadline && Date.now() < deadline)) {
+    // 培育页可见时沿用完整检查的五分钟周期。其余时间只检查身份。
+    if ((idle && !gardenVisible()) || (deadline && Date.now() < deadline)) {
       const same = await sameWorld(idle).catch(() => false)
       if (id !== generation) return
       if (same) {

@@ -66,6 +66,8 @@ pub(crate) enum Notice {
     General,
     Enhanced,
     Sync,
+    Inventory,
+    Fruit,
     Needs,
     Help,
     Qq,
@@ -88,6 +90,8 @@ impl Notice {
             Self::General => "星笺",
             Self::Enhanced => "增强辅助",
             Self::Sync => "数据同步",
+            Self::Inventory => "查看背包",
+            Self::Fruit => "培育",
             Self::Needs => "图鉴登记",
             Self::Help => "图鉴帮助",
             Self::Qq => "QQ 群",
@@ -107,7 +111,7 @@ impl Notice {
     }
     fn enhanced_priority(self) -> usize {
         match self {
-            Self::Sync | Self::Needs => 0,
+            Self::Sync | Self::Inventory | Self::Fruit | Self::Needs => 0,
             Self::Market => 2,
             _ => 1,
         }
@@ -118,7 +122,7 @@ impl Notice {
     fn panel(self, body: &str) -> status::Status {
         let (summary, detail) = body.trim().split_once('\n').unwrap_or((body.trim(), ""));
         let source = match self {
-            Self::General | Self::Enhanced | Self::Sync | Self::Needs | Self::Help
+            Self::General | Self::Enhanced | Self::Sync | Self::Inventory | Self::Fruit | Self::Needs | Self::Help
             | Self::Qq | Self::Tracking | Self::Panel | Self::Market => None,
             Self::Recognition | Self::Continuous | Self::Screenshot => Some(0),
             Self::Cooking => Some(1),
@@ -522,6 +526,8 @@ fn report_enhanced(feature: &str, message: &str, progress: bool) -> &'static str
         "diagnostics" => Notice::General,
         "enhanced" => Notice::Enhanced,
         "sync" => Notice::Sync,
+        "inventory" => Notice::Inventory,
+        "fruit" => Notice::Fruit,
         "needs" => Notice::Needs,
         "help" => Notice::Help,
         "qq" => Notice::Qq,
@@ -1396,6 +1402,24 @@ mod tests {
         assert_eq!(set_tracking(first, true), "accepted");
         assert_eq!(report_enhanced("sync", "已同步", false), "accepted");
         assert_eq!(view().panel.summary, "已同步");
+        assert_eq!(report_enhanced("fruit", "读取耕地", true), "accepted");
+        assert_eq!(view().panel.name, "培育");
+        assert_eq!(report_enhanced("fruit", "读取耕地", true), "accepted");
+        assert_eq!(report_enhanced("fruit", "已生成方案", false), "accepted");
+        assert_eq!(view().panel.summary, "已生成方案");
+        assert_eq!(report_enhanced("fruit", "已取消同步", false), "accepted");
+        assert_eq!(view().panel.summary, "已取消同步");
+        assert_eq!(report_enhanced("inventory", "正在读取", true), "accepted");
+        assert_eq!(view().panel.name, "查看背包");
+        assert_eq!(report_enhanced("market", "正在上传", true), "deferred");
+        assert_eq!(report_enhanced("inventory", "已读取 2 种物品", false), "accepted");
+        assert_eq!(view().panel.summary, "已读取 2 种物品");
+        assert_eq!(view().tracking.as_ref(), first);
+        assert_eq!(report_enhanced("inventory", "已取消", false), "accepted");
+        assert_eq!(view().panel.summary, "已取消");
+        STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
+        unsafe { refresh() }
+        assert_eq!(view().panel.name, "行情上传");
         assert_eq!(report_enhanced("needs", "登记完成", false), "accepted");
         assert_eq!(view().panel.name, "图鉴登记");
         assert_eq!(view().panel.summary, "登记完成");
@@ -1405,11 +1429,15 @@ mod tests {
         assert!(continuous(true));
         capture_progress(notice_anchor(), 72, "正在识别");
         assert_eq!(set_tracking(second, true), "accepted");
+        assert_eq!(report_enhanced("fruit", "读取未完成", false), "deferred");
         assert_eq!(token(), Some(72));
         assert_eq!(view().tracking.as_ref(), second);
         assert_eq!(view().panel.name, "持续录入");
         dismiss_capture(72);
         assert!(continuous(false));
+        assert_eq!(view().panel.summary, "读取未完成");
+        STATE.with_borrow_mut(|s| s.enhanced.as_mut().unwrap().until = Instant::now());
+        unsafe { refresh() }
         let task = Notice::Cooking.panel("等待出锅");
         let snapshot = STATE.with_borrow(Clone::clone);
         let v = snapshot.view(0, 0, [0; 6], task.clone(), 96, [0; 4]);

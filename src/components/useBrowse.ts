@@ -6,7 +6,8 @@ import { useMarket } from '../market.ts'
 import { useOfflineData } from './useOfflineData.ts'
 import { journalTrace } from '../journal-actions.ts'
 
-export const pages = { daily: '每日', tools: '工具', explore: '探索', market: '市场', atlas: '更多', settings: '设置' }
+export const pages = { recommend: '日常', tools: '工具', market: '市场', atlas: '更多', settings: '设置' }
+export const toolPages = (enhanced: boolean) => ['常规', '优化', ...(enhanced ? ['增强'] : []), '探索']
 export const channels = { crops: '菜市', consignments: '寄售', shop: '商店' }
 export const books = { creatures: '生物', crops: '作物', flowers: '花卉', hybrids: '杂交', cooking: '菜肴', furniture: '家具', clothing: '服饰', appearance: '外观', other: '其他', neighbors: '友邻', islands: '星屿', achievements: '成就' }
 const defaultFilters = { all: '全部进度', missing: '未标记', partial: '未满星', marked: '已标记' }
@@ -26,9 +27,9 @@ export function labelOf(item: Item) {
 export function useBrowse(journal: { fixed: { value: string[] }; recent: { value: string[] } }, valueOf: (item: Item) => number, prefs: Preferences, visible: Ref<boolean>) {
   const { fixed, recent } = journal
   const query = ref('')
-  const tab = ref<keyof typeof pages | 'quick'>('daily')
+  const tab = ref<keyof typeof pages | 'quick'>('recommend')
   const book = ref<keyof typeof books>('creatures')
-  const islandView = computed(() => tab.value === 'explore' || (tab.value === 'atlas' && book.value === 'islands'))
+  const islandView = computed(() => tab.value === 'atlas' && book.value === 'islands')
   const hybridView = computed(() => tab.value === 'atlas' && book.value === 'hybrids')
   const initialSpecies = ref('')
   function navigate(page: keyof typeof pages, category = book.value, species = '') {
@@ -54,7 +55,7 @@ export function useBrowse(journal: { fixed: { value: string[] }; recent: { value
   const byKey = computed(() => new Map([...displayItems.value, ...products.value].map(item => [item.key, item])))
   const shortcuts = computed(() => shortcutKeys.value.map(key => byKey.value.get(key)).filter((item): item is Item => !!item))
   const source = computed(() => {
-    if (islandView.value || hybridView.value || tab.value === 'settings' || tab.value === 'daily' || tab.value === 'tools') return []
+    if (islandView.value || hybridView.value || tab.value === 'settings' || tab.value === 'recommend' || tab.value === 'tools') return []
     if (quick.value) {
       const names = new Set(shortcuts.value.map(item => item.name))
       const related = [...byKey.value.values()].filter(item => names.has(item.name))

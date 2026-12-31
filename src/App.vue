@@ -16,6 +16,7 @@ import { flushRecords } from './records'
 import { useBrowse, pages as tabs, channels, books, labelOf } from './components/useBrowse'
 import Tools from './components/Tools.vue'
 import Daily from './components/Daily.vue'
+import FruitKing from './components/FruitKing.vue'
 import WindowPin from './components/WindowPin.vue'
 import { pinned, pinBusy as busy, restorePin, togglePin } from './window-pin'
 import HeaderLinks from './components/HeaderLinks.vue'
@@ -69,8 +70,9 @@ function saveOpacity() {
 }
 const input = ref<HTMLInputElement>()
 const results = ref<HTMLElement>()
-const daily = ref<InstanceType<typeof Daily>>()
 const tools = ref<InstanceType<typeof Tools>>()
+const daily = ref<InstanceType<typeof Daily>>()
+const dailyPage = ref('每日')
 const native = isTauri()
 const windowVisible = useWindowVisible(native)
 const message = ref('')
@@ -219,7 +221,7 @@ function keys(event: KeyboardEvent) {
   if (key === 'escape' && !event.altKey && !event.ctrlKey) {
     event.preventDefault()
     if (!event.repeat) {
-      if (daily.value?.dismiss()) return
+      if (tab.value === 'recommend' && daily.value?.dismiss()) return
       if (query.value) { query.value = ''; focusSearch() }
       else if (!pinned.value && !busy.value) void hide()
     }
@@ -242,7 +244,7 @@ function keys(event: KeyboardEvent) {
   if (event.ctrlKey && key === 'k') {
     event.preventDefault()
     reveal()
-  } else if (editing || islandView.value || hybridView.value || tab.value === 'settings' || tab.value === 'daily' || tab.value === 'tools') return
+  } else if (editing || islandView.value || hybridView.value || tab.value === 'settings' || tab.value === 'recommend' || tab.value === 'tools') return
   else if (!event.ctrlKey && !event.altKey) {
     if (key === 'arrowdown' || key === 'arrowup') {
       event.preventDefault()
@@ -467,18 +469,27 @@ onUnmounted(() => {
       <nav aria-label="主菜单">
         <button v-for="(label, id) in tabs" :key="id" :aria-pressed="tab === id" @click="navigate(id); focusSearch()">{{ label }}<span v-if="id === 'settings' && available" aria-label="有新版本" style="color:var(--blue-ink)"> •</span></button>
       </nav>
-      <Tools ref="tools" v-show="tab === 'tools'" :wait-for-player="waitForPlayer" :visible="windowVisible && tab === 'tools'" :resetting="resetting" :marks="marks"
+      <Tools ref="tools" :garden-visible="windowVisible && tab === 'recommend' && dailyPage === '培育'" v-show="tab === 'tools'" :wait-for-player="waitForPlayer" :visible="windowVisible && tab === 'tools'" :resetting="resetting" :marks="marks"
         :account="account" :account-warning="accountWarning" :can-share="boundJournal && !warning" :apply-game="applyGame" :game-record="gameRecord" @notify="notify" />
-      <Daily v-if="tab === 'daily'" ref="daily" :key="account?.uid" :account="account" :account-warning="accountWarning" @notify="notify" />
+      <template v-if="tab === 'recommend'">
+        <div class="subnav" role="group" aria-label="日常分类">
+          <button v-for="label in ['每日','培育']" :key="label" :aria-pressed="dailyPage === label" @click="dailyPage = label">{{ label }}</button>
+        </div>
+        <Daily v-if="dailyPage === '每日'" ref="daily" :key="account?.uid" :account="account" :account-warning="accountWarning" @notify="notify" />
+        <FruitKing v-else :key="account?.uid" :uid="account?.uid || ''" :warning="accountWarning || warning"
+          :marks="marks" :resetting="resetting" :session="tools?.enhanced?.gardenSession ?? 0" :visible="windowVisible"
+          :snapshot="tools?.enhanced?.gardenCache" :pending="tools?.enhanced?.gardenPending"
+          :read="tools?.enhanced?.readGarden" />
+      </template>
       <Settings v-if="settingsLoaded" :journal-uid="account?.uid ?? ''" :account-warning="accountWarning" :visible="windowVisible && tab === 'settings'" :hotkey="hotkey" :capture-ready="captureReady" :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" :last-capture="lastCapture" v-show="tab === 'settings'" :marks="marks" :restore="restore" :warning="warning" v-model="prefs" v-model:opacity="opacity" :night="night"
         v-model:page="settingsPage" :preview-reset="previewReset" :gdi="gdi" :gdi-busy="gdiBusy" @gdi="syncGdi(!gdi.enabled)"
         :island-enabled="islandEnabled" :island-busy="islandBusy" @island="syncIsland(!islandEnabled)"
         :native="native" :pinned="pinned" :busy="busy" @pin="pin" :status="status" :refreshing="refreshing" @theme="switchTheme" @save-opacity="saveOpacity" @refresh="refresh" />
-      <template v-if="tab !== 'settings' && tab !== 'daily' && tab !== 'tools'">
+      <template v-if="tab !== 'settings' && tab !== 'recommend' && tab !== 'tools'">
         <div v-if="tab === 'atlas'" class="subnav atlas" role="group" :aria-label="tabs.atlas + '分类'">
           <button v-for="(label, id) in books" :key="id" :aria-pressed="book === id" @click="navigate('atlas', id); focusSearch()">{{ label }}</button>
         </div>
-        <Islands v-if="islandView" :explore="tab === 'explore'" />
+        <Islands v-if="islandView" :explore="false" />
         <HybridRoutes v-else-if="hybridView" :initial-species="initialSpecies" @notify="notify" />
         <template v-else>
         <div v-if="tab === 'market'" class="subnav" role="group" aria-label="市场分类">

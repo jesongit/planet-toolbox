@@ -559,6 +559,25 @@ impl Metrics {
             "enhanced_sync_wait" | "enhanced_sync_resumed"
             | "enhanced_market_wait" | "enhanced_market_resumed" => ("enhanced", "applied"),
             "enhanced_sync_wait_timeout" | "enhanced_market_wait_timeout" => ("enhanced", "stop"),
+            "enhanced_fruit_plan" | "enhanced_fruit_refresh" | "enhanced_fruit_sync" | "enhanced_fruit_select" | "enhanced_fruit_cached" => ("fruit", "start"),
+            "enhanced_fruit_wait" | "enhanced_fruit_field" | "enhanced_fruit_bag"
+            | "enhanced_fruit_tree" | "enhanced_fruit_visit" | "enhanced_fruit_tree_read" | "enhanced_fruit_shop_seeds"
+            | "enhanced_fruit_tree_missing" | "enhanced_fruit_level_read" | "enhanced_fruit_level_missing"
+            | "enhanced_fruit_level_page" | "enhanced_fruit_bag_missing" | "enhanced_fruit_plots_missing" | "enhanced_fruit_field_count"
+            | "enhanced_fruit_planting" | "enhanced_fruit_rules" | "enhanced_fruit_field_stock" | "enhanced_fruit_rotation"
+            | "enhanced_fruit_dye" | "enhanced_fruit_hold" | "enhanced_fruit_journal" | "enhanced_fruit_handled" => ("fruit", "applied"),
+            "enhanced_fruit_background" | "enhanced_fruit_loaded" | "enhanced_fruit_saved" | "enhanced_fruit_synced"
+            | "enhanced_fruit_fast" | "enhanced_fruit_collect" | "enhanced_fruit_crystal"
+            | "enhanced_fruit_balance" | "enhanced_fruit_open" => ("fruit", "complete"),
+            "enhanced_fruit_skipped" | "enhanced_fruit_empty" | "enhanced_fruit_need_levels" | "enhanced_fruit_level" | "enhanced_fruit_cancelled" | "enhanced_fruit_wait_timeout" | "enhanced_visiting"
+            | "enhanced_fruit_busy" | "enhanced_fruit_unreadable" => ("fruit", "stop"),
+            "enhanced_fruit_failed" | "enhanced_fruit_storage" => ("fruit", "failed"),
+            "enhanced_inventory_open" | "enhanced_inventory_refresh" => ("inventory", "start"),
+            "enhanced_inventory_wait" | "enhanced_inventory_resumed"
+            | "enhanced_inventory_read" | "enhanced_inventory_unlabeled" => ("inventory", "applied"),
+            "enhanced_inventory_loaded" => ("inventory", "complete"),
+            "enhanced_inventory_cancelled" | "enhanced_inventory_wait_timeout" => ("inventory", "stop"),
+            "enhanced_inventory_failed" => ("inventory", "failed"),
             "enhanced_history_open" => ("upload_history", "start"),
             "enhanced_history_owner_uid" | "enhanced_history_owner_code"
             | "enhanced_history_owner_missing" => ("upload_history", "applied"),

@@ -330,6 +330,8 @@ fn main() {
             #[cfg(local_module)]
             enhanced::enhanced_read,
             #[cfg(local_module)]
+            enhanced::enhanced_inventory,
+            #[cfg(local_module)]
             enhanced::enhanced_watch,
             #[cfg(local_module)]
             enhanced::enhanced_track,

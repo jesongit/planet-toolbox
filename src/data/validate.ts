@@ -1,6 +1,6 @@
 import type development from './development.ts'
 
-export type RuntimeData = typeof development
+export type RuntimeData = Omit<typeof development, 'plants'>
 
 // 各转换器分别检查领域内容，这里检查跨索引的一致性和传给原生端的图片范围。
 export function validateData({ items, journal, recognition, market, atlas }: RuntimeData, files: Record<string, unknown>) {

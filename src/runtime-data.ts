@@ -1,9 +1,13 @@
 import { invoke } from '@tauri-apps/api/core'
+import { fruitBook } from './fruit-book.ts'
+import { inventoryNames } from './enhanced-inventory.ts'
 import development from './data/development.ts'
 import type { prepare } from './data/prepare.ts'
 
 export type Snapshot = { sequence: number; schemaVersion: string; files: Record<string, unknown> }
 export let { items, journal, recognition, market, atlas } = development
+export let garden = fruitBook(development.plants ?? {}, market?.shop ?? {}, items?.rows ?? [])
+export let inventoryDirectory = inventoryNames({})
 export const collectionNames = new Map<string, string>()
 
 // 只取已有签名资料中的确切映射。头像、称号等内部编号不套用同号商品名称。
@@ -61,7 +65,9 @@ export async function prepareData(snapshot: Snapshot, activate: boolean): Promis
     if (!activate) return
     await invoke('planet_images', { sequence, ids })
     indexCollections(files)
+    inventoryDirectory = inventoryNames(files)
     ;({ items, journal, recognition, market, atlas } = data)
+    garden = fruitBook(files, market.shop, items.rows)
   } finally {
     if (activate) activating = false
   }

@@ -29,7 +29,7 @@ export function configurePaths(root, env = process.env) {
 }
 
 export function checkModule(image, root) {
-  const commands = ['switch', 'read', 'watch', 'track', 'publish', 'qq_bind', 'qq_cancel',
+  const commands = ['switch', 'read', 'inventory', 'watch', 'track', 'publish', 'qq_bind', 'qq_cancel',
     'qq_status', 'qq_accounts', 'qq_access', 'qq_preview', 'qq_sync', 'qq_bound_need', 'qq_need', 'qq_have', 'qq_notify']
   if (!commands.every(cmd => image.includes('enhanced_' + cmd))) throw Error('程序缺少预期的本机模块')
   for (const path of [root, root.replaceAll('\\', '/')]) {

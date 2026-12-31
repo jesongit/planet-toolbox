@@ -6,7 +6,7 @@ import { journalTrace } from '../journal-actions'
 import { bindMessage } from './journalAccounts'
 const props = defineProps<{ account?: AccountTools; accountWarning?: string }>()
 const emit = defineEmits<{ notify: [text: string] }>()
-// App 按账号重新挂载本页。拖拽、二次确认和排队中的写入都只属于挂载时的手账。
+// 日常页按账号重新挂载每日。拖拽、二次确认和排队中的写入都只属于挂载时的手账。
 const account = props.account
 const unavailable = computed(() => !account ? props.accountWarning || bindMessage : '')
 function writable() {

@@ -6,20 +6,21 @@ import { marketSchedule, useCheckWait } from '../src/enhanced-schedule.ts'
 
 test('后台同步检测、轮询和追踪不改变手动按钮的文字或可用状态，用户操作仍互斥', () => {
   const ui = readFileSync('src/components/Enhanced.vue', 'utf8')
-  const buttons = ui.match(/<button\s[^>]*@click="(?:sync|checkNow)"[^>]*>[^<]*<\/button>/g).map(text => compile(text))
+  const buttons = ui.match(/<button\s[^>]*@click="(?:sync|checkNow|readInventory)"[^>]*>[^<]*<\/button>/g).map(text => compile(text))
   const state = { session:1, labels:['菜价'], playerReady:true, track:{scanning:false}, qq:{comparing:false,sending:false},
-    reading:false, checking:false, resetting:false, switching:false, exporting:false, sync(){}, checkNow(){} }
+    reading:false, inventoryBusy:false, readInventory(){}, checking:false, resetting:false, switching:false, exporting:false, sync(){}, checkNow(){} }
   for (const [polling, scanning] of [[false,false], [true,false], [true,true], [false,true], [false,false]]) {
     state.polling = polling
     state.track.scanning = scanning
     const views = buttons.map(render => render(state, []))
-    assert.deepEqual(views.map(v => v.children), ['从游戏中同步到工具箱','立即检查行情'])
+    assert.deepEqual(views.map(v => v.children), ['从游戏中同步到工具箱','查看背包','立即检查行情'])
     assert.ok(views.every(v => !v.props.disabled))
   }
   for (const key of ['reading','checking','switching','resetting'])
     assert.ok(buttons.every(render => render({...state,[key]:true}, []).props.disabled))
   for (const change of [{session:0},{playerReady:false},{exporting:true},{qq:{comparing:true}}])
-    assert.ok(buttons[0]({...state,...change}, []).props.disabled)
+    assert.ok(buttons.slice(0,2).every(render => render({...state,...change}, []).props.disabled))
+  assert.equal(buttons[0]({...state,reading:true,inventoryBusy:true}, []).children,'从游戏中同步到工具箱')
 })
 
 test('手动操作只等当前检查结束，换号再切回、重置、停用或超时不续跑并清理计时', async t => {
@@ -78,7 +79,7 @@ function setup(t,retryDelay) {
   const watch = marketSchedule(async idle => { state.probes++; state.lastIdentityOnly=idle; return state.same },
     async reason => { state.reads.push(reason); return state.success },
     () => state.busy, () => state.stable++, () => state.interval, async () => { state.scans++ },
-    undefined,retryDelay,()=>!!state.identityOnly)
+    undefined,retryDelay,()=>!!state.identityOnly,()=>!!state.gardenVisible)
   function advance(delay) {
     assert.equal(scheduled?.delay,delay)
     const {fn} = scheduled
@@ -88,6 +89,26 @@ function setup(t,retryDelay) {
   }
   return {watch,state,advance,idle:()=>!scheduled}
 }
+
+test('培育页复用五分钟完整检查，轻量身份探测不重复读取，离开后暂停补读',async t=>{
+  const {watch,state,advance}=setup(t)
+  watch.start(0)
+  await advance(0)
+  state.identityOnly=true
+  state.gardenVisible=true
+  for(let i=0;i<59;i++) await advance(5000)
+  assert.deepEqual(state.reads,['start'])
+  await advance(5000)
+  assert.deepEqual(state.reads,['start','timer'])
+  state.gardenVisible=false
+  for(let i=0;i<61;i++) await advance(5000)
+  assert.equal(state.reads.length,2)
+  assert.equal(state.scans,0)
+  state.gardenVisible=true
+  await advance(5000)
+  assert.deepEqual(state.reads,['start','timer','timer'])
+  watch.stop()
+})
 
 test('全部子项关闭只轻量核实玩家，五分钟后仍不读行情，身份变化才重新核实',async t=>{
   const {watch,state,advance,idle} = setup(t)

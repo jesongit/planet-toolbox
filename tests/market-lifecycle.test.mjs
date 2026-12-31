@@ -152,7 +152,7 @@ test('全局搜索、市场页及市场固定项按需刷新，隐藏的最近�
   fixed.value = ['market:crops:7']
   await settle()
   assert.equal(s.calls.length, 6)
-  navigate('daily')
+  navigate('recommend')
   await settle()
   t.mock.timers.tick(600000)
   assert.equal(s.calls.length, 6)
@@ -163,14 +163,18 @@ test('全局搜索、市场页及市场固定项按需刷新，隐藏的最近�
 
 
 test('Tab 循环主页面，Shift+Tab 在「更多」内循环子页，杂交和星屿页也可全局搜索', async t => {
-  const { useBrowse, pages, books } = await import('../src/components/useBrowse.ts')
+  const { useBrowse, pages, books, toolPages } = await import('../src/components/useBrowse.ts')
+  assert.deepEqual(Object.values(pages), ['日常','工具','市场','更多','设置'])
+  assert.deepEqual(toolPages(false), ['常规','优化','探索'])
+  assert.deepEqual(toolPages(true), ['常规','优化','增强','探索'])
   const fixed = ref([]), recent = ref([])
   const s = mount(t, null, visible => useBrowse({ fixed, recent }, () => 0, { showRecent: true, minutes: 5 }, visible))
   const b = s.market
   b.cycleBook()
-  assert.equal(b.tab.value, 'daily')
+  assert.equal(b.tab.value, 'recommend')
+  assert.equal(pages[b.tab.value], '日常')
   assert.equal(b.book.value, 'creatures')
-  for (const page of [...Object.keys(pages).slice(1), 'daily']) {
+  for (const page of [...Object.keys(pages).slice(1), 'recommend']) {
     b.cyclePage()
     assert.equal(b.tab.value, page)
   }
@@ -189,7 +193,10 @@ test('Tab 循环主页面，Shift+Tab 在「更多」内循环子页，杂交和
   b.query.value = '百子莲'
   assert.equal(b.tab.value, 'quick')
   assert.equal(b.hybridView.value, false)
+  b.navigate('tools')
+  assert.equal(b.islandView.value, false)
   b.navigate('atlas', 'islands')
+  assert.equal(b.islandView.value, true)
   b.query.value = '鱼'
   assert.equal(b.tab.value, 'quick')
   await import('../src/model.ts')
@@ -201,7 +208,7 @@ test('Tab 循环主页面，Shift+Tab 在「更多」内循环子页，杂交和
   assert.deepEqual(b.rows.value.slice(0, 4).map(x => x.key), [hits[3].key, hits[2].key, hits[1].key, hits[0].key])
   assert.equal(b.rows.value.length, hits.length)
   b.cyclePage()
-  assert.equal(b.tab.value, 'daily')
+  assert.equal(b.tab.value, 'recommend')
   assert.equal(b.query.value, '')
 })
 

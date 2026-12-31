@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref, watch, watchEffect } from 'vue'
+import { computed, defineAsyncComponent, inject, onMounted, ref, watch, watchEffect } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { digits, duration } from '../fertilizer'
@@ -18,17 +18,20 @@ import type { GameRecord } from '../collection-extras'
 import { features, useExperience } from '../experience'
 import { update } from '../updates'
 import { useCookingStatus } from '../cooking-status'
+import { toolPages } from './useBrowse'
+
+const Islands = defineAsyncComponent(() => import('../Islands.vue'))
 
 const enhancedAvailable = ref(false)
 const selectJournal = inject(selectJournalKey)!
 const enhanced = ref<InstanceType<typeof Enhanced>>()
-const pages = computed(() => enhancedAvailable.value ? ['常规', '优化', '增强'] : ['常规', '优化'])
+const pages = computed(() => toolPages(enhancedAvailable.value))
 onMounted(async () => {
   if (isTauri()) enhancedAvailable.value = await invoke<boolean>('enhanced_available').catch(() => false)
   if (props.waitForPlayer && !enhancedAvailable.value) void selectJournal()
 })
 const page = ref('常规')
-const props = defineProps<{ waitForPlayer: boolean; account?: AccountTools; accountWarning?: string; visible: boolean; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
+const props = defineProps<{ gardenVisible:boolean; waitForPlayer: boolean; account?: AccountTools; accountWarning?: string; visible: boolean; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
 const emit = defineEmits<{ notify: [text: string] }>()
 const experience = useExperience(invoke)
 const cooking = useCookingStatus(invoke)
@@ -67,7 +70,7 @@ const { state, warning, busy, syncReminder, change } = useAccountReminder({
   schedule: async deadline => { if (isTauri()) await invoke('fertilizer_set', { deadline }) },
   listen: async confirm => isTauri() ? listen<number>('fertilizer-confirmed', e => { void confirm(e.payload) }) : () => {},
 })
-defineExpose({ busy, syncReminder })
+defineExpose({ busy, syncReminder, enhanced })
 const now = ref(Date.now())
 const seconds = computed(() => Math.max(0, Math.ceil(((state.value.deadline ?? 0) - now.value) / 1000)))
 const due = computed(() => new Date(state.value.deadline ?? 0).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }))
@@ -87,7 +90,8 @@ function select(n: number) {
     <div class="subnav" role="group" aria-label="工具分类">
       <button v-for="label in pages" :key="label" :aria-pressed="page === label" @click="page = label">{{ label }}</button>
     </div>
-    <div class="tool-content">
+    <Islands v-if="visible && page === '探索'" explore />
+    <div v-show="page !== '探索'" class="tool-content">
       <div v-show="page === '常规'">
         <h2>肥料发酵提醒</h2>
         <div v-if="!account" class="card">
@@ -123,7 +127,7 @@ function select(n: number) {
         <Gather v-if="visible && page === '优化'" :experience="experience" />
         <Experience :experience="experience" @notify="emit('notify', $event)" />
       </div>
-      <Enhanced v-if="enhancedAvailable" ref="enhanced" v-show="page === '增强'" :wait-for-player="waitForPlayer" :marks="marks" :apply-game="applyGame" :resetting="resetting"
+      <Enhanced v-if="enhancedAvailable" :garden-visible="gardenVisible" ref="enhanced" v-show="page === '增强'" :wait-for-player="waitForPlayer" :marks="marks" :apply-game="applyGame" :resetting="resetting"
         :journal-uid="account?.uid ?? ''" :can-share="canShare" :game-record="gameRecord" :deadline="state.deadline" />
     </div>
   </section>

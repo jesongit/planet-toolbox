@@ -610,6 +610,60 @@ fn unlock_reports_evidence_without_item_identity() {
 }
 
 #[test]
+fn fruit_trace_limits_output_to_operation_and_fixed_reasons() {
+    let replay = |m: &Metrics| {
+        for action in ["refresh","wait","field","loaded","sync","bag","synced","journal",
+            "select","saved","cancelled","wait_timeout","failed","storage","plan","rules","field_stock","rotation","dye","hold","empty","level","planting",
+            "tree","visit","tree_read","tree_missing","level_read","level_missing","shop_seeds","field_count","bag_missing","plots_missing","level_page","need_levels","cached","background","skipped","123456789","果王名"] {
+            m.record_journal(37, &format!("enhanced_fruit_{action}"), 45);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 38);
+    assert_eq!(rows[35]["event"], "start");
+    assert_eq!(rows[36]["event"], "complete");
+    assert_eq!(rows[37]["event"], "stop");
+    assert_eq!(rows[33]["reason"], "enhanced_fruit_level_page");
+    assert_eq!(rows[34]["reason"], "enhanced_fruit_need_levels");
+    assert_eq!(rows[34]["event"], "stop");
+    assert_eq!(rows[16]["reason"], "enhanced_fruit_field_stock");
+    assert_eq!(rows[29]["reason"], "enhanced_fruit_shop_seeds");
+    assert!(rows[22..34].iter().all(|row| row["event"]=="applied"));
+    assert_eq!(rows[22]["reason"], "enhanced_fruit_planting");
+    assert_eq!(rows[14]["event"], "start");
+    assert_eq!(rows[18]["event"], "applied");
+    assert_eq!(rows[20]["event"], "stop");
+    assert!(rows.iter().all(|r| r["stage"] == "fruit" && r["run_id"] == 37 && r["elapsed_ms"] == 45));
+    assert_eq!(rows[3]["event"], "complete");
+    assert_eq!(rows[10]["event"], "stop");
+    assert_eq!(rows[12]["event"], "failed");
+    assert!(!json!(rows).to_string().contains("果王名"));
+}
+
+#[test]
+fn inventory_trace_is_opt_in_and_only_keeps_fixed_steps() {
+    let replay = |m: &Metrics| {
+        for action in ["open", "wait", "resumed", "read", "unlabeled", "loaded", "refresh",
+            "cancelled", "wait_timeout", "failed", "123456789", "物品名"] {
+            m.record_journal(36, &format!("enhanced_inventory_{action}"), 72);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 10);
+    assert!(rows.iter().all(|r| r["stage"] == "inventory" && r["run_id"] == 36 && r["elapsed_ms"] == 72));
+    assert_eq!(rows[5]["event"], "complete");
+    assert_eq!(rows[7]["event"], "stop");
+    assert_eq!(rows[9]["event"], "failed");
+    assert!(!json!(rows).to_string().contains("物品名"));
+}
+
+#[test]
 fn upload_history_and_sync_wait_are_opt_in_and_exclude_details() {
     let replay = |m: &Metrics| {
         for action in [

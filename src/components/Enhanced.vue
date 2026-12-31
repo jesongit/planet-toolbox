@@ -3,7 +3,10 @@ import { computed, inject, nextTick, onMounted, onUnmounted, proxyRefs, ref, sha
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { items, journalKey } from '../model'
-import { journal } from '../runtime-data'
+import { gardenReading, gardenSnapshot, sameBag, type GardenSnapshot } from '../garden-cache'
+import { garden, inventoryDirectory, journal } from '../runtime-data'
+import { inventoryRows, type InventoryRow } from '../enhanced-inventory'
+import InventoryDialog from './InventoryDialog.vue'
 import { encodeWebsiteJournal } from '../backup'
 import { journalTrace } from '../journal-actions'
 import { marketSchedule, useCheckWait } from '../enhanced-schedule'
@@ -24,7 +27,7 @@ import { channels, history, readSettings, receiptsKey, relayMarket, uploads, typ
 import type { Marks, useJournal } from './useJournal'
 import { journalProfileKey, selectJournalKey } from './journalAccounts'
 
-const props = defineProps<{ waitForPlayer:boolean; journalUid: string; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; deadline: number | null; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
+const props = defineProps<{ gardenVisible:boolean; waitForPlayer:boolean; journalUid: string; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; deadline: number | null; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
 const selectJournal = inject(selectJournalKey)!
 const journalProfile = inject(journalProfileKey)!
 const notices = enhancedNotices(args => invoke('enhanced_notice', args))
@@ -38,12 +41,14 @@ const prompt = ref<HTMLDialogElement>()
 const dialog = ref<HTMLDialogElement>()
 const preview = shallowRef<SyncPreview>()
 const switching = ref(false), saving = ref(false), reading = ref(false), checking = ref(false)
+const inventory = shallowRef<{ rows:InventoryRow[]; message:string }>()
+const inventoryBusy = ref(false)
 const polling = shallowRef<{ id:number; log:ReturnType<typeof journalTrace>; joined:boolean }>()
 const exporting = ref(false)
 const status = ref(''), report = ref(''), host = ref(''), warning = ref('')
 const labels = computed(() => (Object.keys(channels) as Channel[]).filter(k => prefs.value[k]).map(k => channels[k]))
 const errors: Record<string,string> = {
-  disabled: '已关闭增强辅助', missing: '未找到游戏', access: '无法只读访问游戏', multiple: '请只运行一个游戏客户端',
+  visiting: '请回到自己的星球后刷新', disabled: '已关闭增强辅助', missing: '未找到游戏', access: '无法只读访问游戏', multiple: '请只运行一个游戏客户端',
   busy: '正在读取', loading: '等待游戏加载', layout: '当前游戏版本的结构不匹配', incomplete: '本次读取不完整',
   profile: '无法确认玩家身份', world: '等待房主与场景一致', code: '请先在游戏打开我的星空码', changed: '数据有变化，请重试',
   invalid: '这批商品或报价未被接受', limited: '发布过于频繁，请稍后再试', conflict: '星笺已有不同报价',
@@ -95,7 +100,33 @@ function bindingRejected(uid:string, reason:string) {
   if (reason === 'tracking_refresh') access.rejected(reason)
   else if (uid === qq.binding?.uid) qq.invalid(reason)
 }
-defineExpose({ bindingRejected })
+// 只保留当前会话的最新一次结果，不写手账、不传给行情与插件。
+const gardenCache = shallowRef<GardenSnapshot>()
+const gardenSession = computed(() => playerReady.value && !props.resetting ? session.value : 0)
+const gardenPending = computed(() => !!polling.value)
+observe([session,playerUid,()=>props.journalUid,()=>props.resetting],()=>{
+  gardenCache.value=undefined
+},{flush:'sync'})
+defineExpose({ bindingRejected, session, readGarden, gardenCache, gardenSession, gardenPending })
+
+function acceptGarden(id:number, player:string, data:unknown, visiting?:boolean) {
+  if (!valid(id) || id!==gardenSession.value || player!==playerUid.value) return
+  const log=journalTrace()
+  const old=gardenCache.value
+  const changedScene=old && visiting!==undefined && !!old.field.visiting!==visiting
+  try {
+    if (!data) throw 'incomplete'
+    const next=gardenSnapshot(old,id,player,gardenReading(data,player),garden.land.length)
+    if (visiting!==undefined && !!next.field.visiting!==visiting) throw 'changed'
+    if (next===old) return
+    gardenCache.value=next
+    log('enhanced_fruit_background')
+  } catch {
+    // 拜访、回岛时不能跨场景沿用原图。
+    if (changedScene) gardenCache.value=undefined
+    log('enhanced_fruit_skipped')
+  }
+}
 const panel = proxyRefs(useLocalPanel({
   account: () => qq.binding?.uid ?? '',
   authorized: () => access.allowed, currentAccess: access.current, rejected: access.rejected, invalid: qq.invalid,
@@ -201,6 +232,7 @@ const watch = marketSchedule(
   track.alignScan,
   delay => track.retryDelay(playerUid.value ? delay : Math.min(delay, 5000)),
   identityOnly,
+  () => props.gardenVisible,
 )
 function disable() {
   clearTimeout(identityTimer)
@@ -390,30 +422,113 @@ async function syncWebsite() {
   if (valid(id) && uid === playerUid.value) status.value = message
   notices.show(log,'sync',message)
 }
-async function readyToRead(feature: 'sync' | 'market', log: ReturnType<typeof journalTrace>, current: () => boolean) {
+async function readyToRead(feature: 'sync' | 'market' | 'inventory', log: ReturnType<typeof journalTrace>, current: () => boolean) {
   const wait = waitForChecks(current)
   if (!wait) return true
   log(`enhanced_${feature}_wait`)
   const message = '正在等待本轮后台检查结束…'
-  const output = feature === 'sync' ? status : report
-  output.value = message
+  const output = feature === 'market' ? report : status
+  if (feature === 'inventory' && inventory.value) inventory.value = { rows:[], message }
+  else output.value = message
   notices.show(log, feature, message, true)
   const result = await wait
   if (output.value === message) output.value = ''
   if (result === 'cancelled' || !current()) {
+    if (feature === 'inventory') {
+      log('enhanced_inventory_cancelled')
+      if (!disposed) notices.show(log, feature, '已取消读取')
+      return false
+    }
     log('enhanced_cancelled')
     if (valid(session.value)) notices.show(log, feature, '状态已变化，已取消' + (feature === 'sync' ? '同步' : '检查'))
     return false
   }
   if (result === 'timeout') {
     log(`enhanced_${feature}_wait_timeout`)
-    output.value = '等待后台检查超时，请重试'
-    notices.show(log, feature, output.value)
+    const message = '等待后台检查超时，请重试'
+    if (feature === 'inventory') inventory.value = { rows:[], message }
+    else output.value = message
+    notices.show(log, feature, message)
     return false
   }
   log(`enhanced_${feature}_resumed`)
   return true
 }
+observe([session, playerUid, playerReady, () => props.resetting, () => update.installing], () => {
+  inventory.value = undefined
+}, { flush:'sync' })
+
+async function readGarden(expectedPlayer:string, field:boolean, log:ReturnType<typeof journalTrace>, live:() => boolean) {
+  const id = session.value
+  const current = () => live() && valid(id) && !props.resetting && playerReady.value && playerUid.value === expectedPlayer
+  if (!current()) throw 'cancelled'
+  if (reading.value || checking.value || preview.value || exporting.value || qq.comparing || qq.sending) throw 'busy'
+  reading.value = true
+  try {
+    const wait = waitForChecks(current)
+    if (wait) {
+      log('enhanced_fruit_wait')
+      notices.show(log, 'fruit', '等待后台检查结束', true)
+      const result = await wait
+      if (result === 'timeout') throw 'wait_timeout'
+      if (result === 'cancelled' || !current()) throw 'cancelled'
+    }
+    log(field ? 'enhanced_fruit_field' : 'enhanced_fruit_bag')
+    const data = await invoke<{player:string;items:unknown;field?:unknown}>('enhanced_inventory',{session:id,expectedPlayer,field})
+    if (!current()) throw 'cancelled'
+    if (field) {
+      const next=gardenSnapshot(gardenCache.value,id,expectedPlayer,gardenReading(data,expectedPlayer),garden.land.length)
+      gardenCache.value=next
+      return next
+    }
+    const rows = inventoryRows(data,expectedPlayer,inventoryDirectory)
+    const bag=new Map(rows.map(row => [row.id,row.count]))
+    if (gardenCache.value && !sameBag(gardenCache.value.bag,bag)) gardenCache.value=undefined
+    return {bag,field:data.field}
+  } catch (e) {
+    if (!current() || e === 'cancelled') throw 'cancelled'
+    if (e === 'wait_timeout' || e === 'visiting') throw e
+    throw Error(failure(e,log))
+  } finally { reading.value = false }
+}
+
+async function readInventory() {
+  const id = session.value, expectedPlayer = playerUid.value
+  const current = () => !!inventory.value && valid(id) && !props.resetting && playerReady.value && playerUid.value === expectedPlayer
+  if (!valid(id) || !playerReady.value || reading.value || checking.value || preview.value || exporting.value || props.resetting || qq.comparing || qq.sending) return
+  const log = journalTrace()
+  log(inventory.value ? 'enhanced_inventory_refresh' : 'enhanced_inventory_open')
+  reading.value = inventoryBusy.value = true
+  const message = '正在读取背包…'
+  inventory.value = { rows:[], message }
+  try {
+    if (!await readyToRead('inventory', log, current)) return
+    if (!current()) throw 'disabled'
+    inventory.value = { rows:[], message }
+    log('enhanced_inventory_read')
+    notices.show(log, 'inventory', message, true)
+    const data = await invoke('enhanced_inventory', { session:id, expectedPlayer })
+    if (!current()) throw 'disabled'
+    const rows = inventoryRows(data, expectedPlayer, inventoryDirectory)
+    if (rows.some(row => !row.name)) log('enhanced_inventory_unlabeled')
+    inventory.value = { rows, message:'' }
+    log('enhanced_inventory_loaded')
+    notices.show(log, 'inventory', '已读取 ' + rows.length + ' 种物品')
+  } catch (e) {
+    if (!current()) {
+      log('enhanced_inventory_cancelled')
+      if (!disposed) notices.show(log, 'inventory', '已取消读取')
+      return
+    }
+    const message = failure(e, log)
+    if (current()) inventory.value = { rows:[], message }
+    log('enhanced_inventory_failed')
+    notices.show(log, 'inventory', '读取未完成\n' + message)
+  } finally {
+    reading.value = inventoryBusy.value = false
+  }
+}
+
 async function sync() {
   const id = session.value
   if (!valid(id) || reading.value || checking.value || preview.value || exporting.value || props.resetting || qq.comparing || qq.sending) return
@@ -532,18 +647,20 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
     const tracking = track.usesTracking && access.current()
     const help = track.assisting
     if (!tracking && !help && !labels.value.length) {
-      // 没有常驻任务时只核实玩家。
-      const { playerUid } = await invoke<Pick<World,'playerUid'>>('enhanced_read',
+      // 不请求行情。与本轮玩家核实一起接收本人的培育数据。
+      const { playerUid, garden:sample } = await invoke<{playerUid:string;garden?:unknown}>('enhanced_read',
         {session:id,sync:false,tracking:false,market:false,identityOnly:true})
       await acceptPlayer(id, playerUid)
+      acceptGarden(id, playerUid, sample)
       if (!identityOnly()) schedule(0)
       log('enhanced_done')
       return true
     }
-    const world = await invoke<World>('enhanced_read',{session:id,sync:false,tracking,help,market:!!labels.value.length})
+    const {garden:sample,...world} = await invoke<World & {garden?:unknown}>('enhanced_read',{session:id,sync:false,tracking,help,market:!!labels.value.length})
     if (!valid(id)) throw 'disabled'
     if (world.visiting !== (world.profile.uid !== world.playerUid)) throw 'profile'
     await acceptPlayer(id, world.playerUid)
+    acceptGarden(id, world.playerUid, sample, world.visiting)
     if (identityOnly()) { log('enhanced_done'); return true }
     captured = true
     const { profile, visiting, gather } = world
@@ -610,9 +727,10 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
       // 行情尚未就绪时先确认玩家，避免整份手账随行情退避。
       try {
         log('enhanced_identity_fallback')
-        const identity = await invoke<Pick<World,'playerUid'>>('enhanced_read',
+        const identity = await invoke<{playerUid:string;garden?:unknown}>('enhanced_read',
           {session:id,sync:false,tracking:false,market:false,identityOnly:true})
         await acceptPlayer(id, identity.playerUid)
+        acceptGarden(id, identity.playerUid, identity.garden)
       } catch (error) { if (valid(id)) failure(error, log) }
     }
     if (current()) {
@@ -651,11 +769,14 @@ onUnmounted(() => {
         <p v-if="qq.binding.offline" role="status">离线验证有效至 {{ new Date(qq.binding.until).toLocaleString('zh-CN', {hour12:false}) }}</p>
         <button class="toggle" role="switch" :aria-checked="!!session" :disabled="switching || !isTauri() || saving || exporting || qq.sending" @click="toggle">增强辅助总开关<span /></button>
         <div class="sync-buttons">
-          <button class="primary" :disabled="!session || !playerReady || reading || exporting || checking || switching || resetting || qq.comparing || qq.sending" @click="sync">{{ reading ? '同步中…' : '从游戏中同步到工具箱' }}</button>
+          <button class="primary" :disabled="!session || !playerReady || reading || exporting || checking || switching || resetting || qq.comparing || qq.sending" @click="sync">{{ reading && !inventoryBusy ? '同步中…' : '从游戏中同步到工具箱' }}</button>
           <button class="soft" :disabled="!session || !canSend || reading || exporting || switching || resetting || qq.comparing || qq.sending" @click="qq.compare">{{ qq.comparing ? '正在对比…' : '同步到 Bot' }}</button>
           <button class="soft" :disabled="!session || !playerReady || reading || exporting || switching || resetting || qq.comparing || qq.sending"
             title="在默认浏览器预览并导入图鉴进度，不上传云端备份" @click="syncWebsite">{{ exporting ? '正在准备…' : '同步到网站' }}</button>
         </div>
+        <button class="soft" :disabled="!session || !playerReady || reading || exporting || checking || switching || resetting || qq.comparing || qq.sending" @click="readInventory">查看背包</button>
+        <InventoryDialog v-if="inventory" :rows="inventory.rows" :message="inventory.message" :busy="inventoryBusy"
+          @close="inventory = undefined" @refresh="readInventory" />
         <p v-if="playerReady && !canSend" role="status">手账 UID {{ playerUid }} · 不同步到 Bot</p>
         <p v-if="status" role="status">{{ status }}</p>
         <button class="toggle" role="switch" :disabled="!session || switching || !qq.listening"
@@ -747,6 +868,7 @@ onUnmounted(() => {
       <strong id="enhanced-title">重要提醒</strong>
       <p class="danger">开启后会读取游戏进程内存，可能导致封号，请慎用。</p>
       <p>Bot 会按房主 UID 从群资料补全缺失的星空码。上传到星布谷星笺后，房主昵称、UID、可用的星空码和行情会公开。知道 UID 的人可能读取对应的云端手账。</p>
+      <p>查看背包和同步缺少会读取本人普通背包。进入或刷新「日常 → 培育」会读取本人背包、问田等级及本岛露卡树等级和在田作物。仅在本机保存手动设置和培养目标，读取结果不保存、不上传。</p>
       <p>本机记住总开关。开启后手账自动跟随游戏账号，关闭后使用设置里的 UID。不同账号共用有效绑定与授权，手账分开保存。</p>
       <p>选择经 Bot 自动上传的内容。本机按游戏账号保留最近最多 100 次上传明细，包含房主昵称、UID 和可核实的星空码。</p>
       <p v-if="qq.binding?.fertilizer && qq.listening">肥料发酵到期时会通知绑定的 QQ 群，群友可见。</p>
