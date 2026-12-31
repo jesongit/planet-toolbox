@@ -11,7 +11,7 @@ export function startupNotice(previous: string | null, current: string) {
 export const screenshotWarning = 'Alt+S 被占用，请检查后重启'
 export const cookingWarning = 'Alt+C 被占用，请检查后重启'
 export const backgroundKeys = [
-  ['Alt + Q', '呼出工具箱并选中搜索词'],
+  ['Alt + Q', '呼出工具箱并选中搜索词', '已置顶并显示时，按一次收起，再按呼出'],
   ['Alt + C', '游戏中自动烹饪，再按停止'],
   ['Alt + F', '备用背包丢东西，再按停止', '游戏中仅在备用背包内逐格整组丢出，再按停止'],
   ['Alt + B', '杂货小物页购买，再按停止'],
@@ -26,5 +26,5 @@ export const foregroundKeys = [
   ['Shift + Tab', '切换更多或设置的子页签'],
   ['Ctrl + K', '选中搜索词'],
   ['↑ / ↓', '选择上一项或下一项'],
-  ['Esc', '清空搜索，搜索为空时收起'],
+  ['Esc', '清空搜索，未置顶且为空时收起'],
 ]

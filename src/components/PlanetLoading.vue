@@ -4,12 +4,18 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { planet } from '../planet-update'
 import { preserveBackups, update } from '../updates'
+import WindowPin from './WindowPin.vue'
+import { pinned, pinBusy, restorePin } from '../window-pin'
 import DownloadProgress from './DownloadProgress.vue'
 
 defineEmits<{ retry: [] }>()
 const native = isTauri()
 const windowError = ref('')
 try { if (localStorage.getItem('xingjian.toolbox.theme') === 'night') document.documentElement.dataset.theme = 'night' } catch { preserveBackups() }
+async function pinNotice(message:string) {
+  try { if(await invoke<boolean>('toolbox_notice',{message}))return } catch {}
+  windowError.value=message
+}
 async function hide() {
   try { await invoke('hide_window') }
   catch { windowError.value = '无法收起窗口，请从托盘退出工具箱。' }
@@ -19,11 +25,12 @@ async function exit() {
   catch { windowError.value = '请右键点击托盘中的工具箱图标，选择「退出」。' }
 }
 function key(event: KeyboardEvent) {
-  if (event.key === 'Escape') void hide()
+  if (event.key === 'Escape' && !pinned.value && !pinBusy.value) void hide()
 }
 let disposed = false, stop: (() => void) | undefined
 onMounted(() => {
   if (!native) return
+  void restorePin().then(ok => { if (!ok) windowError.value = '无法恢复置顶状态' })
   window.addEventListener('keydown', key)
   // 资料页尚未加载手账，没有待写入的记录。
   void listen('toolbox-before-exit', () => {
@@ -44,7 +51,7 @@ onUnmounted(() => {
   <main style="--opacity: 100%">
     <header data-tauri-drag-region>
       <h1 data-tauri-drag-region title="拖动窗口"><img class="brand" src="/brand/brand-wordmark-v3-280.webp" alt="星布谷星笺" /><span>工具箱</span></h1>
-      <button v-if="native" class="soft hide" title="收起到托盘 · Esc" aria-label="收起" @click="hide">−</button>
+      <WindowPin v-if="native" @notify="pinNotice" />
     </header>
     <section>
       <div v-if="planet.error" role="alert">

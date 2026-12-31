@@ -40,8 +40,8 @@ header .website svg { width: 18px; height: 18px; pointer-events: none; }
 .soft { background: var(--paper-card); border: 1px solid var(--line-soft); }
 .soft[aria-pressed=true], .recorded { color: var(--green-dark); background: var(--green-soft); border-color: transparent; }
 header .soft { min-height: 30px; font-size: 12px; }
-header .website, header .hide { flex: none; width: 30px; height: 30px; padding: 0; display: grid; place-items: center; }
-header .hide { font-size: 18px; }
+header .website, header .pin-item { flex: none; width: 30px; height: 30px; padding: 0; display: grid; place-items: center; }
+header .pin-item svg { pointer-events: none; }
 .search { gap: 8px; height: 42px; padding: 0 12px; background: var(--paper-card); border: 2px solid var(--line-strong); border-radius: var(--radius-pill); color: var(--ink-2); }
 .search:focus-within { border-color: var(--yellow); }
 .search input { flex: 1; min-width: 0; height: 100%; outline: none; padding: 0; color: var(--ink); }

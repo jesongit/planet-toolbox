@@ -2018,3 +2018,22 @@ fn gather_close_evidence_separates_retry_input_from_confirmed_home() {
         .iter()
         .all(|r| r["stage"] == "closed" && r.as_object().unwrap().len() == 7));
 }
+
+#[test]
+fn window_pin_trace_is_opt_in_and_has_fixed_outcomes() {
+    let replay = |m: &Metrics| {
+        for (event, reason) in [("start", "pin"), ("complete", "pinned"), ("skipped", "pinned"),
+                                ("failed", "set_topmost"), ("complete", "unpinned")] {
+            m.record_capture_step("window_pin", 9, 1, event, reason, Duration::ZERO);
+        }
+        m.record_capture_step("alt_q", 10, 1, "complete", "hide_pinned", Duration::ZERO);
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("capture_flow", replay);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[2]["event"], "skipped");
+    assert_eq!(rows[3]["reason"], "set_topmost");
+    assert_eq!(rows[5]["reason"], "hide_pinned");
+}

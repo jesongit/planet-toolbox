@@ -16,6 +16,8 @@ import { flushRecords } from './records'
 import { useBrowse, pages as tabs, channels, books, labelOf } from './components/useBrowse'
 import Tools from './components/Tools.vue'
 import Daily from './components/Daily.vue'
+import WindowPin from './components/WindowPin.vue'
+import { pinned, pinBusy as busy, restorePin, togglePin } from './window-pin'
 import HeaderLinks from './components/HeaderLinks.vue'
 import StartupNotice from './components/StartupNotice.vue'
 import UpdateNotice from './components/UpdateNotice.vue'
@@ -200,19 +202,8 @@ async function syncIsland(enabled = islandEnabled.value) {
   }
 }
 watch(night, () => { void syncIsland() })
-const pinned = ref(false)
 const hotkey = ref(false)
-const busy = ref(native)
-async function pin() {
-  busy.value = true
-  try {
-    await invoke('set_pinned', { pinned: !pinned.value })
-    pinned.value = !pinned.value
-    try { localStorage.setItem('xingjian.toolbox.pinned', String(pinned.value)) }
-    catch { notify('置顶偏好只在本次运行生效') }
-  } catch { notify('切换置顶失败，请重试') }
-  finally { busy.value = false }
-}
+function pin() { void togglePin(notify) }
 async function hide() {
   if (!native) return
   try { await invoke('hide_window') }
@@ -230,7 +221,7 @@ function keys(event: KeyboardEvent) {
     if (!event.repeat) {
       if (daily.value?.dismiss()) return
       if (query.value) { query.value = ''; focusSearch() }
-      else hide()
+      else if (!pinned.value && !busy.value) void hide()
     }
     return
   }
@@ -400,15 +391,9 @@ onMounted(() => {
   catch { preserveBackups(); notify('无法读取顶部悬浮窗偏好，已使用默认设置') }
   void syncIsland()
   settingReads.push(syncGdi().then(() => gdi.value.readable))
-  const pinRead = invoke<boolean>('is_pinned').then(value => {
-    pinned.value = value
-    const saved = localStorage.getItem('xingjian.toolbox.pinned')
-    return (saved === 'true' || saved === 'false') && value !== (saved === 'true')
-  })
-  settingReads.push(pinRead.then(() => true, () => false))
-  pinRead.then(change => change ? pin() : undefined)
-    .catch(() => notify('无法读取置顶状态'))
-    .finally(() => { busy.value = false })
+  const pinRead = restorePin()
+  settingReads.push(pinRead)
+  void pinRead.then(ok => { if (!ok) notify('无法恢复置顶状态') })
   invoke<boolean>('hotkey_ready').then(ready => { hotkey.value = ready }).catch(() => { hotkey.value = false })
   invoke<{ ready: boolean }>('cooking_status').then(state => { cookingReady.value = state.ready })
     .catch(() => { cookingReady.value = false })
@@ -469,7 +454,7 @@ onUnmounted(() => {
     <header data-tauri-drag-region>
       <h1 data-tauri-drag-region title="拖动窗口"><img class="brand" src="/brand/brand-wordmark-v3-280.webp" alt="星布谷星笺" /><span>工具箱</span></h1>
       <HeaderLinks :native="native" @notify="notify" />
-      <button v-if="native" class="soft hide" title="收起到托盘 · Esc" aria-label="收起" @click="hide">−</button>
+      <WindowPin v-if="native" @notify="notify" />
     </header>
     <StartupNotice :cooking-ready="cookingReady" :screenshot-ready="screenshotReady" />
     <UpdateNotice v-if="native && windowVisible" />

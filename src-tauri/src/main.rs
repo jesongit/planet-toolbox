@@ -135,6 +135,14 @@ fn hotkey_ready(state: tauri::State<'_, HotkeyReady>) -> bool {
 
 #[tauri::command]
 fn hide_window(window: WebviewWindow) -> tauri::Result<()> {
+    if window.is_always_on_top()? {
+        codex::win::CaptureTrace::action("window_pin").log("skipped", "pinned");
+        return Ok(());
+    }
+    hide_to_tray(window)
+}
+
+fn hide_to_tray(window: WebviewWindow) -> tauri::Result<()> {
     window.hide()?;
     report_visibility(&window, false);
     Ok(())
@@ -156,7 +164,14 @@ fn report_visibility(window: &impl Emitter<tauri::Wry>, visible: bool) {
 
 #[tauri::command]
 fn set_pinned(window: WebviewWindow, pinned: bool) -> tauri::Result<()> {
-    window.set_always_on_top(pinned)
+    let trace = codex::win::CaptureTrace::action("window_pin");
+    trace.log("start", if pinned { "pin" } else { "unpin" });
+    let result = window.set_always_on_top(pinned);
+    match &result {
+        Ok(()) => trace.log("complete", if pinned { "pinned" } else { "unpinned" }),
+        Err(_) => trace.log("failed", "set_topmost"),
+    }
+    result
 }
 
 #[tauri::command]
@@ -183,31 +198,38 @@ fn activate(app: &AppHandle) {
     }
 }
 
-fn should_hide_panel(visible: bool, minimized: bool, foreground: bool) -> bool {
-    visible && !minimized && foreground
+fn should_hide_panel(visible: bool, minimized: bool, foreground: bool, pinned: bool) -> bool {
+    visible && !minimized && (foreground || pinned)
 }
 
-fn toggle_panel(app: &AppHandle) {
+fn toggle_panel(app: &AppHandle, trace: codex::win::CaptureTrace) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, IsIconic, IsWindowVisible,
     };
     let Some(window) = app.get_webview_window("main") else {
+        trace.log("failed", "window_missing");
         return;
     };
+    let pinned = window.is_always_on_top().unwrap_or(false);
     // WebView2 may focus a child HWND. Compare the top-level foreground window.
     let hide = window.hwnd().is_ok_and(|hwnd| unsafe {
         should_hide_panel(
             IsWindowVisible(hwnd.0) != 0,
             IsIconic(hwnd.0) != 0,
             GetForegroundWindow() == hwnd.0,
+            pinned,
         )
     });
     if hide {
-        if let Err(error) = hide_window(window) {
+        if let Err(error) = hide_to_tray(window) {
+            trace.log("failed", "hide");
             eprintln!("无法隐藏工具箱: {error}");
+        } else {
+            trace.log("complete", if pinned { "hide_pinned" } else { "hide_foreground" });
         }
     } else {
         activate(app);
+        trace.log("complete", "activate_returned");
     }
 }
 
@@ -360,8 +382,7 @@ fn main() {
                         if codex::blocks(app, "alt_q") {
                             trace.log("rejected", "continuous");
                         } else {
-                            toggle_panel(app);
-                            trace.log("complete", "toggle_returned");
+                            toggle_panel(app, trace);
                         }
                     }
                 });
@@ -511,6 +532,10 @@ fn main() {
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                if window.is_always_on_top().unwrap_or(true) {
+                    codex::win::CaptureTrace::action("window_pin").log("skipped", "close_pinned");
+                    return;
+                }
                 if let Err(error) = window.hide() {
                     eprintln!("无法隐藏工具箱: {error}");
                 } else {
@@ -583,13 +608,14 @@ mod tests {
     }
 
     #[test]
-    fn alt_q_only_hides_a_visible_foreground_panel() {
-        assert!(should_hide_panel(true, false, true));
-        assert!(!should_hide_panel(true, false, false)); // Visible in the background
-        assert!(!should_hide_panel(false, false, false)); // In the tray
-        assert!(!should_hide_panel(false, false, true)); // Losing foreground while hiding
-        assert!(!should_hide_panel(true, true, true)); // Minimizing
-        assert!(!should_hide_panel(true, true, false));
+    fn alt_q_hides_visible_pinned_panels_even_from_the_game() {
+        for pinned in [false,true] {
+            for foreground in [false,true] {
+                assert!(!should_hide_panel(false, false, foreground, pinned));
+                assert!(!should_hide_panel(true, true, foreground, pinned));
+                assert_eq!(should_hide_panel(true, false, foreground, pinned), foreground || pinned);
+            }
+        }
     }
 
     #[test]
