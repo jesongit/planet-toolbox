@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { decodeTemplates, mergeScan, recognize, recognizeUnlock } from '../src/capture.ts'
 import { items } from '../src/model.ts'
+import { items as candidates } from '../src/recognition-items.ts'
 import { radiantTitle, radiantLetters, recordTitle, starTitle } from '../src/starTitle.ts'
 
 const bytes = readFileSync(new URL('../src/capture-templates.bin', import.meta.url))
@@ -509,6 +510,23 @@ test('小尺寸名称少一行时按字号复核，残缺半行时拒绝录入',
   assert.deepEqual(recognize(frame, templates, items), scan)
   rgba.fill(245, 461*2560*4, 477*2560*4)
   assert.equal(recognizeUnlock(crop(frame), templates, items), undefined)
+})
+
+test('苍蓝萤石台阶的同名制作资料仅按已核实的家具别名合并，保留正式手账键', () => {
+  const name='苍蓝萤石台阶', key='furniture:2221'
+  const { frame }=banner(undefined,name)
+  const expected={kind:'furniture',hits:[{name,key,value:1}]}
+  const pair=candidates.filter(i=>i.name===name)
+  assert.equal(pair.length,2)
+  assert.equal(pair.find(i=>i.key==='furniture:152024').aliasOf,key)
+  assert.deepEqual(inspectUnlock(crop(frame),templates,candidates),expected)
+  assert.deepEqual(recognize(frame,templates,candidates),expected)
+  assert.deepEqual(inspectUnlock(crop(frame),templates,pair.toReversed()),expected)
+  for(const aliasOf of [undefined,'furniture:2222']) {
+    const unverified=pair.map(row=>row.max?row:{...row,aliasOf})
+    assert.equal(inspectUnlock(crop(frame),templates,unverified),'unresolved')
+  }
+  assert.equal(inspectUnlock(crop(frame),templates,[...pair,{...pair[0],key:'other:1',kind:'other'}]),'unresolved')
 })
 
 test('家具解锁弹窗拒绝同名、相近候选、分离后缀和多标题', () => {

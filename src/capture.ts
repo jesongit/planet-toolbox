@@ -3,7 +3,7 @@ import { radiantLetters, radiantTitle, recordTitle, starTitle } from './starTitl
 // All geometry is in 2560 × 1440 game client pixels, excluding window chrome.
 export const categories = { creatures: '生物', cooking: '菜肴', furniture: '家具', appearance: '服饰', other: '杂物', plants: '植物' }
 type Kind = keyof typeof categories
-type Entry = { name: string; key: string; max: number; kind: string; section?: string }
+type Entry = { name: string; key: string; max: number; kind: string; section?: string; aliasOf?: string }
 
 // Plant entries retain their original journal keys. In particular the plant and
 // material named 竹子 are two different entries on different codex pages.
@@ -447,11 +447,13 @@ function unlockScan(gray: Uint8Array, gold: Int16Array, templates: Templates, it
       const aligned = rank({ x: label.x-Math.round((w-label.w)/2), y, w, h: 32 })
       if (aligned.name !== name || aligned.best < .78 || aligned.gap < .06) continue
     }
-    // The banner lacks a page category. Even a non-recordable namesake makes
-    // the label ambiguous, so check uniqueness before consulting journal limits.
+    // 同一家具的制作资料与正式图鉴可能同名。只接受手账已核实的别名关系，
+    // 不能仅凭同名、相同图标或只有一项可标记就消除歧义。
     const matches = items.filter(i => i.name === name)
-    if (matches.length !== 1) continue
-    const { key, max } = matches[0], kind = category(matches[0])
+    const entry = matches.find(i => i.max > 0)
+    if (!entry || matches.some(i => i !== entry && !(entry.kind === 'furniture' &&
+      i.kind === 'furniture' && i.max === 0 && i.aliasOf === entry.key && i.key !== entry.key))) continue
+    const { key, max } = entry, kind = category(entry)
     if (!max || !Object.hasOwn(categories, kind) || (kind === 'plants' && max !== 1)) continue
     if (promotion && kind !== 'creatures') continue
     let value = 1

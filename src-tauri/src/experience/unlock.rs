@@ -701,6 +701,15 @@ pub fn auto_unlock_finish(
     let now = Instant::now();
     let fresh = now.saturating_duration_since(pending.captured) < MAX_AGE;
     let receipt = pending.accepts_receipt(now, outcome, confirmed);
+    let trace = match outcome {
+        Outcome::Candidate if confirmed && identity.is_empty() => Some("unlock_unresolved"),
+        Outcome::Candidate if confirmed => Some("unlock_wait_pair"),
+        Outcome::Saved if receipt => Some("unlock_saved"),
+        Outcome::Existing if receipt => Some("unlock_existing"),
+        Outcome::Error => Some("unlock_failed"),
+        Outcome::Expired => Some("unlock_expired"),
+        _ => None,
+    };
     let notice = if outcome == Outcome::Cancel {
         q.feedback.end();
         None
@@ -723,6 +732,9 @@ pub fn auto_unlock_finish(
         q.feedback.missed = true;
     }
     drop(q);
+    if let Some(reason) = trace {
+        diag::journal_event(token as u64, reason, now.saturating_duration_since(pending.captured).as_millis() as u64, None);
+    }
     if let Some(text) = notice {
         if receipt && outcome == Outcome::Saved {
             diag::sent(Feature::Unlock);

@@ -13,7 +13,8 @@ test('轻量手账与识别词表覆盖全部条目，识别保留顺序和重�
   const byKey = new Map(journalEntries().map(entry => [entry.key, entry]))
   assert.equal(byKey.size, items.length)
   assert.deepEqual(recognition, items.map(({ key, kind, max, name, section }) =>
-    ({ key, kind, max, name, section: section === 'plants' ? section : undefined })))
+    ({ key, kind, max, name, section: section === 'plants' ? section : undefined,
+      ...(kind==='furniture' && !max && journalKey(key)!==key ? { aliasOf:journalKey(key) } : {}) })))
   assert.equal(recognition.filter(x => x.max === 1 && x.section === 'plants').length, 24)
   for (const { key, kind, max, id, info } of items) {
     assert.equal(journalMax(key), max)

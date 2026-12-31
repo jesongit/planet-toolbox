@@ -590,6 +590,26 @@ fn shop_filter_logs_only_fixed_outcomes() {
 }
 
 #[test]
+fn unlock_reports_evidence_without_item_identity() {
+    let replay = |m: &Metrics| {
+        for tag in ["unresolved", "wait_pair", "saved", "existing", "failed", "expired", "物品名"] {
+            m.record_journal(41, &format!("unlock_{tag}"), 9);
+        }
+    };
+    let off = Metrics::default();
+    replay(&off);
+    assert_eq!(off.drain(), json!({}));
+    let rows = event_log("journal", replay);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0]["reason"], "unlock_unresolved");
+    assert_eq!(rows[1]["reason"], "unlock_wait_pair");
+    assert_eq!(rows[2]["event"], "complete");
+    assert_eq!(rows[4]["event"], "failed");
+    assert_eq!(rows[5]["event"], "stop");
+    assert!(rows.iter().all(|row| row["stage"] == "unlock" && row["run_id"] == 41));
+}
+
+#[test]
 fn upload_history_and_sync_wait_are_opt_in_and_exclude_details() {
     let replay = |m: &Metrics| {
         for action in [

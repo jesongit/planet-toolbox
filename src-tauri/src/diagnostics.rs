@@ -474,6 +474,10 @@ impl Metrics {
     }
     fn record_journal_detail(&self, run_id: u64, action: &str, elapsed_ms: u64, coverage: Option<SyncCoverage>) {
         let (stage, event) = match action {
+            "unlock_unresolved" | "unlock_wait_pair" => ("unlock", "applied"),
+            "unlock_saved" | "unlock_existing" => ("unlock", "complete"),
+            "unlock_failed" => ("unlock", "failed"),
+            "unlock_expired" => ("unlock", "stop"),
             "logs_open" => ("logs", "start"),
             "logs_requested" => ("logs", "complete"),
             "logs_open_failed" => ("logs", "failed"),
