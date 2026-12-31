@@ -8,6 +8,10 @@ const selected = ref('')
 const offers = computed(() => props.item.offers ?? [])
 const current = computed(() => Math.max(0, offers.value.findIndex(offer => offer.key === selected.value)))
 const offer = computed(() => offers.value[current.value])
+const nameParts = computed(() => {
+  const chars = Array.from(props.item.name)
+  return chars.length > 4 ? [chars.slice(0, -2).join(''), chars.slice(-2).join('')] : null
+})
 function nextOffer() {
   selected.value = offers.value[(current.value + 1) % offers.value.length].key
 }
@@ -15,7 +19,12 @@ function nextOffer() {
 <template>
   <div v-if="offer" class="offers offer">
     <div class="quote">
-      <strong :title="item.name">{{ item.name }}</strong>
+      <strong :title="item.name" :class="{ split: nameParts }">
+        <template v-if="nameParts">
+          <span class="name-start">{{ nameParts[0] }}</span><span>{{ nameParts[1] }}</span>
+        </template>
+        <template v-else>{{ item.name }}</template>
+      </strong>
       <span v-if="label" class="channel">{{ label }}</span>
       <b :title="offer.section === 'shop' ? `参考价 ${offer.quotePrice ?? '—'}` : offer.info[0]"
         :aria-label="offer.quotePrice ? `${offer.quotePrice} 碎钱` : '暂无价格'">
@@ -40,8 +49,9 @@ function nextOffer() {
 .offer, .identity, b { display: flex; align-items: center; white-space: nowrap; gap: 3px; }
 .offer { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
 .quote { display: contents; }
-strong, b span, .identity button { overflow: hidden; text-overflow: ellipsis; }
-strong { min-width: 2em; max-width: 42%; font-size: 13px; }
+.name-start, b span, .identity button { overflow: hidden; text-overflow: ellipsis; }
+strong { max-width: 42%; font-size: 13px; }
+strong.split { display: flex; min-width: 4em; }
 .channel { flex: none; color: var(--green-dark); background: var(--green-soft); padding: 2px 3px; border-radius: 5px; font-size: 11px; }
 b { flex: none; max-width: 35%; color: var(--green-dark); gap: 1px; font-size: 12px; }
 img { flex: none; width: 15px; height: 15px; object-fit: contain; }

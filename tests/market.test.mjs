@@ -274,6 +274,21 @@ function renderOffers(section, label, busy = false) {
   return { item, events, buttons, text, tree }
 }
 
+test('报价长名称只省略前段末尾，保留区分礼盒的后缀和完整悬停名称', () => {
+  const { item, tree, text } = renderOffers('shop', '商店')
+  for (const suffix of ['·一', '·二', '·三']) {
+    item.name = '禾夏创想礼盒' + suffix
+    const nodes = tree()
+    assert.equal(nodes.find(n => n.type === 'strong').props.title, item.name)
+    assert.equal(nodes.find(n => n.props?.class === 'name-start').children, '禾夏创想礼盒')
+    assert.ok(nodes.some(n => n.type === 'span' && n.children === suffix))
+    assert.ok(text().startsWith(item.name + '商店'))
+  }
+  item.name = '小麦'
+  assert.equal(tree().some(n => n.props?.class === 'name-start'), false)
+  assert.ok(text().startsWith('小麦商店'))
+})
+
 test('报价仅对有效星空码提示拜访，处理期间禁用两个号码按钮', () => {
   const { item, events, buttons } = renderOffers('shop', '商店')
   assert.doesNotMatch(buttons()[0].title, /拜访/)
