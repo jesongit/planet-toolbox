@@ -2,9 +2,9 @@ import { dyeColors, landLimits, matureColors } from './fruit-rules.ts'
 
 type Row = { key:string; name:string; max:number; icon:string }
 type Seed = { id:number; name:string; maturityDays:number; stageIds?:number[] }
-type Variant = { id:number; seedId:number; formCode:string; mutation?:string }
+type Variant = { id:number; fruitId?:number; seedId:number; formCode:string; mutation?:string }
 type Plant = { id:number; name:string }
-export type King = Row & { id:number; label:string; colors:string[]; crystal:boolean; threshold:number }
+export type King = Row & { id:number; fruitId?:number; label:string; colors:string[]; crystal:boolean; threshold:number }
 export type Crop = {
   id:number; name:string; sold:boolean; days:number; kings:King[]
   forms:Map<number,string>; icons:Map<string,string>
@@ -20,7 +20,8 @@ function king(row:Row, variant:Variant): King {
   const threshold = !colors.length ? 0
     : ['黄雾果王胡萝卜','黄雾果王大蒜'].includes(row.name) ? 6
     : crystal || ['芝粉果王番茄','芝粉果王辣椒','瑰黄果王土豆'].includes(row.name) ? 4 : 2
-  return { key:row.key, name:row.name, icon:row.icon, max:row.max, id:variant.id, label, crystal, colors, threshold }
+  return { key:row.key, name:row.name, icon:row.icon, max:row.max, id:variant.id, fruitId:variant.fruitId,
+    label, crystal, colors, threshold }
 }
 
 export function fruitBook(files:Record<string,unknown>, shop:object, rows:Row[]): Garden {
@@ -80,19 +81,27 @@ export function toggleTargets(selected:Set<number>, kings:King[]) {
   return next
 }
 
+// 采摘前后只核对同一变体的进度。果实不并入植株库存，勾选仍用植株编号。
+export function kingStock(k:King, bag:ReadonlyMap<number,number>) {
+  if ((bag.get(k.id)??0)>0) return 'plant'
+  if (k.fruitId && (bag.get(k.fruitId)??0)>0) return 'fruit'
+}
+
 type Source = { bag:ReadonlyMap<number,number> } | { marks:Record<string,number> }
 export function syncMissing(crops:Crop[], selected:Set<number>, source:Source) {
   const next = new Set(selected)
   let checked = 0, missing = 0
+  let hasHarvest = false
   for (const crop of crops) {
     if (!crop.sold) continue
     for (const k of crop.kings) {
       if ('marks' in source && !k.max) continue
       checked++
-      const owned = 'bag' in source ? source.bag.get(k.id) : source.marks[k.key]
+      const owned = 'bag' in source ? kingStock(k,source.bag) : source.marks[k.key]
+      if (owned === 'fruit') hasHarvest = true
       if (owned) next.delete(k.id)
       else { next.add(k.id); missing++ }
     }
   }
-  return { next, checked, missing }
+  return { next, checked, missing, hasHarvest }
 }

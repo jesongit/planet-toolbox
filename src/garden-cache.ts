@@ -10,6 +10,42 @@ type Field = {
 export type GardenSnapshot = {
   session:number; uid:string; field:Field; bag?:Farm['bag']; farm?:Farm
   levels:{tree?:number; level?:number; complete:boolean}
+  levelSaveFailed?:boolean
+}
+
+type SavedLevels = Partial<GardenSnapshot['levels']>
+function levelsKey(uid:string) {
+  if (!/^\d{1,20}$/.test(uid)) throw Error('无效账号')
+  return 'xingjian.toolbox.fruit.v1.'+uid+'.levels'
+}
+
+export function readGardenLevels(uid:string,maxTree:number):SavedLevels {
+  if (!uid) return {}
+  const raw=localStorage.getItem(levelsKey(uid))
+  if (raw===null) return {}
+  const data=JSON.parse(raw)
+  if (!data || typeof data!=='object' || Array.isArray(data) ||
+      Object.keys(data).some(k=>!['tree','level','complete'].includes(k)) ||
+      ('tree' in data && !validLevel(data.tree,maxTree)) ||
+      ('level' in data && !validLevel(data.level,13)) ||
+      ('complete' in data && (data.complete!==true || data.level!==12))) throw Error('等级记录无效')
+  return data
+}
+
+// 只接收已通过会话、玩家和场景检查的快照。缺项保留上次值，背包和整张田始终只在内存中。
+export function saveGardenLevels(snapshot:GardenSnapshot,maxTree:number) {
+  const {uid,levels,field}=snapshot
+  const tree=field.visiting ? undefined : validLevel(levels.tree,maxTree)
+  const level=validLevel(levels.level,13)
+  if (!snapshot.session || !uid || (!tree && !level)) return false
+  const old=readGardenLevels(uid,maxTree)
+  const next:SavedLevels={
+    tree:tree??old.tree, level:level??old.level,
+    complete:level ? (level===12 && levels.complete ? true : undefined) : old.complete,
+  }
+  if (old.tree===next.tree && old.level===next.level && old.complete===next.complete) return false
+  localStorage.setItem(levelsKey(uid),JSON.stringify(next))
+  return true
 }
 
 export function gardenReading(data:unknown, uid:string):GardenReading {

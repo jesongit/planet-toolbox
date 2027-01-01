@@ -58,8 +58,16 @@ export function useJournal(notify: (message: string) => void, waitForPlayer = fa
   const boundUid = ref('')
   const loading = ref(false)
   const paused = ref(false)
+  const waitMessage = ref(pendingMessage(undefined))
+  function playerWait(reason: unknown) {
+    if (!paused.value || account.value) return
+    const next = pendingMessage(reason)
+    if (waitMessage.value === next) return
+    waitMessage.value = next
+    journalTrace()(reason === 'missing' ? 'account_game_missing' : 'account_pending')
+  }
   const accountWarning = computed(() => account.value ? '' : warning.value ||
-    (loading.value ? '正在切换手账' : paused.value ? pendingMessage : bindMessage))
+    (loading.value ? '正在切换手账' : paused.value ? waitMessage.value : bindMessage))
   const publish = creatureIsland()
   let generation = 0
   let selectedPlayer: string | undefined
@@ -85,6 +93,7 @@ export function useJournal(notify: (message: string) => void, waitForPlayer = fa
     verifyPlayer = selectedPlayer ? verify : undefined
     boundUid.value = saved
     paused.value = holding || (!!saved && !uid)
+    waitMessage.value = pendingMessage(undefined)
     loading.value = !!uid
     warning.value = ''
     if (account.value) {
@@ -398,6 +407,6 @@ export function useJournal(notify: (message: string) => void, waitForPlayer = fa
       if (changed) window.dispatchEvent(new Event('shop-profile'))
     }
   }
-  return { ready, journalReady: initialized, account, boundUid, accountWarning, selectPlayer, journalProfile, profileChanged, currentPlayer, mayRecordProfile,
+  return { ready, journalReady: initialized, account, boundUid, accountWarning, selectPlayer, playerWait, journalProfile, profileChanged, currentPlayer, mayRecordProfile,
     readable: () => selecting, marks, gameRecord, fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset, applyGame }
 }

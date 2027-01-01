@@ -15,7 +15,7 @@ const form:Record<string,string> = { 丰硕:'giant', 奇异:'alien', 普通:'nor
 const plants = {
   'plants/crops.json': garden.crops.map(c => ({ id:c.seedId, name:c.seedName, ...c.codexGrowth })),
   'plants/variants.json': garden.crops.flatMap(c => c.variants.map(v => ({
-    id:v.plantId, seedId:c.seedId, formCode:v.rankCode === 'top' ? 'king' : form[v.form], mutation:v.mutation,
+    id:v.plantId, fruitId:v.fruitId, seedId:c.seedId, formCode:v.rankCode === 'top' ? 'king' : form[v.form], mutation:v.mutation,
   }))),
 }
 export default { plants, items: { ...items, rows: items.rows as CatalogRow[] }, journal, recognition, market, atlas }

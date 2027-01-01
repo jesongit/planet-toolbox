@@ -3,7 +3,7 @@ import type { AtlasSort } from './atlas-sort.ts'
 import type { SettingsPage } from './settings-pages.ts'
 
 type JournalAction = 'radiant_filter' | 'preview' | 'cancelled' | 'atlas' | 'all' | 'busy'
-  | 'account_load' | 'account_migrated' | 'account_saved_uid' | 'account_player' | 'account_pending'
+  | 'account_load' | 'account_migrated' | 'account_saved_uid' | 'account_player' | 'account_pending' | 'account_game_missing'
   | 'account_daily' | 'account_reminder' | 'account_unbound' | 'account_stale' | 'account_loaded' | 'account_saved'
   | 'account_read_failed' | 'account_write_failed' | 'account_schedule_failed' | 'account_blocked'
   | `enhanced_${string}`

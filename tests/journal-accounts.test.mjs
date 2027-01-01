@@ -61,6 +61,33 @@ test('启动等待身份期间校验本地记录但不开放设置账号，不�
   assert.deepEqual(fallback.marks.value,initial.marks)
 })
 
+test('游戏未启动、进入游戏和玩家确认分开提示，重复探测不重载手账，关闭增强恢复设置账号',async()=>{
+  const state=useJournal(()=>{},true)
+  await state.ready
+  const reads=actions.filter(a=>a.action==='account_load').length
+  state.playerWait('missing')
+  state.playerWait('missing')
+  assert.match(state.accountWarning.value,/未检测到游戏.*关闭增强辅助/)
+  assert.equal(actions.filter(a=>a.action==='account_game_missing').length,1)
+  assert.equal(actions.filter(a=>a.action==='account_load').length,reads)
+  assert.equal(await state.record(item,3),false)
+  assert.equal(state.account.value,undefined)
+  state.playerWait('world')
+  assert.match(state.accountWarning.value,/等待进入游戏/)
+  state.playerWait('access')
+  assert.match(state.accountWarning.value,/无法读取游戏/)
+  assert.ok(await state.selectPlayer(visitor))
+  state.playerWait('missing')
+  assert.equal(state.accountWarning.value,'')
+  assert.equal(state.account.value.uid,visitor)
+  await state.selectPlayer('')
+  state.playerWait('missing')
+  assert.ok(await state.selectPlayer())
+  assert.equal(state.account.value.uid,saved)
+  assert.equal(state.accountWarning.value,'')
+  assert.deepEqual(state.marks.value,initial.marks)
+})
+
 test('未设置 UID 时旧记录留在原处，未绑定、非法 UID 和只检测到游戏玩家都不能领取',async()=>{
   web.delete(profileKey)
   const messages=[]

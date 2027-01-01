@@ -31,7 +31,7 @@ import ItemSummary from './components/ItemSummary.vue'
 import { mayRestoreMaster } from './enhanced-master'
 import MarkButtons from './components/MarkButtons.vue'
 import { useJournal } from './components/useJournal'
-import { journalProfileKey, selectJournalKey } from './components/journalAccounts'
+import { journalProfileKey, playerWaitKey, selectJournalKey } from './components/journalAccounts'
 import { journalTrace } from './journal-actions'
 import { createNotice } from './notice'
 import { useOfferContact } from './offer-contact'
@@ -94,9 +94,10 @@ watch(prefs, value => {
   catch { notify('偏好仅在本次运行生效') }
 }, { deep: true })
 const waitForPlayer = native && mayRestoreMaster()
-const { ready, account, accountWarning, boundUid, selectPlayer, journalProfile, profileChanged, currentPlayer, mayRecordProfile, readable, marks, gameRecord,
+const { ready, account, accountWarning, boundUid, selectPlayer, playerWait, journalProfile, profileChanged, currentPlayer, mayRecordProfile, readable, marks, gameRecord,
   fixed, recent, warning, remember, toggleFixed, record, restore, resetting, prepareReset, applyGame } = useJournal(notify, waitForPlayer)
 provide(selectJournalKey, selectPlayer)
+provide(playerWaitKey, playerWait)
 provide(journalProfileKey, journalProfile)
 window.addEventListener('shop-profile', profileChanged)
 const boundJournal = computed(() => !!account.value && account.value.uid === boundUid.value)

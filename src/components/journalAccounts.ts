@@ -5,9 +5,18 @@ import type { LocalProfile } from '../shop-publish.ts'
 
 // undefined 使用设置里的 UID，空串表示本轮游戏身份仍待核实。
 export const selectJournalKey: InjectionKey<(player?: string, verify?: () => Promise<boolean>) => Promise<boolean>> = Symbol('selectJournal')
+export const playerWaitKey: InjectionKey<(reason: unknown) => void> = Symbol('playerWait')
 export const journalProfileKey: InjectionKey<() => LocalProfile | undefined> = Symbol('journalProfile')
 export const bindMessage = '请先在「设置 → 个人」填写 UID'
-export const pendingMessage = '正在核对游戏账号，已暂停录入'
+export function pendingMessage(reason: unknown) {
+  switch (reason) {
+    case 'missing': return '未检测到游戏，请启动游戏或关闭增强辅助'
+    case 'multiple': return '检测到多个游戏客户端，请只保留一个'
+    case 'access': return '无法读取游戏，已暂停录入'
+    case 'world': case 'loading': case 'profile': return '等待进入游戏，已暂停录入'
+    default: return '等待确认登录玩家，已暂停录入'
+  }
+}
 
 type JournalIdentity = { gameRecord?: { uid: string }; accountProfile?: { uid: string } }
 

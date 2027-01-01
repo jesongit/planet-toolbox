@@ -26,6 +26,7 @@ watch([result,()=>props.visible],([r,visible])=>{
   log('enhanced_fruit_rules')
   if(props.farm.marks)log('enhanced_fruit_journal')
   if(r.hasFieldStock)log('enhanced_fruit_field_stock')
+  if(r.hasHarvest)log('enhanced_fruit_harvest')
   if(r.blocks.some(b=>b.kind==='rotation'))log('enhanced_fruit_rotation')
   if(r.borderShort)log('enhanced_fruit_dye')
   if(r.needsShopSeeds)log('enhanced_fruit_shop_seeds')

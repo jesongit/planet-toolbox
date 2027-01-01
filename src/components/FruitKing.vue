@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { garden } from '../runtime-data'
 import { readTargets, syncMissing, toggleTargets, type King } from '../fruit-book'
-import { gardenSnapshot, sameBag, type GardenReading, type GardenSnapshot } from '../garden-cache'
+import { gardenSnapshot, readGardenLevels, sameBag, type GardenReading, type GardenSnapshot } from '../garden-cache'
 import { manualFarm, strategies, type Farm, type Rules, type Strategy } from '../fruit-plan'
 import { validLevel } from '../fruit-rules'
 import { enhancedNotices } from '../enhanced-notice'
@@ -22,14 +22,32 @@ function show(log:Log, message:string, progress=false) {
 }
 const {crops,land} = garden
 const all = crops.flatMap(c => c.kings)
-const key = 'xingjian.toolbox.fruit.v1.' + props.uid
+const account = props.uid
+const key = 'xingjian.toolbox.fruit.v1.' + account
 const manual = ref<Rules>({})
 const detected = ref<Rules & {complete?:boolean}>({})
+const previousLevels = shallowRef<ReturnType<typeof readGardenLevels>>({})
+const levelIssue = ref('')
+function restoreLevels() {
+  try {
+    previousLevels.value=readGardenLevels(props.uid,land.length)
+    levelIssue.value=''
+  } catch {
+    levelIssue.value='上次等级读取失败，已保留原记录'
+    journalTrace()('enhanced_fruit_storage')
+  }
+}
+restoreLevels()
+const planting = computed(()=>detected.value.level ? detected.value : previousLevels.value)
 const rules = computed<Rules>(() => {
   // 面板显示的等级止于最后一级，完成该级后另有已完成进度。
-  const level=manual.value.level??(detected.value.complete?13:detected.value.level)
-  return {tree:manual.value.tree??detected.value.tree,level,streak:level===13?manual.value.streak:undefined}
+  const level=manual.value.level??(planting.value.complete?13:planting.value.level)
+  return {tree:manual.value.tree??detected.value.tree??previousLevels.value.tree,level,streak:level===13?manual.value.streak:undefined}
 })
+function levelLabel(name:'tree'|'level') {
+  const current=detected.value[name], previous=previousLevels.value[name]
+  return current ? '自动 Lv.'+current : previous ? '上次 Lv.'+previous : props.session ? '自动（未知）' : '请选择'
+}
 const rulesKey = key+'.rules'
 const selected = shallowRef(readTargets(crops,null))
 const dialog = ref<HTMLDialogElement>()
@@ -95,6 +113,7 @@ if (props.uid) {
     journalTrace()('enhanced_fruit_storage')
   }
 }
+let rulesReadable=true
 if(props.uid) {
   try {
     const saved=JSON.parse(localStorage.getItem(rulesKey)??'{}')
@@ -102,7 +121,11 @@ if(props.uid) {
     manual.value.level=validLevel(saved.level,13)
     if((manual.value.level===13||manual.value.level===undefined)&&Number.isInteger(saved.streak)&&saved.streak>=0&&saved.streak<=4)
       manual.value.streak=saved.streak
-  } catch {journalTrace()('enhanced_fruit_storage')}
+  } catch {
+    rulesReadable=false
+    message.value='手动设置读取失败，已保留原记录'
+    journalTrace()('enhanced_fruit_storage')
+  }
 }
 function changeRule(name:keyof Rules,event:Event) {
   if (busy.value || props.resetting) return
@@ -117,8 +140,14 @@ function changeRule(name:keyof Rules,event:Event) {
   log('enhanced_fruit_select')
   log(name==='tree'?'enhanced_fruit_tree':name==='level'?'enhanced_fruit_planting':'enhanced_fruit_rules')
   try {
+    if(props.uid && !rulesReadable)throw Error()
     if(props.uid)localStorage.setItem(rulesKey,JSON.stringify(manual.value))
     log(props.uid?'enhanced_fruit_saved':'enhanced_fruit_handled')
+    if (!props.uid) {
+      message.value='未确认手账账号，培养条件仅本页有效'
+      show(log,message.value)
+      return
+    }
     const text=name==='tree'?'露卡树':name==='level'?'问田':''
     show(log,'培育 · '+(text ? text+(value?' Lv.'+value:'已清除手动等级') : '已调整培养条件'))
   } catch {
@@ -135,6 +164,84 @@ function save(next:Set<number>) {
     }
   }
   selected.value = next
+}
+const autoKey = key+'.autoSync'
+const autoEnabled = ref(false)
+const autoIssue = ref('')
+if (account) {
+  try {
+    const stored = localStorage.getItem(autoKey)
+    if (stored!==null && stored!=='1' && stored!=='0') throw Error()
+    autoEnabled.value = stored==='1'
+  } catch {
+    autoIssue.value='自动同步设置读取失败，已保留原设置'
+    journalTrace()('enhanced_fruit_storage')
+  }
+}
+const autoAvailable = computed(()=>!!props.session && !!account && props.uid===account && !props.resetting && !autoIssue.value && !issue.value)
+const autoActive = computed(()=>autoAvailable.value && autoEnabled.value)
+
+function applyMissing(result:ReturnType<typeof syncMissing>,log:Log) {
+  if (result.hasHarvest) log('enhanced_fruit_harvest')
+  const changed = result.next.size!==selected.value.size || [...result.next].some(id=>!selected.value.has(id))
+  if (changed) save(result.next)
+  return changed
+}
+
+// 只跟随已核实的本人快照。没有完整背包时等待下一次读取，不改用手账。
+function autoSync(next:GardenSnapshot|undefined, explicit=false) {
+  if (!autoActive.value || disposed) return
+  const log=journalTrace()
+  log('enhanced_fruit_auto_sync')
+  if (!next?.bag?.size || next.session!==props.session || next.uid!==account) {
+    log('enhanced_fruit_skipped')
+    if (explicit) {
+      message.value='自动同步已开启，等待完整背包'
+      show(log,message.value)
+    }
+    return
+  }
+  const result=syncMissing(crops,selected.value,{bag:next.bag})
+  if (!result.checked) {
+    log('enhanced_fruit_unreadable')
+    message.value='没有可核对的记录，已保留选择'
+    if (explicit) show(log,message.value)
+    return
+  }
+  const changed=applyMissing(result,log)
+  if (issue.value) {
+    log('enhanced_fruit_storage')
+    show(log,issue.value)
+    return
+  }
+  log(changed?'enhanced_fruit_synced':'enhanced_fruit_unchanged')
+  if (changed || explicit) {
+    const text='自动同步 · 格连可购缺少 '+result.missing+' 项'
+    if (bookOpen.value) message.value=text
+    if (explicit || !busy.value) show(log,text)
+  }
+}
+function toggleAuto() {
+  if (!autoAvailable.value || disposed || busy.value) return
+  const log=journalTrace()
+  const enabled=!autoEnabled.value
+  log('enhanced_fruit_select')
+  log(enabled?'enhanced_fruit_auto_on':'enhanced_fruit_auto_off')
+  try {
+    localStorage.setItem(autoKey,enabled?'1':'0')
+  } catch {
+    log('enhanced_fruit_storage')
+    message.value='自动同步设置保存失败，开关未更改'
+    show(log,message.value)
+    return
+  }
+  autoEnabled.value=enabled
+  log('enhanced_fruit_saved')
+  if (enabled) autoSync(displayed,true)
+  else {
+    message.value='已关闭自动同步，保留当前选择'
+    show(log,message.value)
+  }
 }
 function change(next:Set<number>) {
   if (busy.value || props.resetting) return
@@ -165,7 +272,10 @@ let displayed:GardenSnapshot|undefined
 function display(next:GardenSnapshot,log:Log) {
   if (!props.session || props.resetting || next.session!==props.session || next.uid!==props.uid) return
   attempted=true
+  const bagChanged = !sameBag(displayed?.bag,next.bag)
   const snapshot=next.field
+  restoreLevels()
+  if(next.levelSaveFailed)levelIssue.value='自动等级保存失败，已保留上次记录'
   if (next!==displayed) {
     displayed=next
     detected.value=next.levels
@@ -184,6 +294,7 @@ function display(next:GardenSnapshot,log:Log) {
     message.value=snapshot.visiting?'拜访中，仅用本人背包。':'在田植株未读全，仅用背包。'
   } else message.value=''
   log(missingLevels.value?'enhanced_fruit_need_levels':'enhanced_fruit_loaded')
+  if (bagChanged || busy.value) autoSync(next)
 }
 async function run(field:boolean) {
   if (busy.value || !props.uid || props.resetting) return
@@ -225,7 +336,7 @@ async function run(field:boolean) {
     }
     const result = syncMissing(crops,selected.value,source)
     if (!result.checked) throw 'unreadable'
-    save(result.next)
+    applyMissing(result,log)
     message.value = (session ? '背包' : '手账') + '核对 ' + result.checked + ' 项，缺少 ' + result.missing + ' 项'
     if (issue.value) {
       log('enhanced_fruit_storage')
@@ -276,7 +387,7 @@ watch(() => props.visible && !props.pending && !!props.session && !!props.uid &&
 // 游戏首次打开问田页后才有当前账号的面板数据。再次呼出工具箱时只补读缺项。
 watch(() => props.visible, visible => {
   if (visible && !props.pending && attempted && props.session && props.uid && !props.resetting && props.read &&
-      !busy.value && !bookOpen.value && !rules.value.level) void run(true)
+      !busy.value && !bookOpen.value && !manual.value.level && !detected.value.level) void run(true)
 },{flush:'sync'})
 onUnmounted(() => { disposed = true; generation.value++ })
 </script>
@@ -292,13 +403,13 @@ onUnmounted(() => { disposed = true; generation.value++ })
     <div class="conditions levels">
       <label>露卡树
         <select aria-label="露卡树等级" :disabled="busy || resetting" :value="manual.tree??''" @change="changeRule('tree',$event)">
-          <option value="">{{detected.tree?'自动 Lv.'+detected.tree:session?'自动（未知）':'请选择'}}</option>
+          <option value="">{{levelLabel('tree')}}</option>
           <option v-for="(limit,i) in land" :key="i" :value="i+1">Lv.{{ i+1 }} · {{limit?limit+' 格':'未解锁'}}</option>
         </select>
       </label>
       <label>问田
         <select aria-label="问田（种植等级）" :disabled="busy || resetting" :value="manual.level??''" @change="changeRule('level',$event)">
-          <option value="">{{detected.level?'自动 Lv.'+detected.level:session?'自动（未知）':'请选择'}}</option>
+          <option value="">{{levelLabel('level')}}</option>
           <option v-for="n in 13" :key="n" :value="n">Lv.{{ n }}</option>
         </select>
       </label>
@@ -306,6 +417,7 @@ onUnmounted(() => { disposed = true; generation.value++ })
     <div class="scroll canvas">
       <p v-if="issue || warning" role="alert">{{ issue || warning }}</p>
       <p v-if="strategyIssue" role="alert">{{ strategyIssue }}</p>
+      <p v-if="levelIssue" role="alert">{{ levelIssue }}</p>
       <p v-if="message && !bookOpen" role="status">{{ message }}</p>
       <p v-if="!crops.length">当前游戏资料中没有果王记录</p>
       <p v-else-if="missingLevels && !busy" role="status">{{ session && pending && !snapshot ? '正在核对培育数据…' : missingLevels }}</p>
@@ -320,6 +432,8 @@ onUnmounted(() => { disposed = true; generation.value++ })
       <div class="bar">
         <strong id="king-title">果王图鉴</strong>
         <span>已选 {{ selected.size }} / {{ all.length }}</span>
+        <button class="auto" role="switch" :aria-checked="autoActive" :disabled="busy || !autoAvailable"
+          :title="session ? '背包更新时自动同步缺少的果王' : '开启增强后可用'" @click="toggleAuto">自动同步<span /></button>
         <button class="soft" @click="close">关闭</button>
       </div>
       <div v-if="rules.level===13" class="conditions">
@@ -335,8 +449,8 @@ onUnmounted(() => { disposed = true; generation.value++ })
         <button class="soft" :disabled="busy || resetting" @click="change(new Set(all.map(k => k.id)))">全选</button>
         <button class="soft" :disabled="busy || resetting" @click="change(new Set())">清空</button>
       </div>
-      <small>{{ !uid ? '未绑定手账，选择仅在本页有效' : session ? '按背包果王株同步，仅更新格连可购品种' : '仅同步格连可购且手账可记录的果王' }}</small>
-      <p v-if="message || issue" role="status">{{ [message,issue].filter(Boolean).join(' · ') }}</p>
+      <small>{{ !uid ? '未绑定手账，选择仅在本页有效' : session ? '按背包果王株或果实同步，仅限格连可购品种' : '手账仅同步格连可购项，自动同步需开启增强' }}</small>
+      <p v-if="message || issue || autoIssue" role="status">{{ [message,issue,autoIssue].filter(Boolean).join(' · ') }}</p>
       <div class="scroll book">
         <section v-for="crop in crops" :key="crop.id">
           <div class="bar">
@@ -375,6 +489,11 @@ dialog { width:min(460px,94%); height:min(660px,92%); padding:12px; border:1px s
 dialog[open] { display:flex; flex-direction:column; gap:5px }
 dialog::backdrop { background:#17203370 }
 #king-title { font-size:16px }
+.auto { display:flex; align-items:center; gap:4px; padding:0 3px; font-size:12px }
+.auto span { background:var(--line-strong); border-radius:16px; width:32px; padding:3px }
+.auto span::after { content:''; display:block; border-radius:50%; background:white; width:12px; height:12px }
+.auto[aria-checked=true] span { background:var(--blue-book) }
+.auto[aria-checked=true] span::after { transform:translateX(14px) }
 .conditions { display:flex; align-items:center; gap:6px; margin-bottom:6px }
 .levels { flex:none; gap:10px }
 .levels label { display:flex; align-items:center; gap:4px; flex:1; min-width:0; white-space:nowrap }

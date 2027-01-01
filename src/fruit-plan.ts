@@ -1,6 +1,6 @@
 import { plantingMap, inspectTile } from './fruit-layout.ts'
 import { crystalRate, matureColors, pityChance, unlock } from './fruit-rules.ts'
-import type { Border, Crop, Garden, King } from './fruit-book.ts'
+import { kingStock, type Border, type Crop, type Garden, type King } from './fruit-book.ts'
 
 export const strategies = {
   fast:'快速出王', collect:'图鉴优先', crystal:'水晶优先', balance:'均衡储备',
@@ -131,7 +131,7 @@ export function plan(garden:Garden,selected:Set<number>,mode:Strategy,farm?:Farm
   const chance=level===13?pityChance(rules.streak):undefined
   const high=(chance??0)>=60
   // 无标记位的变色条目为未知，保留勾选，不把它当成已核实的缺项。
-  const progress=(k:King)=>journal ? (!k.max?0.5:farm.marks?.[k.key]?0:1) : Number(!bag.get(k.id))
+  const progress=(k:King)=>journal ? (!k.max?0.5:farm.marks?.[k.key]?0:1) : Number(!kingStock(k,bag))
   const knownGap=(crop:Crop)=>crop.kings.some(k=>selected.has(k.id)&&progress(k)===1)
   const stocks:Stock[]=garden.crops.map(crop=>{
     const targets=crop.kings.filter(k=>selected.has(k.id))
@@ -142,6 +142,7 @@ export function plan(garden:Garden,selected:Set<number>,mode:Strategy,farm?:Farm
   const left=(s:Stock)=>journal||s.crop.sold?spare:s.seeds-s.spent
   const pairs=(s:Stock)=>journal?Math.floor(spare/3):Math.min(s.giant,s.alien)-s.direct
   const goals=stocks.filter(s=>s.targets.length)
+  const hasHarvest=!journal && goals.some(s=>s.targets.some(k=>kingStock(k,bag)==='fruit'))
   const crystalOnly=mode==='crystal' && goals.some(s=>s.targets.some(k=>k.crystal))
   const focus=goals.filter(s=>!crystalOnly||s.targets.some(k=>k.crystal))
   const eligible=(s:Stock)=>s.targets.filter(k=>(!crystalOnly||k.crystal)&&(level===undefined||level>=unlock(k)))
@@ -304,5 +305,5 @@ export function plan(garden:Garden,selected:Set<number>,mode:Strategy,farm?:Farm
   const needsShopSeeds=!journal&&stocks.some(s=>s.crop.sold&&s.spent>s.seeds)
   const fertilizer=farm&&garden.fertilizer?bag.get(garden.fertilizer)??0:undefined
   const locked=level!==undefined&&targets.length===0&&focus.length>0
-  return {hasFieldStock,goals,focus,targets,blocks,spare,seedlings,needsShopSeeds,fertilizer,future,locked,needsPartner,borderShort,chance}
+  return {hasFieldStock,hasHarvest,goals,focus,targets,blocks,spare,seedlings,needsShopSeeds,fertilizer,future,locked,needsPartner,borderShort,chance}
 }

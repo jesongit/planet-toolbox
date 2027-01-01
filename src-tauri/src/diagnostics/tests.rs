@@ -614,7 +614,8 @@ fn fruit_trace_limits_output_to_operation_and_fixed_reasons() {
     let replay = |m: &Metrics| {
         for action in ["refresh","wait","field","loaded","sync","bag","synced","journal",
             "select","saved","cancelled","wait_timeout","failed","storage","plan","rules","field_stock","rotation","dye","hold","empty","level","planting",
-            "tree","visit","tree_read","tree_missing","level_read","level_missing","shop_seeds","field_count","bag_missing","plots_missing","level_page","need_levels","cached","background","skipped","123456789","果王名"] {
+            "tree","visit","tree_read","tree_missing","level_read","level_missing","shop_seeds","field_count","bag_missing","plots_missing","level_page","need_levels","cached","background","skipped","levels_saved","harvest",
+            "auto_on","auto_sync","unchanged","auto_off","123456789","果王名"] {
             m.record_journal(37, &format!("enhanced_fruit_{action}"), 45);
         }
     };
@@ -622,7 +623,15 @@ fn fruit_trace_limits_output_to_operation_and_fixed_reasons() {
     replay(&off);
     assert_eq!(off.drain(), json!({}));
     let rows = event_log("journal", replay);
-    assert_eq!(rows.len(), 38);
+    assert_eq!(rows.len(), 44);
+    assert_eq!(rows[40]["event"], "applied");
+    assert_eq!(rows[41]["reason"], "enhanced_fruit_auto_sync");
+    assert_eq!(rows[41]["event"], "start");
+    assert_eq!(rows[42]["event"], "complete");
+    assert_eq!(rows[43]["event"], "applied");
+    assert_eq!(rows[39]["reason"], "enhanced_fruit_harvest");
+    assert_eq!(rows[39]["event"], "applied");
+    assert_eq!(rows[38]["reason"], "enhanced_fruit_levels_saved");
     assert_eq!(rows[35]["event"], "start");
     assert_eq!(rows[36]["event"], "complete");
     assert_eq!(rows[37]["event"], "stop");
@@ -712,7 +721,7 @@ fn account_switch_logs_are_opt_in_and_exclude_identifiers() {
         for action in ["account_load", "account_migrated", "account_saved_uid", "account_player",
             "account_loaded", "account_unbound", "account_pending", "account_stale", "account_blocked",
             "account_daily", "account_reminder", "account_saved", "account_read_failed",
-            "account_write_failed", "account_schedule_failed", "account_001234567", "account_user_secret"] {
+            "account_write_failed", "account_schedule_failed", "account_game_missing", "account_001234567", "account_user_secret"] {
             m.record_journal(99, action, 14);
         }
     };
@@ -720,7 +729,8 @@ fn account_switch_logs_are_opt_in_and_exclude_identifiers() {
     replay(&off);
     assert_eq!(off.drain(), json!({}));
     let rows = event_log("journal", replay);
-    assert_eq!(rows.len(), 15);
+    assert_eq!(rows.len(), 16);
+    assert_eq!(rows[15]["reason"], "account_game_missing");
     assert!(rows.iter().all(|r| r["stage"] == "account" && r["run_id"] == 99));
     assert_eq!(rows[4]["event"], "complete");
     assert_eq!(rows[7]["event"], "stop");

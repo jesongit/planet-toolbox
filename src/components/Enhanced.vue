@@ -3,7 +3,7 @@ import { computed, inject, nextTick, onMounted, onUnmounted, proxyRefs, ref, sha
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { items, journalKey } from '../model'
-import { gardenReading, gardenSnapshot, sameBag, type GardenSnapshot } from '../garden-cache'
+import { gardenReading, gardenSnapshot, sameBag, saveGardenLevels, type GardenSnapshot } from '../garden-cache'
 import { garden, inventoryDirectory, journal } from '../runtime-data'
 import { inventoryRows, type InventoryRow } from '../enhanced-inventory'
 import InventoryDialog from './InventoryDialog.vue'
@@ -25,10 +25,11 @@ import UploadHistory from './UploadHistory.vue'
 import { recordUpload } from '../upload-history'
 import { channels, history, readSettings, receiptsKey, relayMarket, uploads, type Channel, type World, type WorldReceipt, type Request } from '../enhanced-market'
 import type { Marks, useJournal } from './useJournal'
-import { journalProfileKey, selectJournalKey } from './journalAccounts'
+import { journalProfileKey, playerWaitKey, selectJournalKey } from './journalAccounts'
 
 const props = defineProps<{ gardenVisible:boolean; waitForPlayer:boolean; journalUid: string; resetting: boolean; marks: Marks; gameRecord?: GameRecord; canShare: boolean; deadline: number | null; applyGame: ReturnType<typeof useJournal>['applyGame'] }>()
 const selectJournal = inject(selectJournalKey)!
+const playerWait = inject(playerWaitKey)!
 const journalProfile = inject(journalProfileKey)!
 const notices = enhancedNotices(args => invoke('enhanced_notice', args))
 const prefsKey = 'xingjian.toolbox.enhanced.v1'
@@ -100,7 +101,7 @@ function bindingRejected(uid:string, reason:string) {
   if (reason === 'tracking_refresh') access.rejected(reason)
   else if (uid === qq.binding?.uid) qq.invalid(reason)
 }
-// 只保留当前会话的最新一次结果，不写手账、不传给行情与插件。
+// 完整快照仅限当前会话，独立保存本人等级。
 const gardenCache = shallowRef<GardenSnapshot>()
 const gardenSession = computed(() => playerReady.value && !props.resetting ? session.value : 0)
 const gardenPending = computed(() => !!polling.value)
@@ -108,6 +109,18 @@ observe([session,playerUid,()=>props.journalUid,()=>props.resetting],()=>{
   gardenCache.value=undefined
 },{flush:'sync'})
 defineExpose({ bindingRejected, session, readGarden, gardenCache, gardenSession, gardenPending })
+
+function cacheGarden(next:GardenSnapshot,log:ReturnType<typeof journalTrace>) {
+  if (!valid(next.session) || next.session!==gardenSession.value || next.uid!==playerUid.value) return
+  try {
+    if (saveGardenLevels(next,garden.land.length)) log('enhanced_fruit_levels_saved')
+    delete next.levelSaveFailed
+  } catch {
+    next.levelSaveFailed=true
+    log('enhanced_fruit_storage')
+  }
+  gardenCache.value=next
+}
 
 function acceptGarden(id:number, player:string, data:unknown, visiting?:boolean) {
   if (!valid(id) || id!==gardenSession.value || player!==playerUid.value) return
@@ -119,7 +132,7 @@ function acceptGarden(id:number, player:string, data:unknown, visiting?:boolean)
     const next=gardenSnapshot(old,id,player,gardenReading(data,player),garden.land.length)
     if (visiting!==undefined && !!next.field.visiting!==visiting) throw 'changed'
     if (next===old) return
-    gardenCache.value=next
+    cacheGarden(next,log)
     log('enhanced_fruit_background')
   } catch {
     // 拜访、回岛时不能跨场景沿用原图。
@@ -344,7 +357,7 @@ async function setEnabled(action: MasterAction) {
     } else switchLog(restoring ? 'enhanced_master_restored' : 'enhanced_master_saved')
     if (enabled) {
       switchLog('enhanced_master_pending')
-      notices.show(switchLog, 'enhanced', status.value || '正在核对游戏账号')
+      notices.show(switchLog, 'enhanced', status.value || '增强辅助已开启，等待确认登录玩家')
       schedule(0)
       return
     }
@@ -478,7 +491,7 @@ async function readGarden(expectedPlayer:string, field:boolean, log:ReturnType<t
     if (!current()) throw 'cancelled'
     if (field) {
       const next=gardenSnapshot(gardenCache.value,id,expectedPlayer,gardenReading(data,expectedPlayer),garden.land.length)
-      gardenCache.value=next
+      cacheGarden(next,log)
       return next
     }
     const rows = inventoryRows(data,expectedPlayer,inventoryDirectory)
@@ -722,6 +735,8 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
     if (!valid(id)) { log('enhanced_cancelled'); return false }
     if (access.rejected(e)) { log('enhanced_cancelled'); return false }
     if (!captured && playerUid.value) await verifyPlayer(id, playerUid.value, false)
+    if (!valid(id)) { log('enhanced_cancelled'); return false }
+    if (!captured && !playerUid.value) playerWait(e)
     const message = [failure(e,log), historyIssue].filter(Boolean).join(' · ')
     if (!captured && !playerUid.value && valid(id) && !['missing','access','busy','multiple','account_changed'].includes(String(e))) {
       // 行情尚未就绪时先确认玩家，避免整份手账随行情退避。
@@ -731,7 +746,12 @@ async function poll(reason: 'manual' | 'start' | 'switch' | 'timer' | 'retry', l
           {session:id,sync:false,tracking:false,market:false,identityOnly:true})
         await acceptPlayer(id, identity.playerUid)
         acceptGarden(id, identity.playerUid, identity.garden)
-      } catch (error) { if (valid(id)) failure(error, log) }
+      } catch (error) {
+        if (valid(id)) {
+          if (!playerUid.value) playerWait(error)
+          failure(error, log)
+        }
+      }
     }
     if (current()) {
       const trackingFailure = track.active && !captured
@@ -868,7 +888,7 @@ onUnmounted(() => {
       <strong id="enhanced-title">重要提醒</strong>
       <p class="danger">开启后会读取游戏进程内存，可能导致封号，请慎用。</p>
       <p>Bot 会按房主 UID 从群资料补全缺失的星空码。上传到星布谷星笺后，房主昵称、UID、可用的星空码和行情会公开。知道 UID 的人可能读取对应的云端手账。</p>
-      <p>查看背包和同步缺少会读取本人普通背包。进入或刷新「日常 → 培育」会读取本人背包、问田等级及本岛露卡树等级和在田作物。仅在本机保存手动设置和培养目标，读取结果不保存、不上传。</p>
+      <p>核实玩家和刷新培育数据时会读取本人背包、问田等级、本岛露卡树等级和在田作物。等级、手动设置和培养目标按账号保存在本机。背包和在田作物不保存，培育数据不上传。</p>
       <p>本机记住总开关。开启后手账自动跟随游戏账号，关闭后使用设置里的 UID。不同账号共用有效绑定与授权，手账分开保存。</p>
       <p>选择经 Bot 自动上传的内容。本机按游戏账号保留最近最多 100 次上传明细，包含房主昵称、UID 和可核实的星空码。</p>
       <p v-if="qq.binding?.fertilizer && qq.listening">肥料发酵到期时会通知绑定的 QQ 群，群友可见。</p>

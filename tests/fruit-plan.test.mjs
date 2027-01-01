@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { garden,market } from '../src/runtime-data.ts'
+import { garden,items,market } from '../src/runtime-data.ts'
 import { fruitBook,readTargets,syncMissing,toggleTargets } from '../src/fruit-book.ts'
 import { borderGuide,farmSnapshot,plan,strategies } from '../src/fruit-plan.ts'
 import { enhancedNotices } from '../src/enhanced-notice.ts'
@@ -24,7 +24,7 @@ test('只按商店种子与变体关联。新增作物自动进入默认选择�
   assert.equal(readTargets(crops,'[]').size,0)
   assert.throws(()=>readTargets(crops,'["1"]'))
 })
-test('整组切换，手账只同步有标记位的果王，背包只认果王株。两路都保留非格连选择',()=>{
+test('整组切换，手账只同步有标记位的果王，背包可核对变色果王。两路都保留非格连选择',()=>{
   const a=get('小麦'), other=get('大蒜'), one=king(a,'梦幻'), two=king(a,'青云')
   assert.equal(a.sold,true)
   assert.equal(other.sold,false)
@@ -38,6 +38,35 @@ test('整组切换，手账只同步有标记位的果王，背包只认果王�
   const updated=syncMissing([a,other],original,{bag:new Map([[two.id,1],[other.kings[0].id,1],[a.id,30]])})
   assert.deepEqual(updated.next,ids(...a.kings.filter(k=>k!==two),other.kings[0]))
   assert.equal(original.size,3)
+})
+test('梦幻水稻和辣椒采摘后仍算已有，同株同果只算一项，其他颜色和普通果实不串算',()=>{
+  const rice=get('水稻'), pepper=get('辣椒')
+  const a=king(rice,'梦幻'), b=king(pepper,'梦幻'), pink=king(pepper,'芝粉')
+  const group=[rice,pepper], all=readTargets(group,null)
+  const bag=new Map([[120030,1],[120085,3]])
+  const result=syncMissing(group,all,{bag})
+  assert.deepEqual(result.next,toggleTargets(all,[a,b]))
+  assert.equal(result.checked,all.size)
+  assert.equal(result.missing,all.size-2)
+  bag.set(a.id,1)
+  bag.set(pink.fruitId,1)
+  const mixed=syncMissing(group,all,{bag})
+  assert.deepEqual(mixed.next,toggleTargets(all,[a,b,pink]))
+  assert.equal(mixed.missing,all.size-3)
+  const normal=items.rows.find(r=>r.key==='crops:'+form(rice,'normal'))
+  assert.deepEqual(syncMissing(group,all,{bag:new Map([[normal.fruitId,20],[rice.id,10]])}).next,all)
+})
+test('图鉴优先将已采摘果实和对应植株视作同一进度，果实不能替代亲本',()=>{
+  const rice=get('水稻'), pepper=get('辣椒')
+  const a=king(rice,'梦幻'), b=king(pepper,'梦幻')
+  const bag=[...stock(rice,1,1,1),...stock(pepper,1,1,1)]
+  const first=entry=>plan(garden,ids(a,b),'collect',farm(3,[...bag,entry])).blocks[0].king.id
+  for(const [owned,missing] of [[a,b],[b,a]]) {
+    assert.equal(first([owned.id,1]),missing.id)
+    assert.equal(first([owned.fruitId,1]),missing.id)
+  }
+  const p=plan(garden,ids(a),'collect',farm(3,[[120030,10]]))
+  assert.equal(p.focus[0].direct,0)
 })
 test('全田按上限重排，11 株在田与收入背包等价，四种策略都能排满 90 格',()=>{
   const c=get('卷心菜'),selected=ids(king(c,'梦幻'))
