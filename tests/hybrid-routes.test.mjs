@@ -40,7 +40,7 @@ test('矮牵牛三组配方合为一条浅蓝路线，六色图鉴保留花苞�
   const routes = hybridRoutes(items).filter(r => r.species === '矮牵牛')
   assert.equal(routes.length, 1)
   assert.equal(routes[0].goal, 56050)
-  assert.equal(routes[0].label, '白与红可培育出朝颜。紫与紫可培育出浅紫。朝颜与浅紫可培育出浅蓝')
+  assert.equal(routes[0].label, '白与红可培育出朝颜。白与紫可培育出浅紫。朝颜与浅紫可培育出浅蓝')
   for (const q of ['矮牵牛', '杂交 矮牵牛', '矮牵牛杂交路线']) {
     assert.equal(search(q)[0].key, 'hybrids:矮牵牛')
   }
