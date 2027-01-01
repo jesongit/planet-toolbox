@@ -1,10 +1,16 @@
 export type Environment = {
+  arch?: string
+  access?: {
+    imageIndex:number; readThisRun:boolean; readThisImage:boolean
+    snapshotOk:boolean | null; snapshotUs:number | null
+    firstFailureMs:number | null; sinceSeenMs:number | null; sinceStartMs:number | null
+  }
   windows: [number, number, number] | null
   elevated: boolean | null
   build: string | null
   gameVersion: [number, number, number, number] | null
   state: 'no_sample' | 'failed' | 'recovered' | 'disabled'
-  failure: { step:string; win32:number | null; consecutive:number; unixMs:number; cause:string } | null
+  failure: { step:string; win32:number | null; consecutive:number; unixMs:number; cause:string; callUs?:number } | null
 }
 
 const steps = new Map([
@@ -35,8 +41,17 @@ const causes = new Map([
   ['read_incomplete', '本次读取不完整。请查看同一时间的运行日志。'],
 ])
 
+function number(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+}
+function time(ms: number) { return new Date(ms).toLocaleString('zh-CN', { hour12:false }) }
+function yes(v: unknown) { return v === true ? '是' : v === false ? '否' : '未获取' }
+function duration(ms: number | null) {
+  return !number(ms) ? '未获取' : ms < 1000 ? ms + ' 毫秒' : (ms / 1000).toFixed(1) + ' 秒'
+}
+
 function version(parts: number[] | null, size: number) {
-  return Array.isArray(parts) && parts.length === size && parts.every(n => Number.isSafeInteger(n) && n >= 0)
+  return Array.isArray(parts) && parts.length === size && parts.every(n => number(n) && n <= 0xffffffff)
     ? parts.join('.') : '未获取'
 }
 
@@ -47,6 +62,23 @@ export function describeEnvironment(data: Environment) {
     ['工具箱 SHA-256 前 12 位', typeof data.build === 'string' && /^[a-f0-9]{12}$/i.test(data.build) ? data.build : '未获取'],
     ['最近核实的游戏文件版本', version(data.gameVersion, 4)],
   ]
+  const arch = new Map([['x86_64','x64'], ['x86','x86'], ['aarch64','ARM64']]).get(data.arch ?? '')
+  if (arch) rows.push(['工具箱架构', arch])
+  const a = data.access
+  if (a) {
+    rows.push(['本次运行有成功读取', yes(a.readThisRun)])
+    if (number(a.imageIndex) && a.imageIndex > 0) {
+      rows.push(['已核实的进程切换', (a.imageIndex - 1) + ' 次'], ['当前进程有成功读取', yes(a.readThisImage)])
+      if (typeof a.snapshotOk === 'boolean') {
+        rows.push(['最近模块快照', a.snapshotOk ? '成功' : '失败'])
+        if (number(a.snapshotUs)) rows.push(['快照耗时', a.snapshotUs + ' 微秒'])
+      }
+      if (number(a.firstFailureMs) && a.firstFailureMs > 0 && a.firstFailureMs <= 8.64e15) {
+        rows.push(['当前进程首次快照失败', time(a.firstFailureMs)],
+          ['距首次核实', duration(a.sinceSeenMs)], ['距游戏启动', duration(a.sinceStartMs)])
+      }
+    }
+  }
   const failed = data.state === 'failed'
   const failure = failed ? data.failure : null
   let title: string, detail = '', evidence = '', code = ''
@@ -60,6 +92,7 @@ export function describeEnvironment(data: Environment) {
     detail = '请查看同一时间的运行日志和系统事件。'
     if (failure) {
       const { step, win32, consecutive, unixMs, cause } = failure
+      if (step !== 'module_snapshot' && number(failure.callUs)) rows.push(['失败调用耗时', failure.callUs + ' 微秒'])
       title = (steps.get(step) ?? '访问游戏') + '失败'
       code = typeof win32 === 'number' && Number.isSafeInteger(win32) && win32 >= 0 ? 'Win32 ' + win32 : '无系统错误码'
       const time = Number.isSafeInteger(unixMs) && unixMs > 0 && unixMs <= 8.64e15
@@ -72,4 +105,43 @@ export function describeEnvironment(data: Environment) {
     }
   } else throw Error('未知诊断状态')
   return { title, failed, detail, evidence, code, rows }
+}
+
+// Compare only a completed manual inspection. Imported strings never enter the UI or logs.
+export function compareReports(local: ReturnType<typeof describeEnvironment>, texts: string[]) {
+  let latest = 0
+  let remote: ReturnType<typeof describeEnvironment> | undefined
+  for (const text of texts) {
+    for (const line of text.split('\n')) {
+      if (!line.includes('"report"') || line.length > 16384) continue
+      try {
+        const row = JSON.parse(line)
+        if (row?.stage !== 'environment' || row.event !== 'complete'
+          || !['environment_checked','environment_partial'].includes(row.reason)
+          || !number(row.unix_ms) || row.unix_ms <= latest || row.unix_ms > 8.64e15) continue
+        const data = row.report
+        if (!data || !Array.isArray(data.windows) && data.windows !== null
+          || typeof data.build !== 'string' && data.build !== null
+          || typeof data.elevated !== 'boolean' && data.elevated !== null) continue
+        const result = describeEnvironment(data)
+        remote = result
+        latest = row.unix_ms
+      } catch { /* A partially written line cannot become an inspection. */ }
+    }
+  }
+  if (!remote) throw Error('没有可用的环境诊断')
+  const outcome = (r: typeof local) => [r.title, r.code].filter(Boolean).join(' · ')
+  const left = new Map(local.rows.map(([k,v]) => [k,v]))
+  const right = new Map(remote.rows.map(([k,v]) => [k,v]))
+  const labels = new Set(['诊断结果', ...left.keys(), ...right.keys()])
+  left.set('诊断结果', outcome(local))
+  right.set('诊断结果', outcome(remote))
+  const differences: string[][] = []
+  const unknown: string[] = []
+  for (const label of labels) {
+    const a = left.get(label), b = right.get(label)
+    if (!a || !b || a === '未获取' || b === '未获取') unknown.push(label)
+    else if (a !== b) differences.push([label, a, b])
+  }
+  return { time:time(latest), differences, unknown }
 }

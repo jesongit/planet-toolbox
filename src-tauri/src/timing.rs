@@ -2,6 +2,15 @@
 //! Input deadlines and safety checks are enforced separately by each worker.
 use std::time::Duration;
 
+pub(crate) mod diagnostic_upload {
+    use super::Duration;
+    pub const SAMPLE: Duration = Duration::from_secs(1);
+    pub const CONNECT: Duration = Duration::from_secs(10);
+    pub const REQUEST: Duration = Duration::from_secs(60);
+    pub const RETRY: [u64; 2] = [2, 8];
+    pub const WARN: Duration = Duration::from_secs(10);
+}
+
 pub(crate) mod gather {
     use super::Duration;
     pub const NOTICE_MS: u32 = 5500;

@@ -521,7 +521,7 @@ pub(crate) fn enhanced_notice(
     }
 }
 
-fn report_enhanced(feature: &str, message: &str, progress: bool) -> &'static str {
+pub(crate) fn report_enhanced(feature: &str, message: &str, progress: bool) -> &'static str {
     let kind = match feature {
         "diagnostics" => Notice::General,
         "enhanced" => Notice::Enhanced,

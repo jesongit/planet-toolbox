@@ -22,6 +22,10 @@ struct Row {
     environment: Option<diagnosis::Environment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     report: Option<Box<diagnosis::Report>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access: Option<diagnosis::Access>,
     elapsed_ms: u64,
     count: u64,
 }
@@ -48,6 +52,8 @@ impl Row {
             consecutive: None,
             environment: None,
             report: None,
+            call_us: None,
+            access: None,
             elapsed_ms,
             count: 1,
         }
@@ -95,13 +101,9 @@ impl Log {
     pub(super) fn failed(&self) -> bool {
         self.failed.load(Acquire)
     }
-    pub(super) fn observe_image(&self, pid: u32, path: &std::path::Path) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        let previous = self.last_pid.swap(pid, Relaxed);
-        if previous == pid {
-            return false;
+    pub(super) fn observe_image(&self, pid: u32, path: &std::path::Path) {
+        if pid == 0 || self.last_pid.swap(pid, Relaxed) == pid {
+            return;
         }
         if self
             .send
@@ -110,7 +112,6 @@ impl Log {
         {
             let _ = self.last_pid.compare_exchange(pid, 0, Relaxed, Relaxed);
         }
-        previous != 0
     }
     pub(super) fn version(&self) -> Option<[u16; 4]> {
         let (pid, version) = *self.version.lock().unwrap_or_else(|e| e.into_inner());
@@ -137,6 +138,12 @@ impl Log {
         };
         self.record(id, "environment", "complete", reason, elapsed);
     }
+    #[cfg(any(local_module, test))]
+    pub(super) fn snapshot_ok(&self, id: u64, elapsed: u64, access: diagnosis::Access) {
+        let mut row = Row::new(id, "environment", "complete", "snapshot_ok", elapsed);
+        row.access = Some(access);
+        let _ = self.send.try_send(Command::Record(row));
+    }
     pub(super) fn game_query_error(
         &self,
         query: GameQuery<'_>,
@@ -144,6 +151,7 @@ impl Log {
         code: Option<u32>,
         elapsed: u64,
         failure: Option<diagnosis::Failure>,
+        access: Option<diagnosis::Access>,
     ) {
         let mut row = Row::new(query.id, query.stage, "failed", step, elapsed);
         row.win32 = code;
@@ -151,6 +159,8 @@ impl Log {
             row.unix_ms = failure.unix_ms;
             row.cause = Some(failure.cause);
             row.consecutive = Some(failure.consecutive);
+            row.call_us = failure.call_us;
+            row.access = access;
         }
         let _ = self.send.try_send(Command::Record(row));
     }
@@ -175,7 +185,7 @@ impl Log {
         action: &str,
         elapsed: u64,
     ) {
-        let keep = stage == "logs"
+        let keep = matches!(stage, "logs" | "environment")
             || event == "failed"
             || (event == "stop"
                 && matches!(
@@ -305,7 +315,7 @@ fn run(
                 write(&row);
             }
             Ok(Command::Record(mut row)) => {
-                if row.stage == "game_access" {
+                if row.stage == "game_access" || row.reason == "snapshot_ok" {
                     row.environment = Some(current);
                 }
                 if boundary {

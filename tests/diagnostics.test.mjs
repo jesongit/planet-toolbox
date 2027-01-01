@@ -296,3 +296,73 @@ test('接口失败时禁用并可重试，切换失败重新核对原生状态�
   assert.equal(ui.actionError.value, '保存失败')
   assert.equal(ui.folderMessage.value, '无法打开日志目录，请重试')
 })
+
+const access = {
+  imageIndex:2, readThisRun:true, readThisImage:false, snapshotOk:false, snapshotUs:36,
+  firstFailureMs:1800000000000, sinceSeenMs:0, sinceStartMs:null,
+}
+const sample = { ...denied, arch:'x86_64', access }
+const inspection = (report, unix_ms=1800000000000) => JSON.stringify({
+  stage:'environment', event:'complete', reason:'environment_checked', unix_ms, report,
+})
+
+test('环境诊断区分快照与实际读取，缺少启动时间时保留未知', () => {
+  const rows = Object.fromEntries(describeEnvironment(sample).rows)
+  assert.equal(rows['工具箱架构'], 'x64')
+  assert.equal(rows['本次运行有成功读取'], '是')
+  assert.equal(rows['当前进程有成功读取'], '否')
+  assert.equal(rows['已核实的进程切换'], '1 次')
+  assert.equal(rows['最近模块快照'], '失败')
+  assert.equal(rows['快照耗时'], '36 微秒')
+  assert.equal(rows['距首次核实'], '0 毫秒')
+  assert.equal(rows['距游戏启动'], '未获取')
+})
+
+test('对照仅选最新完整诊断，忽略截断行、私有值和没有结果的日志', async () => {
+  const {compareReports} = await import('../src/environment-diagnosis.ts')
+  const remote = {...sample, arch:'PRIVATE', build:'private-path', windows:[10,0,22000], state:'recovered', failure:null,
+    access:{...access,readThisImage:true,snapshotOk:true,snapshotUs:522}}
+  const here = describeEnvironment(sample)
+  const comparison = compareReports(here, [
+    inspection(remote) + '\n{"report":', inspection(sample, 1788888888888),
+  ])
+  assert.deepEqual(comparison.differences.find(([k])=>k==='Windows 版本'),['Windows 版本','10.0.26100','10.0.22000'])
+  assert.deepEqual(comparison.differences.find(([k])=>k==='最近模块快照'),['最近模块快照','失败','成功'])
+  assert.ok(comparison.unknown.includes('工具箱架构'))
+  assert.doesNotMatch(JSON.stringify(comparison),/private/i)
+  assert.throws(()=>compareReports(here,['{}']))
+})
+
+test('日志对照处理取消、超限、超时和离开页面后的迟到结果，浮窗不包含文件信息',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const notices=[]
+  const ui=useDiagnostics(async (cmd,args)=>{
+    if(cmd==='diagnostics_status')return off
+    if(cmd==='diagnostics_environment')return sample
+    if(cmd==='enhanced_notice')notices.push(args)
+  })
+  await ui.setActive(true)
+  await ui.diagnose()
+  await ui.compare([])
+  assert.match(notices.at(-1).message,/取消/)
+  const valid=new File([inspection(sample)],'private.jsonl')
+  await ui.compare([valid])
+  assert.equal(ui.comparison.value.differences.length,0)
+  await ui.compare([valid,valid,valid])
+  assert.equal(ui.comparison.value,undefined)
+  assert.match(ui.compareError.value,/最多/)
+  await ui.compare([{size:262145,text(){throw Error('private')}}])
+  assert.match(ui.compareError.value,/最多/)
+  const deferred=Promise.withResolvers()
+  const pending=ui.compare([{size:1,text:()=>deferred.promise}])
+  t.mock.timers.tick(10001)
+  await pending
+  assert.match(ui.compareError.value,/超时/)
+  const stale=ui.compare([{size:1,text:()=>deferred.promise}])
+  ui.setActive(false)
+  deferred.resolve(inspection(sample))
+  await stale
+  assert.equal(ui.comparison.value,undefined)
+  assert.equal(ui.comparing.value,false)
+  assert.doesNotMatch(JSON.stringify(notices),/private/i)
+})

@@ -1,5 +1,6 @@
 import { ref, shallowRef } from 'vue'
-import { describeEnvironment, type Environment } from './environment-diagnosis.ts'
+import { journalTrace } from './journal-actions.ts'
+import { describeEnvironment, compareReports, type Environment } from './environment-diagnosis.ts'
 
 type Status = { enabled: boolean; cpu: number | null; memory: number | null; error: string }
 type Request = {
@@ -17,6 +18,12 @@ export function useDiagnostics(request: Request) {
   const folderMessage = ref(''), folderFailed = ref(false)
   const diagnosing = ref(false), environmentError = ref('')
   const environment = shallowRef<ReturnType<typeof describeEnvironment>>()
+  const comparing = ref(false), compareError = ref('')
+  const comparison = shallowRef<ReturnType<typeof compareReports>>()
+  function clearComparison() {
+    comparison.value = undefined
+    compareError.value = ''
+  }
   let active = false, revision = 0
   let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -50,6 +57,7 @@ export function useDiagnostics(request: Request) {
     invalidate()
     ready.value = false
     folderMessage.value = ''
+    clearComparison()
     environment.value = undefined
     environmentError.value = ''
     if (active) return refresh()
@@ -101,7 +109,8 @@ export function useDiagnostics(request: Request) {
   }
 
   async function diagnose(event?: MouseEvent) {
-    if (!active || diagnosing.value || (event && event.detail > 1 && !environmentError.value)) return
+    if (!active || comparing.value || diagnosing.value || (event && event.detail > 1 && !environmentError.value)) return
+    clearComparison()
     diagnosing.value = true
     environmentError.value = ''
     environment.value = undefined
@@ -115,6 +124,45 @@ export function useDiagnostics(request: Request) {
       void notice(environmentError.value, false)
     } finally { diagnosing.value = false }
   }
-  return { status, ready, saving, opening, readError, actionError, folderMessage, folderFailed, setActive, refresh, toggle, open,
+  async function compare(files: File[]) {
+    const local = environment.value
+    if (!active || !local || comparing.value || diagnosing.value) return
+    const record = journalTrace()
+    record('enhanced_compare_start')
+    if (!files.length) {
+      record('enhanced_compare_cancelled')
+      void notice('已取消日志对照', false)
+      return
+    }
+    clearComparison()
+    comparing.value = true
+    void notice('正在对照运行日志', true)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let timeout = false
+    let message = '日志对照已取消'
+    try {
+      if (files.length > 2 || files.some(f => !f.size || f.size > 256 * 1024)) throw Error()
+      const texts = await Promise.race([
+        Promise.all(files.map(f => f.text())),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => { timeout = true; reject(Error()) }, 10000)
+        }),
+      ])
+      if (environment.value !== local) { record('enhanced_compare_stale'); return }
+      comparison.value = compareReports(local, texts)
+      record('enhanced_compare_done')
+      message = '日志对照完成 · ' + comparison.value.differences.length + ' 项差异'
+    } catch {
+      if (environment.value !== local) { record('enhanced_compare_stale'); return }
+      record(timeout ? 'enhanced_compare_timeout' : 'enhanced_compare_invalid')
+      message = timeout ? '读取对照日志超时' : '请先在对照电脑点环境诊断，再选择含结果的运行日志（最多两份，每份 256 KiB）'
+      compareError.value = message
+    } finally {
+      clearTimeout(timer)
+      comparing.value = false
+      void notice(message, false)
+    }
+  }
+  return { compare, comparing, comparison, compareError, status, ready, saving, opening, readError, actionError, folderMessage, folderFailed, setActive, refresh, toggle, open,
     diagnosing, environment, environmentError, diagnose }
 }

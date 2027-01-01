@@ -1,9 +1,11 @@
-//! Local diagnostics. Producers publish only typed measurements, never strings or frames.
+//! Local logs and an independent, explicitly requested diagnostic recording.
 mod diagnosis;
 mod environment;
 mod evidence;
 mod feed;
 mod runtime;
+pub(crate) mod recording;
+use recording::Source;
 pub(crate) mod storage;
 pub(crate) use feed::{FeedFrame, FeedTrace};
 #[cfg(test)]
@@ -107,6 +109,7 @@ impl Metrics {
         elapsed: Duration,
         reason: Option<&'static str>,
     ) {
+        self.recorder.step(Source::Visit, run_id, event, reason.unwrap_or_default(), elapsed.as_millis() as u64);
         if !self.active.load(Acquire) {
             return;
         }
@@ -156,6 +159,7 @@ impl Metrics {
         elapsed: Duration,
         reason: Option<&str>,
     ) {
+        self.recorder.step(Source::Gather, id, event, reason.unwrap_or_default(), elapsed.as_millis() as u64);
         if self.active.load(Acquire) {
             self.record_step(
                 &self.gather_events,
@@ -253,6 +257,7 @@ impl Metrics {
         event: &'static str,
         reason: &'static str,
     ) {
+        self.recorder.step(Source::Hotkey, run.id, event, reason, run.start.elapsed().as_millis() as u64);
         if !self.active.load(Acquire) {
             return;
         }
@@ -318,6 +323,7 @@ impl Metrics {
         reason: &'static str,
         elapsed: Duration,
     ) {
+        self.recorder.step(Source::CaptureFlow, run_id, event, reason, elapsed.as_millis() as u64);
         let critical = |label: &str| matches!(label, "timeout" | "stalled" | "failed" | "recovered");
         if critical(event) {
             if let Some(log) = self.runtime.get() {
@@ -345,6 +351,7 @@ pub(crate) struct GameQuery<'a> {
     id: u64,
     stage: &'static str,
     start: Instant,
+    call: Option<Instant>,
 }
 impl GameQuery<'static> {
     pub(crate) fn new(stage: &'static str) -> Self {
@@ -359,14 +366,41 @@ impl<'a> GameQuery<'a> {
         } else {
             NEXT.fetch_add(1, Relaxed)
         };
-        Self { metrics, id, stage, start: Instant::now() }
+        Self { metrics, id, stage, start: Instant::now(), call: None }
+    }
+    #[cfg(any(local_module, test))]
+    pub(crate) fn begin_call(self) -> Self {
+        Self { call: Some(Instant::now()), ..self }
+    }
+    // The caller has already captured the return status and (on failure) GetLastError.
+    #[cfg(any(local_module, test))]
+    pub(crate) fn snapshot_ok(self) {
+        let Some(start) = self.call else { return };
+        let elapsed = start.elapsed().as_micros() as u64;
+        if self.stage != "game_access" { return; }
+        self.metrics.recorder.step(Source::Game, self.id, "snapshot", "", elapsed / 1000);
+        let Some(access) = self.metrics.diagnosis.snapshot_ok(self.id, elapsed) else { return };
+        let total = self.start.elapsed().as_millis() as u64;
+        if let Some(log) = self.metrics.runtime.get() {
+            log.snapshot_ok(self.id, total, access);
+        }
+        if self.metrics.active.load(Acquire) {
+            self.metrics.record_step(&self.metrics.journal_events, "complete", json!({
+                "run_id": self.id, "stage":"environment", "event":"complete",
+                "reason":"snapshot_ok", "elapsed_ms":total, "access":access
+            }));
+        }
+    }
+    #[cfg(any(local_module, test))]
+    pub(crate) fn observed_creation(self, pid: u32, filetime: u64) {
+        if let Some(ms) = (filetime / 10_000).checked_sub(11_644_473_600_000) {
+            self.metrics.diagnosis.created(self.id, pid, ms);
+        }
     }
     pub(crate) fn verified_image(self, pid: u32, path: &std::path::Path) {
-        if self.stage == "game_access" {
+        if self.stage == "game_access" && self.metrics.diagnosis.verified(self.id, pid) {
             if let Some(log) = self.metrics.runtime.get() {
-                if log.observe_image(pid, path) {
-                    self.metrics.diagnosis.changed_image();
-                }
+                log.observe_image(pid, path);
             }
         }
     }
@@ -383,10 +417,15 @@ impl Metrics {
         ) {
             return;
         }
+        let call_us = query.call.map(|start| start.elapsed().as_micros() as u64);
+        self.recorder.query(query.id, step, code, call_us.map(|us| us / 1000));
         let elapsed = query.start.elapsed().as_millis() as u64;
-        let failure = (query.stage == "game_access").then(|| self.diagnosis.fail(query.id, step, code));
+        let (failure, access) = if query.stage == "game_access" {
+            let (failure, access) = self.diagnosis.fail(query.id, step, code, call_us);
+            (Some(failure), access)
+        } else { (None, None) };
         if let Some(log) = self.runtime.get() {
-            log.game_query_error(query, step, code, elapsed, failure);
+            log.game_query_error(query, step, code, elapsed, failure, access);
         }
         if self.active.load(Acquire) {
             let mut row = json!({
@@ -399,6 +438,8 @@ impl Metrics {
             if let Some(failure) = failure {
                 row["cause"] = json!(failure.cause);
                 row["consecutive"] = json!(failure.consecutive);
+                if let Some(us) = failure.call_us { row["call_us"] = json!(us); }
+                if let Some(a) = access { row["access"] = json!(a); }
             }
             self.record_step(&self.journal_events, "failed", row);
         }
@@ -411,6 +452,7 @@ impl Metrics {
         event: &'static str,
         reason: &'static str,
     ) {
+        self.recorder.step(Source::Capture, run_id.into(), event, reason, elapsed.as_millis() as u64);
         if reason.ends_with("_failed") || reason.ends_with("_timeout") {
             if let Some(log) = self.runtime.get() {
                 log.record(run_id.into(), "alt_w", "failed", reason, elapsed.as_millis() as u64);
@@ -444,9 +486,11 @@ impl ImportantRun {
         self.record(metrics(), event, reason);
     }
     fn record(&mut self, m: &Metrics, event: &'static str, reason: &'static str) {
-        if !m.active.load(Acquire) || self.last == Some((event, reason)) {
+        if (!m.active.load(Acquire) && !m.recorder.active()) || self.last == Some((event, reason)) {
             return;
         }
+        m.recorder.step(Source::Fertilizer, self.id, event, reason, self.start.elapsed().as_millis() as u64);
+        if !m.active.load(Acquire) { return; }
         self.last = Some((event, reason));
         m.record_step(&m.important_events, event, json!({
             "run_id": self.id, "stage": "fertilizer", "event": event,
@@ -478,6 +522,10 @@ impl Metrics {
             "unlock_saved" | "unlock_existing" => ("unlock", "complete"),
             "unlock_failed" => ("unlock", "failed"),
             "unlock_expired" => ("unlock", "stop"),
+            "enhanced_compare_start" => ("environment", "start"),
+            "enhanced_compare_done" => ("environment", "complete"),
+            "enhanced_compare_cancelled" | "enhanced_compare_stale" => ("environment", "stop"),
+            "enhanced_compare_invalid" | "enhanced_compare_timeout" => ("environment", "failed"),
             "logs_open" => ("logs", "start"),
             "logs_requested" => ("logs", "complete"),
             "logs_open_failed" => ("logs", "failed"),
@@ -667,6 +715,7 @@ impl Metrics {
             _ => return,
         };
         // Only known action codes can reach either log. Never pass coverage or UI text to runtime.
+        self.recorder.step(Source::Journal, run_id, event, action, elapsed_ms);
         let changed = self.diagnosis.observe(action);
         if let Some(log) = self.runtime.get() {
             if changed {
@@ -728,6 +777,7 @@ impl<'a> ShopRun<'a> {
         );
     }
     pub(crate) fn log(self, step: ShopStep, event: &'static str, reason: &'static str) {
+        self.metrics.recorder.step(Source::Shop, self.id, event, reason, self.start.elapsed().as_millis() as u64);
         if !self.metrics.active.load(Acquire) {
             return;
         }
@@ -818,6 +868,7 @@ impl<'a> ReelRun<'a> {
         age: Duration,
         timing: Option<ReelTiming>,
     ) {
+        self.metrics.recorder.step(Source::Reel, self.id, event, reason, self.start.elapsed().as_millis() as u64);
         if !self.metrics.active.load(Acquire) {
             return;
         }
@@ -894,6 +945,7 @@ impl Default for Metrics {
     fn default() -> Self {
         Self {
             runtime: OnceLock::new(),
+            recorder: Default::default(),
             diagnosis: Default::default(),
             wgc_events: Mutex::default(),
             reel_events: Mutex::default(),
@@ -917,6 +969,7 @@ impl Default for Metrics {
     }
 }
 struct Metrics {
+    recorder: recording::Recorder,
     runtime: OnceLock<runtime::Log>,
     diagnosis: diagnosis::Tracker,
     wgc_events: Mutex<Vec<(Feature, Value)>>,
@@ -943,7 +996,7 @@ fn metrics() -> &'static Arc<Metrics> {
     METRICS.get_or_init(Default::default)
 }
 pub(crate) fn is_enabled() -> bool {
-    metrics().active.load(Acquire)
+    metrics().active.load(Acquire) || metrics().recorder.active()
 }
 fn count(f: Feature, add: impl FnOnce(&Counts)) {
     let m = metrics();
@@ -963,6 +1016,16 @@ pub(crate) fn sent(f: Feature) {
 }
 pub(crate) fn blocked(f: Feature, r: Reason) {
     if matches!(r, Reason::Failed | Reason::Timeout | Reason::Input | Reason::ClickFailed | Reason::CaptureFailed | Reason::Init | Reason::Readback) {
+        let source = match f {
+            Feature::Reel | Feature::Catch => Source::Reel,
+            Feature::NvidiaOverlay => Source::Overlay,
+            Feature::Gather => Source::Gather,
+            Feature::ShopItem => Source::Shop,
+            Feature::Feed | Feature::FeedConfirmed => Source::Feed,
+            _ if matches!(r, Reason::CaptureFailed) || matches!(f, Feature::Capture) || Feature::LABELS[f as usize].starts_with("wgc") || Feature::LABELS[f as usize].starts_with("gdi") => Source::Capture,
+            _ => Source::Diagnostics,
+        };
+        metrics().recorder.step(source, 0, if r == Reason::Timeout { "timeout" } else { "failed" }, "", 0);
         if let Some(log) = metrics().runtime.get() {
             log.record(0, Feature::LABELS[f as usize], "failed", Reason::LABELS[r as usize], 0);
         }
@@ -984,7 +1047,8 @@ pub(crate) fn timing(f: Feature, d: Duration) {
     });
 }
 pub(crate) fn resolution(w: u32, h: u32) {
-    if is_enabled() {
+    metrics().recorder.resolution(w, h);
+    if metrics().active.load(Acquire) {
         metrics().size.store((w as u64) << 32 | h as u64, Relaxed);
     }
 }
@@ -1438,6 +1502,7 @@ pub(crate) fn init(app: &AppHandle) {
     });
 }
 pub(crate) fn shutdown() {
+    metrics().recorder.shutdown();
     if let Some(service) = SERVICE.get() {
         let mut s = service.lock().unwrap();
         s.closed = true;
@@ -1544,6 +1609,7 @@ impl Distribution {
         reason: &'static str,
         value: u64,
     ) {
+        m.recorder.step(Source::Distribution, self.id, event, reason, self.start.elapsed().as_millis() as u64);
         if event == "stop" {
             if let Some(log) = m.runtime.get() {
                 log.record(self.id, self.operation, event, reason, self.start.elapsed().as_millis() as u64);

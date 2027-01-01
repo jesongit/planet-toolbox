@@ -263,6 +263,9 @@ fn environment_debug_records_the_result_and_resets_on_new_evidence() {
 
 #[test]
 fn open_logs_flushes_pending_errors_and_records_only_the_request_outcome() {
+    // Hashing the unstripped test binary can exceed the bounded log flush timeout.
+    // Exercise the directory request after startup diagnostics are ready.
+    diagnosis::system();
     let dir = tempfile::tempdir().unwrap();
     let mut svc = service(dir.path());
     let m = svc.metrics.clone();
@@ -299,6 +302,7 @@ fn open_logs_flushes_pending_errors_and_records_only_the_request_outcome() {
 
 #[test]
 fn unavailable_runtime_storage_does_not_block_debug_or_directory_requests() {
+    diagnosis::system();
     let dir = tempfile::tempdir().unwrap();
     let mut svc = service(dir.path());
     let bad_path = dir.path().join("not-a-directory");
@@ -2100,4 +2104,110 @@ fn window_pin_trace_is_opt_in_and_has_fixed_outcomes() {
     assert_eq!(rows[2]["event"], "skipped");
     assert_eq!(rows[3]["reason"], "set_topmost");
     assert_eq!(rows[5]["reason"], "hide_pinned");
+}
+
+#[test]
+fn snapshot_timing_and_history_survive_aggregation_without_leaking_process_identity() {
+    let rows = query_log(|first| {
+        let m = first.metrics;
+        let image = Path::new("not-a-real-location/private.exe");
+        let report = || json!(diagnosis::inspect(m));
+        first.verified_image(987654321, image);
+        first.begin_call().failed("module_snapshot", Some(5));
+        let failed = report();
+        assert_eq!(failed["arch"], std::env::consts::ARCH);
+        assert_eq!(failed["access"]["snapshotOk"], false);
+        assert!(failed["access"]["sinceStartMs"].is_null());
+        assert!(failed["access"]["sinceSeenMs"].is_u64());
+        assert_eq!(failed["failure"]["callUs"], failed["access"]["snapshotUs"]);
+        assert_eq!(failed["access"]["readThisRun"], false);
+        let first_at = failed["access"]["firstFailureMs"].as_u64().unwrap();
+        let attempt = |pid| {
+            let q = GameQuery::with_metrics(m, "game_access");
+            q.verified_image(pid, image);
+            q
+        };
+        // The preceding manual inspection flushed the first aggregation window.
+        for _ in 0..4 {
+            attempt(987654321).begin_call().failed("module_snapshot", Some(5));
+        }
+        assert_eq!(report()["failure"]["consecutive"], 5);
+        let ok = attempt(987654321);
+        ok.begin_call().snapshot_ok();
+        assert_ne!(report()["state"], "recovered");
+        ok.observed_creation(987654321, (first_at - 60000 + 11_644_473_600_000) * 10000);
+        m.record_journal(1, "enhanced_ready", 1);
+        assert_eq!(report()["access"]["sinceStartMs"], 60000);
+        assert_eq!(report()["access"]["readThisImage"], true);
+        attempt(987654321).begin_call().snapshot_ok();
+        attempt(987654321).begin_call().failed("module_snapshot", Some(5));
+        let later = report();
+        assert_eq!(later["failure"]["consecutive"], 1);
+        assert_eq!(later["access"]["firstFailureMs"], first_at);
+        let next = attempt(765432198);
+        next.begin_call().failed("module_snapshot", Some(5));
+        ok.begin_call().snapshot_ok();
+        let current = report();
+        assert_eq!(current["access"]["snapshotOk"], false);
+        assert_eq!(current["access"]["imageIndex"], 2);
+        assert_eq!(current["access"]["readThisImage"], false);
+        assert_eq!(current["access"]["readThisRun"], true);
+        assert!(current["access"]["sinceStartMs"].is_null());
+        assert_eq!(current["failure"]["consecutive"], 1);
+    });
+    assert_eq!(rows.iter().filter(|r| r["reason"] == "snapshot_ok").count(), 1);
+    assert!(rows.iter().any(|r| r["reason"] == "module_snapshot" && r["call_us"].is_u64()
+        && r["call_us"] == r["access"]["snapshotUs"] && r["count"] == 3));
+    let data = json!(rows).to_string();
+    for hidden in ["987654321","765432198","private.exe","not-a-real-location","\"pid\""] {
+        assert!(!data.contains(hidden));
+    }
+}
+
+#[test]
+fn snapshot_debug_records_only_transitions_and_fixed_comparison_outcomes() {
+    let events = event_log("journal", |m| {
+        for n in 0..3 {
+            let q = GameQuery::with_metrics(m, "game_access");
+            q.verified_image(1234, Path::new("fixture.exe"));
+            if n < 2 { q.begin_call().snapshot_ok(); }
+            else { q.begin_call().failed("module_snapshot", Some(5)); }
+        }
+        for outcome in ["start","done","invalid","timeout","cancelled","stale","private"] {
+            m.record_journal(12, &format!("enhanced_compare_{outcome}"), 3);
+        }
+    });
+    assert_eq!(events.iter().filter(|v| v["reason"] == "snapshot_ok").count(), 1);
+    let failed = events.iter().find(|v| v["reason"] == "module_snapshot").unwrap();
+    assert_eq!(failed["access"]["snapshotOk"], false);
+    assert!(failed["call_us"].is_u64());
+    assert_eq!(events.iter().filter(|v| v["run_id"] == 12).count(), 6);
+    assert!(!json!(events).to_string().contains("private"));
+}
+
+#[test]
+fn repeated_process_identifier_with_new_creation_starts_clean_history() {
+    let m = Metrics::default();
+    let sample = |created: u64| {
+        let q = GameQuery::with_metrics(&m, "game_access");
+        q.verified_image(17, Path::new("ignored.exe"));
+        q.begin_call().snapshot_ok();
+        q.observed_creation(17, (created + 11_644_473_600_000) * 10000);
+        q
+    };
+    let old = sample(1700000000000);
+    m.record_journal(1, "enhanced_ready", 2);
+    let fault = GameQuery::with_metrics(&m, "game_access");
+    fault.verified_image(17, Path::new("ignored.exe"));
+    fault.begin_call().failed("module_snapshot", Some(5));
+    assert!(json!(diagnosis::inspect(&m))["access"]["sinceStartMs"].is_u64());
+    sample(1700000010000);
+    old.verified_image(23, Path::new("stale.exe"));
+    old.begin_call().failed("module_snapshot", Some(5));
+    let report = json!(diagnosis::inspect(&m));
+    assert_eq!(report["state"], "no_sample");
+    assert_eq!(report["access"]["imageIndex"], 2);
+    assert_eq!(report["access"]["readThisRun"], true);
+    assert_eq!(report["access"]["readThisImage"], false);
+    assert!(report["access"]["firstFailureMs"].is_null());
 }

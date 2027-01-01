@@ -55,6 +55,7 @@ struct Run {
 }
 impl Run {
     fn emit(&self, m: &Metrics, event: &'static str, reason: &'static str) {
+        m.recorder.step(super::Source::Feed, self.id, event, reason, self.start.elapsed().as_millis() as u64);
         let Ok(mut q) = m.feed_events.try_lock() else {
             return;
         };
@@ -96,7 +97,7 @@ impl FeedTrace {
         self.record(metrics(), frame, reason);
     }
     fn record(&mut self, m: &Metrics, frame: FeedFrame, reason: &'static str) {
-        if !m.active.load(Acquire) {
+        if !m.active.load(Acquire) && !m.recorder.active() {
             self.0 = None;
             return;
         }
